@@ -46,6 +46,11 @@ import {
   setLanguageFieldEnergy,
   smoothVoiceEnergy,
 } from "../utils/voiceEnergy";
+import { directionColors } from "../utils/languageTheme";
+import {
+  buildBridgeWaveformColors,
+  mapWaveformLevel,
+} from "../utils/waveformPalette";
 import { LanguagePairBar } from "./LanguagePairBar";
 import type { DemoOverrideState } from "../dev/demoState";
 
@@ -65,6 +70,10 @@ const MAX_SESSION_SECONDS = 3600; // 1 hour per session
 const SILENCE_FLUSH_MS = 1150;
 const MAX_TURN_MS = 14000;
 const MIN_TURN_SAMPLES = 16000 * 0.45; // >= 450ms of speech
+const WAVEFORM_BAR_COUNT = 44;
+const IDLE_WAVEFORM_LEVELS: readonly number[] = new Array<number>(
+  WAVEFORM_BAR_COUNT
+).fill(0);
 
 const VOICE_OPTIONS = [
   { value: "Kore", label: "Kore (Clear & natural)" },
@@ -122,6 +131,22 @@ export function LiveInterpreterView({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const energyRef = useRef<number>(0);
   const lastWrittenEnergyRef = useRef<number>(0);
+  const waveformColorsRef = useRef<string[]>(
+    (() => {
+      const initial = directionColors(direction);
+      return buildBridgeWaveformColors(initial.a, initial.b, WAVEFORM_BAR_COUNT);
+    })()
+  );
+  const canvasMetricsRef = useRef<{ width: number; height: number; dpr: number }>({
+    width: 261,
+    height: 28,
+    dpr: 1,
+  });
+  const lastWaveformLevelsRef = useRef<readonly number[] | null>(null);
+  const waveformLevelsBufferRef = useRef<number[]>(
+    new Array<number>(WAVEFORM_BAR_COUNT).fill(0)
+  );
+  const freqDataBufferRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
 
   // Refs synced for audio callbacks to avoid stale closures
   const isMicPausedRef = useRef(false);
@@ -162,6 +187,10 @@ export function LiveInterpreterView({
     if (direction.source === "km") {
       setEngineMode("precision");
     }
+    refreshWaveformPalette(true);
+    if (!sessionActiveRef.current) {
+      drawIdleWaveform();
+    }
   }, [direction]);
 
   useEffect(() => {
@@ -180,21 +209,101 @@ export function LiveInterpreterView({
     captureRef.current?.setNoiseReduction(noiseReduction);
   }, [noiseReduction]);
 
-  const drawIdleWaveform = () => {
+  const refreshWaveformPalette = (preferTargetInline = false) => {
+    const fallback = directionColors(directionRef.current);
+    let colorA = "";
+    let colorB = "";
+    if (typeof document !== "undefined") {
+      const root =
+        document.querySelector<HTMLElement>(".language-field-root") ??
+        document.documentElement;
+      if (preferTargetInline) {
+        colorA = root.style.getPropertyValue("--lang-a").trim();
+        colorB = root.style.getPropertyValue("--lang-b").trim();
+      }
+      if (!colorA || !colorB) {
+        const computed = getComputedStyle(root);
+        colorA = colorA || computed.getPropertyValue("--lang-a").trim();
+        colorB = colorB || computed.getPropertyValue("--lang-b").trim();
+      }
+    }
+    waveformColorsRef.current = buildBridgeWaveformColors(
+      colorA || fallback.a,
+      colorB || fallback.b,
+      WAVEFORM_BAR_COUNT
+    );
+  };
+
+  const syncCanvasBackingStore = (canvas: HTMLCanvasElement) => {
+    const rect = canvas.getBoundingClientRect();
+    const cssWidth = Math.max(120, Math.round(rect.width) || 261);
+    const cssHeight = Math.max(20, Math.round(rect.height) || 28);
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const backingW = Math.round(cssWidth * dpr);
+    const backingH = Math.round(cssHeight * dpr);
+
+    if (canvas.width !== backingW) {
+      canvas.width = backingW;
+    }
+    if (canvas.height !== backingH) {
+      canvas.height = backingH;
+    }
+    canvasMetricsRef.current = { width: cssWidth, height: cssHeight, dpr };
+  };
+
+  const drawWaveformBars = (levels: readonly number[], isIdle = false) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    const width = canvas.width;
-    const height = canvas.height;
-    const barCount = 44;
-    const gap = 3;
-    const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
+
+    const { width, height, dpr } = canvasMetricsRef.current;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = "#B8B0A2";
-    for (let i = 0; i < barCount; i++) {
-      ctx.fillRect(i * (barWidth + gap), height / 2 - 2.5, barWidth, 5);
+
+    const barCount = WAVEFORM_BAR_COUNT;
+    const exactWidth = barCount * 3 + (barCount - 1) * 3; // 261px (3px bar + 3px gap)
+    let barWidth = 3;
+    let gap = 3;
+    let startX = 0;
+
+    if (width >= exactWidth) {
+      startX = (width - exactWidth) / 2;
+    } else {
+      const unit = width / (barCount * 2 - 1);
+      barWidth = unit;
+      gap = unit;
     }
+
+    const radius = barWidth / 2;
+    const minH = 4.5;
+    const maxH = Math.max(minH, height - 4);
+    const colors = waveformColorsRef.current;
+    const hasRoundRect = typeof ctx.roundRect === "function";
+
+    lastWaveformLevelsRef.current = isIdle ? null : levels;
+
+    for (let i = 0; i < barCount; i++) {
+      const { normalized, alpha } = mapWaveformLevel(levels[i] ?? 0);
+      const barH = minH + normalized * (maxH - minH);
+      const x = startX + i * (barWidth + gap);
+      const y = (height - barH) / 2;
+
+      ctx.fillStyle = colors[i] ?? "#0D5C4B";
+      ctx.globalAlpha = alpha;
+      if (hasRoundRect) {
+        ctx.beginPath();
+        ctx.roundRect(x, y, barWidth, barH, radius);
+        ctx.fill();
+      } else {
+        ctx.fillRect(x, y, barWidth, barH);
+      }
+    }
+    ctx.globalAlpha = 1;
+  };
+
+  const drawIdleWaveform = () => {
+    drawWaveformBars(IDLE_WAVEFORM_LEVELS, true);
   };
 
   const stopScheduledAudio = () => {
@@ -439,30 +548,6 @@ export function LiveInterpreterView({
     });
   };
 
-  const drawWaveformBars = (levels: readonly number[]) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const width = canvas.width;
-    const height = canvas.height;
-    ctx.clearRect(0, 0, width, height);
-
-    const barCount = 44;
-    const gap = 3;
-    const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
-
-    for (let i = 0; i < barCount; i++) {
-      const level = Math.max(0.1, levels[i] ?? 0.1);
-      const barH = Math.max(4, Math.round(level * (height - 6)));
-      const x = i * (barWidth + gap);
-      const y = (height - barH) / 2;
-      ctx.fillStyle = level > 0.16 ? "#0D5C4B" : "#B8B0A2";
-      ctx.fillRect(x, y, barWidth, barH);
-    }
-  };
-
   const resetEnergy = () => {
     energyRef.current = 0;
     lastWrittenEnergyRef.current = 0;
@@ -471,21 +556,31 @@ export function LiveInterpreterView({
 
   const drawWaveform = () => {
     const analyser = captureRef.current?.analyser;
-    const barCount = 44;
+    const barCount = WAVEFORM_BAR_COUNT;
 
-    let levels: number[] = [];
+    let levelsToDraw: readonly number[] = IDLE_WAVEFORM_LEVELS;
+    let isIdleLook = true;
     let rawEnergy = 0;
+
     if (analyser && !isMicPausedRef.current && !isSpeakingBackRef.current) {
-      const data = new Uint8Array(analyser.frequencyBinCount);
-      analyser.getByteFrequencyData(data);
-      const step = Math.max(1, Math.floor(data.length / barCount));
-      for (let i = 0; i < barCount; i++) {
-        levels.push(data[i * step] / 255);
+      const binCount = analyser.frequencyBinCount;
+      if (
+        !freqDataBufferRef.current ||
+        freqDataBufferRef.current.length !== binCount
+      ) {
+        freqDataBufferRef.current = new Uint8Array(binCount);
       }
+      const data = freqDataBufferRef.current;
+      analyser.getByteFrequencyData(data);
+
+      const step = Math.max(1, Math.floor(data.length / barCount));
+      const buf = waveformLevelsBufferRef.current;
+      for (let i = 0; i < barCount; i++) {
+        buf[i] = data[i * step] / 255;
+      }
+      levelsToDraw = buf;
+      isIdleLook = false;
       rawEnergy = computeVoiceBandEnergy(data);
-    } else {
-      levels = Array.from({ length: barCount }, () => 0.1);
-      rawEnergy = 0;
     }
 
     // Exponential smoothing (attack 0.35, release 0.08) written directly to --energy
@@ -497,7 +592,7 @@ export function LiveInterpreterView({
       lastWrittenEnergyRef.current = nextEnergy;
     }
 
-    drawWaveformBars(levels);
+    drawWaveformBars(levelsToDraw, isIdleLook);
     rafRef.current = requestAnimationFrame(drawWaveform);
   };
 
@@ -550,8 +645,28 @@ export function LiveInterpreterView({
   };
 
   useEffect(() => {
+    const canvas = canvasRef.current;
+    refreshWaveformPalette(false);
+    if (canvas) {
+      syncCanvasBackingStore(canvas);
+    }
     drawIdleWaveform();
+
+    let observer: ResizeObserver | null = null;
+    if (canvas && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => {
+        syncCanvasBackingStore(canvas);
+        if (lastWaveformLevelsRef.current) {
+          drawWaveformBars(lastWaveformLevelsRef.current, false);
+        } else {
+          drawIdleWaveform();
+        }
+      });
+      observer.observe(canvas);
+    }
+
     return () => {
+      observer?.disconnect();
       cleanupSession(false);
     };
   }, []);
@@ -763,6 +878,7 @@ export function LiveInterpreterView({
         }
       }, 1000);
 
+      refreshWaveformPalette(false);
       drawWaveform();
     } catch (err) {
       cleanupSession(false);
@@ -1008,11 +1124,11 @@ export function LiveInterpreterView({
               </span>
               <canvas
                 ref={canvasRef}
-                width={220}
+                width={261}
                 height={28}
                 data-testid="live-waveform"
                 aria-label="Microphone sound level"
-                className="h-7 w-36 sm:w-48"
+                className="h-7 w-[176px] sm:w-[261px]"
               />
             </div>
 
