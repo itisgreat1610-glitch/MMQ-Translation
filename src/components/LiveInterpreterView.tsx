@@ -432,7 +432,7 @@ export function LiveInterpreterView({
     });
   };
 
-  const drawWaveform = () => {
+  const drawWaveformBars = (levels: readonly number[]) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -442,10 +442,23 @@ export function LiveInterpreterView({
     const height = canvas.height;
     ctx.clearRect(0, 0, width, height);
 
-    const analyser = captureRef.current?.analyser;
     const barCount = 44;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
+
+    for (let i = 0; i < barCount; i++) {
+      const level = Math.max(0.1, levels[i] ?? 0.1);
+      const barH = Math.max(4, Math.round(level * (height - 6)));
+      const x = i * (barWidth + gap);
+      const y = (height - barH) / 2;
+      ctx.fillStyle = level > 0.16 ? "#0D5C4B" : "#B8B0A2";
+      ctx.fillRect(x, y, barWidth, barH);
+    }
+  };
+
+  const drawWaveform = () => {
+    const analyser = captureRef.current?.analyser;
+    const barCount = 44;
 
     let levels: number[] = [];
     if (analyser && !isMicPausedRef.current && !isSpeakingBackRef.current) {
@@ -459,15 +472,7 @@ export function LiveInterpreterView({
       levels = Array.from({ length: barCount }, () => 0.1);
     }
 
-    for (let i = 0; i < barCount; i++) {
-      const level = Math.max(0.1, levels[i] ?? 0.1);
-      const barH = Math.max(4, Math.round(level * (height - 6)));
-      const x = i * (barWidth + gap);
-      const y = (height - barH) / 2;
-      ctx.fillStyle = level > 0.16 ? "#0D5C4B" : "#B8B0A2";
-      ctx.fillRect(x, y, barWidth, barH);
-    }
-
+    drawWaveformBars(levels);
     rafRef.current = requestAnimationFrame(drawWaveform);
   };
 
@@ -548,9 +553,12 @@ export function LiveInterpreterView({
       }
       setDemoOverride(mod.buildDemoState(mode, direction));
       if (mode === "live") {
-        stopSimulation = mod.startDemoEnergySimulation();
+        stopSimulation = mod.startDemoEnergySimulation((levels) => {
+          drawWaveformBars(levels);
+        });
       } else {
         document.documentElement.style.setProperty("--energy", "0");
+        drawIdleWaveform();
       }
     });
 
@@ -558,6 +566,7 @@ export function LiveInterpreterView({
       cancelled = true;
       stopSimulation?.();
       document.documentElement.style.setProperty("--energy", "0");
+      drawIdleWaveform();
     };
   }, [direction]);
 

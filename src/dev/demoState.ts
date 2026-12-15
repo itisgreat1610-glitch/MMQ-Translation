@@ -238,16 +238,46 @@ export function buildDemoState(
   }
 }
 
+export const DEMO_BAR_COUNT = 44;
+
+function fillDemoWaveformLevels(
+  out: number[],
+  elapsedSec: number,
+  energy: number
+): void {
+  const count = out.length;
+  for (let i = 0; i < count; i++) {
+    const pos = count > 1 ? i / (count - 1) : 0.5;
+    const envelope = 0.45 + 0.55 * Math.sin(Math.PI * pos);
+    const wave1 = 0.5 + 0.5 * Math.sin(pos * Math.PI * 5 - elapsedSec * 6.5);
+    const wave2 = 0.5 + 0.5 * Math.sin(pos * Math.PI * 11 + elapsedSec * 4.2);
+    const wave3 = 0.5 + 0.5 * Math.cos(pos * Math.PI * 17 - elapsedSec * 9.1);
+    const raw =
+      (0.12 + energy * 0.85) *
+      envelope *
+      (0.45 + 0.3 * wave1 + 0.15 * wave2 + 0.1 * wave3);
+    out[i] = Math.min(0.96, Math.max(0.1, raw));
+  }
+}
+
 /**
  * Simulates voice energy (0.1–0.8 sine at ~2 Hz) written directly to `--energy`
- * without triggering React re-renders. Respects `prefers-reduced-motion`.
+ * and 44 per-bar waveform levels delivered via callback without triggering React
+ * re-renders. Respects `prefers-reduced-motion`.
  */
-export function startDemoEnergySimulation(): () => void {
+export function startDemoEnergySimulation(
+  onLevels?: (levels: readonly number[]) => void
+): () => void {
   const root = document.documentElement;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const levels = new Array<number>(DEMO_BAR_COUNT).fill(0.1);
 
   if (reducedMotion) {
     root.style.setProperty("--energy", "0.450");
+    if (onLevels) {
+      fillDemoWaveformLevels(levels, 0.25, 0.45);
+      onLevels(levels);
+    }
     return () => {
       root.style.setProperty("--energy", "0");
     };
@@ -263,6 +293,10 @@ export function startDemoEnergySimulation(): () => void {
     if (Math.abs(energy - lastWritten) > 0.01) {
       root.style.setProperty("--energy", energy.toFixed(3));
       lastWritten = energy;
+    }
+    if (onLevels) {
+      fillDemoWaveformLevels(levels, elapsedSec, energy);
+      onLevels(levels);
     }
     rafId = requestAnimationFrame(tick);
   };
