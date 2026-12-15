@@ -7,7 +7,10 @@ import {
   Save,
   Loader2,
   AlertCircle,
+  SlidersHorizontal,
+  ChevronDown,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   LANGUAGES,
   SAMPLE_PHRASES,
@@ -34,10 +37,10 @@ interface TranslationResult {
 }
 
 const REGISTERS: { id: RegisterOption; label: string }[] = [
-  { id: "natural", label: "Natural" },
-  { id: "business", label: "Business" },
+  { id: "natural", label: "Everyday" },
+  { id: "business", label: "Polite Business" },
   { id: "medical", label: "Medical" },
-  { id: "legal", label: "Legal" },
+  { id: "legal", label: "Formal Legal" },
 ];
 
 export function DirectTextView({
@@ -56,6 +59,7 @@ export function DirectTextView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [showOptions, setShowOptions] = useState(false);
 
   const dirKey = getDirectionKey(direction.source, direction.target);
   const samples = SAMPLE_PHRASES[dirKey] ?? [];
@@ -65,7 +69,7 @@ export function DirectTextView({
   const handleTranslate = async (overrideText?: string) => {
     const textToTranslate = (overrideText ?? sourceText).trim();
     if (!textToTranslate) {
-      setErrorMsg("Enter text in the source panel before translating.");
+      setErrorMsg("Please type or tap a sample phrase before translating.");
       return;
     }
 
@@ -193,7 +197,7 @@ export function DirectTextView({
   };
 
   return (
-    <div className="flex flex-col">
+    <div className="space-y-6">
       <LanguagePairBar
         direction={direction}
         onSelectPair={(id) => {
@@ -205,15 +209,15 @@ export function DirectTextView({
         onSwap={handleSwapWithCarry}
       />
 
-      <div className="mx-auto w-full max-w-6xl space-y-5 p-5 lg:p-6">
-        {/* Controls strip */}
-        <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 md:flex-row md:items-center md:justify-between">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="text-xs font-medium text-slate-500">Register</span>
+      {/* Tone & Optional Settings */}
+      <div className="surface-card rounded-3xl px-5 py-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-sm font-semibold text-[#524E46]">Tone:</span>
             <div
               role="group"
               aria-label="Translation register"
-              className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5"
+              className="flex flex-wrap items-center gap-1.5 rounded-2xl bg-[#F6F3EC] p-1"
             >
               {REGISTERS.map((r) => (
                 <button
@@ -221,10 +225,10 @@ export function DirectTextView({
                   type="button"
                   aria-pressed={register === r.id}
                   onClick={() => setRegister(r.id)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                  className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
                     register === r.id
-                      ? "bg-white text-slate-900 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
+                      ? "bg-white text-[#181613] shadow-xs"
+                      : "text-[#524E46] hover:text-[#181613]"
                   }`}
                 >
                   {r.label}
@@ -233,214 +237,248 @@ export function DirectTextView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-              <input
-                type="checkbox"
-                checked={includePhonetic}
-                onChange={(e) => setIncludePhonetic(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-slate-300 accent-[#0F766E]"
-              />
-              Phonetic / Pinyin guide
-            </label>
-            <input
-              type="text"
-              aria-label="Glossary terms"
-              value={glossary}
-              onChange={(e) => setGlossary(e.target.value)}
-              placeholder="Glossary terms (optional)"
-              className="w-48 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
-            />
-          </div>
-        </div>
-
-        {/* Dual Pane Editor */}
-        <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-2">
-          {/* Source Pane */}
-          <div className="flex flex-col rounded-xl border border-slate-200 bg-white">
-            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3">
-              <label
-                htmlFor="source-text-input"
-                className="text-xs font-semibold text-slate-900"
-              >
-                {sourceMeta.name} ({sourceMeta.nativeName})
-              </label>
-              <span className="font-mono text-xs tabular-nums text-slate-400">
-                {sourceText.length} / 8,000
-              </span>
-            </div>
-
-            <textarea
-              id="source-text-input"
-              rows={8}
-              maxLength={8000}
-              value={sourceText}
-              onChange={(e) => setSourceText(e.target.value)}
-              placeholder={`Enter ${sourceMeta.name} text to translate directly into ${targetMeta.name}...`}
-              className="w-full flex-1 resize-none border-0 bg-transparent px-5 py-4 text-base leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none"
-            />
-
-            {/* Sample phrases + Translate action */}
-            <div className="border-t border-slate-100 px-5 py-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs text-slate-500">Quick sample:</span>
-                  {samples.map((sample) => (
-                    <button
-                      key={sample.label}
-                      type="button"
-                      onClick={() => {
-                        setSourceText(sample.text);
-                        setErrorMsg(null);
-                      }}
-                      className="text-xs font-medium text-[#0F766E] underline-offset-2 hover:underline"
-                    >
-                      {sample.label}
-                    </button>
-                  ))}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isTranslating}
-                  onClick={() => void handleTranslate()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2 text-sm font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#0D625B] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E] disabled:opacity-60"
-                >
-                  {isTranslating ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      Translating...
-                    </>
-                  ) : (
-                    <>
-                      <Languages className="h-4 w-4" aria-hidden="true" />
-                      Translate
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Target Pane */}
-          <div className="flex flex-col rounded-xl border border-slate-200 bg-white">
-            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3">
-              <span className="text-xs font-semibold text-[#0F766E]">
-                {targetMeta.name} ({targetMeta.nativeName})
-              </span>
-              {savedNotice && (
-                <span className="text-xs font-medium text-[#16A34A]">
-                  Saved to Sessions
-                </span>
-              )}
-            </div>
-
-            <div
-              aria-live="polite"
-              data-testid="translation-output"
-              className="flex flex-1 flex-col justify-between px-5 py-4"
-            >
-              {isTranslating ? (
-                <div className="space-y-3 py-2">
-                  <div className="h-4 w-5/6 animate-pulse rounded bg-slate-100" />
-                  <div className="h-4 w-4/6 animate-pulse rounded bg-slate-100" />
-                  <div className="h-4 w-3/6 animate-pulse rounded bg-slate-100" />
-                </div>
-              ) : result?.translatedText ? (
-                <div className="space-y-4">
-                  <p className="text-base font-medium leading-relaxed text-slate-900">
-                    {result.translatedText}
-                  </p>
-                  {result.phoneticGuide && (
-                    <div className="border-t border-slate-100 pt-3">
-                      <p className="text-xs font-medium text-slate-500">
-                        Pronunciation / Romanization
-                      </p>
-                      <p className="mt-1 text-sm text-slate-700">
-                        {result.phoneticGuide}
-                      </p>
-                    </div>
-                  )}
-                  {result.registerNotes && (
-                    <div className="border-t border-slate-100 pt-3">
-                      <p className="text-xs font-medium text-slate-500">
-                        Usage note
-                      </p>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                        {result.registerNotes}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p className="py-4 text-sm text-slate-400">
-                  Direct {targetMeta.name} translation will appear here.
-                </p>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 px-5 py-3.5">
-              <button
-                type="button"
-                disabled={!result?.translatedText || isSpeaking}
-                onClick={() => void handleSpeak()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50 disabled:opacity-40"
-              >
-                {isSpeaking ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    Speaking...
-                  </>
-                ) : (
-                  <>
-                    <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    Listen
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                disabled={!result?.translatedText}
-                onClick={() => void handleCopy()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50 disabled:opacity-40"
-              >
-                {copied ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    Copy
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                disabled={!result?.translatedText}
-                onClick={handleSave}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50 disabled:opacity-40"
-              >
-                <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                Save to Sessions
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {errorMsg && (
-          <div
-            role="alert"
-            className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          <button
+            type="button"
+            aria-expanded={showOptions}
+            onClick={() => setShowOptions((s) => !s)}
+            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-1.5 text-sm font-semibold text-[#3A3731] transition-colors hover:bg-[#EFECE4]"
           >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#DC2626]" aria-hidden="true" />
-            <span>{errorMsg}</span>
-          </div>
-        )}
+            <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+            <span>Pronunciation & Terms</span>
+            <ChevronDown
+              className={`h-4 w-4 transition-transform ${showOptions ? "rotate-180" : ""}`}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+
+        <AnimatePresence initial={false}>
+          {showOptions && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.2 }}
+              className="overflow-hidden"
+            >
+              <div className="mt-4 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <label className="inline-flex cursor-pointer items-center gap-2.5 text-base font-medium text-[#181613]">
+                  <input
+                    type="checkbox"
+                    checked={includePhonetic}
+                    onChange={(e) => setIncludePhonetic(e.target.checked)}
+                    className="h-5 w-5 rounded border-[#181613]/25 accent-[#0D5C4B]"
+                  />
+                  <span>Show pronunciation / Pinyin reading guide</span>
+                </label>
+                <input
+                  type="text"
+                  aria-label="Glossary terms"
+                  value={glossary}
+                  onChange={(e) => setGlossary(e.target.value)}
+                  placeholder="Special names or words (optional)"
+                  className="min-h-[46px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2 text-base text-[#181613] placeholder:text-[#8E877B] focus:border-[#0D5C4B] focus:bg-white focus:outline-none sm:w-80"
+                />
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
+
+      {/* Dual Large-Print Editor */}
+      <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
+        {/* Source Pane */}
+        <div className="surface-card flex flex-col rounded-3xl overflow-hidden">
+          <div className="flex items-center justify-between border-b border-[#181613]/[0.07] px-6 py-4">
+            <label
+              htmlFor="source-text-input"
+              className="text-base font-bold text-[#181613]"
+            >
+              {sourceMeta.name}{" "}
+              <span className="font-normal text-[#524E46]">
+                ({sourceMeta.nativeName})
+              </span>
+            </label>
+            <span className="font-mono text-xs tabular-nums text-[#787268]">
+              {sourceText.length} / 8,000
+            </span>
+          </div>
+
+          <textarea
+            id="source-text-input"
+            rows={7}
+            maxLength={8000}
+            value={sourceText}
+            onChange={(e) => setSourceText(e.target.value)}
+            placeholder={`Type or paste ${sourceMeta.name} here...`}
+            className="w-full flex-1 resize-none border-0 bg-transparent px-6 py-5 text-lg sm:text-xl leading-relaxed text-[#181613] placeholder:text-[#9B9488] focus:outline-none"
+          />
+
+          <div className="border-t border-[#181613]/[0.07] bg-[#FAF8F4] px-6 py-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium text-[#787268]">
+                  Try sample:
+                </span>
+                {samples.map((sample) => (
+                  <button
+                    key={sample.label}
+                    type="button"
+                    onClick={() => {
+                      setSourceText(sample.text);
+                      setErrorMsg(null);
+                    }}
+                    className="rounded-full bg-white px-3 py-1 text-sm font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 transition-colors hover:bg-[#E8F3EF]"
+                  >
+                    {sample.label}
+                  </button>
+                ))}
+              </div>
+
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.98 }}
+                disabled={isTranslating}
+                onClick={() => void handleTranslate()}
+                className="inline-flex min-h-[52px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-7 py-3 text-base font-semibold text-white shadow-sm whitespace-nowrap shrink-0 transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
+              >
+                {isTranslating ? (
+                  <>
+                    <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                    <span>Translating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Languages className="h-5 w-5" aria-hidden="true" />
+                    <span>Translate</span>
+                  </>
+                )}
+              </motion.button>
+            </div>
+          </div>
+        </div>
+
+        {/* Target Pane */}
+        <div className="surface-card flex flex-col rounded-3xl overflow-hidden">
+          <div className="flex items-center justify-between border-b border-[#181613]/[0.07] px-6 py-4">
+            <span className="text-base font-bold text-[#0D5C4B]">
+              {targetMeta.name}{" "}
+              <span className="font-normal text-[#3A6B5F]">
+                ({targetMeta.nativeName})
+              </span>
+            </span>
+            {savedNotice && (
+              <span className="rounded-full bg-[#E8F3EF] px-3 py-0.5 text-xs font-semibold text-[#0D5C4B]">
+                Saved to Notes
+              </span>
+            )}
+          </div>
+
+          <div
+            aria-live="polite"
+            data-testid="translation-output"
+            className="flex flex-1 flex-col justify-between px-6 py-5"
+          >
+            {isTranslating ? (
+              <div className="space-y-4 py-2">
+                <div className="h-5 w-5/6 animate-pulse rounded-lg bg-[#EFECE4]" />
+                <div className="h-5 w-4/6 animate-pulse rounded-lg bg-[#EFECE4]" />
+                <div className="h-5 w-3/6 animate-pulse rounded-lg bg-[#EFECE4]" />
+              </div>
+            ) : result?.translatedText ? (
+              <div className="space-y-5">
+                <p className="text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
+                  {result.translatedText}
+                </p>
+                {result.phoneticGuide && (
+                  <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#181613]/[0.06]">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#787268]">
+                      How to pronounce
+                    </p>
+                    <p className="mt-1 text-base leading-relaxed text-[#3A3731]">
+                      {result.phoneticGuide}
+                    </p>
+                  </div>
+                )}
+                {result.registerNotes && (
+                  <div className="border-t border-[#181613]/[0.07] pt-3.5">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#787268]">
+                      Note
+                    </p>
+                    <p className="mt-1 text-sm leading-relaxed text-[#524E46]">
+                      {result.registerNotes}
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="py-6 text-lg text-[#9B9488]">
+                Your {targetMeta.name} translation will appear here in large print.
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-[#181613]/[0.07] bg-[#FAF8F4] px-6 py-4">
+            <button
+              type="button"
+              disabled={!result?.translatedText || isSpeaking}
+              onClick={() => void handleSpeak()}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-[#0D5C4B] px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#094538] disabled:opacity-40"
+            >
+              {isSpeaking ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>Speaking...</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="h-4 w-4" aria-hidden="true" />
+                  <span>Read Aloud</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={!result?.translatedText}
+              onClick={() => void handleCopy()}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={!result?.translatedText}
+              onClick={handleSave}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+            >
+              <Save className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+              <span>Save</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 px-5 py-4 text-base text-red-900"
+        >
+          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]" aria-hidden="true" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
     </div>
   );
 }

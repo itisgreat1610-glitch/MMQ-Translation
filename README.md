@@ -1,20 +1,31 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# MMQTranslator
 
-# Run and deploy your AI Studio app
-
-This contains everything you need to run your app locally.
-
-View your app in AI Studio: https://ai.studio/apps/25b209e5-9911-45d7-9d04-0816a367dd25
+Real-time direct speech and text translation studio for **Khmer, Vietnamese, Chinese, and English**, built with React, Vite, Express, WebSockets (`ws`), and Google Gemini.
 
 ## Run Locally
 
-**Prerequisites:**  Node.js
-
+**Prerequisites:** Node.js `>= 22`
 
 1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+   ```bash
+   npm install
+   ```
+2. Optional for live translation — copy `.env.example` to `.env` and set `GEMINI_API_KEY`:
+   ```bash
+   cp .env.example .env
+   ```
+   *(The server also boots cleanly without `GEMINI_API_KEY` for UI/preview testing.)*
+3. Development mode:
+   ```bash
+   npm run dev
+   ```
+4. Production build & run:
+   ```bash
+   npm run build
+   npm start
+   ```
+
+## Deploy
+
+- **Render Free Tier (Singapore, no credit card):** Uses `render.yaml` (`healthCheckPath: /api/health`). Set `GEMINI_API_KEY` in Environment when ready.
+- **Google Cloud Run (`asia-southeast1`):** Uses `Dockerfile` (`PORT=8080`, `--timeout=3600`, `--max-instances=1` for in-memory Group Rooms).

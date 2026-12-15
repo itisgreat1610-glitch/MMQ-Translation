@@ -14,7 +14,10 @@ import {
   AlertCircle,
   Loader2,
   Headphones,
+  SlidersHorizontal,
+  ChevronDown,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   LANGUAGE_PAIRS,
   LANGUAGES,
@@ -54,7 +57,7 @@ interface GroupRoomViewProps {
 
 const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
   { id: "off", label: "Off" },
-  { id: "balanced", label: "Balanced" },
+  { id: "balanced", label: "Normal" },
   { id: "strong", label: "Strong" },
 ];
 
@@ -98,6 +101,7 @@ export function GroupRoomView({
   const [isOutputMuted, setIsOutputMuted] = useState(false);
   const [hasBufferedSpeech, setHasBufferedSpeech] = useState(false);
   const [quickText, setQuickText] = useState("");
+  const [showRoomSettings, setShowRoomSettings] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const captureRef = useRef<NoiseReducedCapture | null>(null);
@@ -154,14 +158,14 @@ export function GroupRoomView({
     const barCount = 36;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
-    ctx.fillStyle = "#CBD5E1";
+    ctx.fillStyle = "#D6CFC2";
     for (let i = 0; i < barCount; i++) {
       const barH = 3;
       const x = i * (barWidth + gap);
       const y = (height - barH) / 2;
       ctx.fillRect(x, y, barWidth, barH);
     }
-  }, [room, isCapturingMic]);
+  }, [room, isCapturingMic, showRoomSettings]);
 
   const playNextQueuedAudio = () => {
     if (isPlayingAudioRef.current || isOutputMutedRef.current) return;
@@ -186,7 +190,10 @@ export function GroupRoomView({
 
   const drawWaveform = () => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) {
+      rafRef.current = requestAnimationFrame(drawWaveform);
+      return;
+    }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
@@ -195,7 +202,7 @@ export function GroupRoomView({
     ctx.clearRect(0, 0, width, height);
 
     const analyser = captureRef.current?.analyser;
-    const barCount = 40;
+    const barCount = 36;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
 
@@ -208,15 +215,15 @@ export function GroupRoomView({
         levels.push(data[i * step] / 255);
       }
     } else {
-      levels = Array.from({ length: barCount }, () => 0.06);
+      levels = Array.from({ length: barCount }, () => 0.08);
     }
 
     for (let i = 0; i < barCount; i++) {
-      const level = Math.max(0.06, levels[i] ?? 0.06);
-      const barH = Math.max(3, Math.round(level * (height - 8)));
+      const level = Math.max(0.08, levels[i] ?? 0.08);
+      const barH = Math.max(3, Math.round(level * (height - 6)));
       const x = i * (barWidth + gap);
       const y = (height - barH) / 2;
-      ctx.fillStyle = level > 0.14 ? "#0F766E" : "#CBD5E1";
+      ctx.fillStyle = level > 0.15 ? "#0D5C4B" : "#D6CFC2";
       ctx.fillRect(x, y, barWidth, barH);
     }
 
@@ -286,7 +293,7 @@ export function GroupRoomView({
         currentRoom.floorHolderId !== selfIdRef.current
       ) {
         setErrorMsg(
-          `${currentRoom.floorHolderName ?? "Another participant"} currently has the mic.`
+          `${currentRoom.floorHolderName ?? "Another person"} is speaking right now.`
         );
         return;
       }
@@ -302,7 +309,6 @@ export function GroupRoomView({
         deviceId: selectedDeviceId || undefined,
         noiseReduction,
         onAudioFrame: (frame) => {
-          // Do not capture while our own earbuds/speakers are playing another person's reply
           if (isPlayingAudioRef.current) return;
 
           const now = Date.now();
@@ -328,7 +334,6 @@ export function GroupRoomView({
             const totalMs = now - speechStartRef.current;
             if (silenceMs >= SILENCE_FLUSH_MS || totalMs >= MAX_TURN_MS) {
               sendTurnToRoom(false);
-              // In 2-language dialogue mode, auto-release floor after delivering a turn so the partner can reply immediately
               if (roomRef.current?.mode === "dialogue") {
                 stopMicCapture(false);
               }
@@ -434,7 +439,6 @@ export function GroupRoomView({
             };
           });
 
-          // Play translated audio ONLY for listeners / opposite-language participants (never echo to speaker!)
           const myLang = myLanguageRef.current;
           if (
             incoming.speakerId !== selfIdRef.current &&
@@ -650,74 +654,171 @@ export function GroupRoomView({
   }, [room]);
 
   // ============================================================
-  // Lobby View (Create or Join Multi-Device Room)
+  // Lobby View (Start or Join a Room)
   // ============================================================
   if (!room) {
     return (
-      <div className="mx-auto w-full max-w-6xl space-y-6 p-5 lg:p-6">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-slate-900">
-            Multi-Device Translation Rooms (5–10 Devices)
-          </h2>
-          <p className="max-w-3xl text-sm text-slate-600">
-            Connect multiple phones or laptops into one live room. Broadcast one Bluetooth speaker microphone to up to 10 listener earbuds, or run a two-language group meeting with turn-taking floor lock.
+      <div className="space-y-6">
+        <div className="surface-card rounded-3xl p-6 sm:p-8">
+          <h1 className="font-editorial text-3xl text-[#181613] sm:text-4xl">
+            Connect multiple phones in one live room
+          </h1>
+          <p className="mt-2 max-w-2xl text-base leading-relaxed text-[#524E46]">
+            One speaker can talk while up to 10 family members or colleagues listen in their own language on earbuds, or everyone can take turns speaking.
           </p>
         </div>
 
         {errorMsg && (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+            className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 px-5 py-4 text-base text-red-900"
           >
             <AlertCircle
-              className="mt-0.5 h-4 w-4 shrink-0 text-[#DC2626]"
+              className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]"
               aria-hidden="true"
             />
             <span>{errorMsg}</span>
           </div>
         )}
 
-        <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-2">
-          {/* Create Room Card */}
+        <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
+          {/* Join Existing Room (First on mobile for invited elders!) */}
           <section
-            aria-label="Create a multi-device room"
-            className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5"
+            aria-label="Join an existing room"
+            className={`surface-card flex flex-col justify-between rounded-3xl p-6 sm:p-7 ${
+              initialRoomCode ? "ring-2 ring-[#0D5C4B]/35" : ""
+            }`}
           >
-            <div className="space-y-4">
+            <div className="space-y-5">
               <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Host a New Room
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Start a room and share the 6-character code or link with your group.
+                <span className="inline-block rounded-full bg-[#FAF8F4] px-3 py-1 text-xs font-semibold uppercase tracking-wider text-[#0D5C4B] border border-[#181613]/[0.06]">
+                  For Listeners & Guests
+                </span>
+                <h2 className="mt-2.5 text-2xl font-bold text-[#181613]">
+                  Join a Room with Code
+                </h2>
+                <p className="mt-1 text-base text-[#524E46]">
+                  Type the short code from the speaker&apos;s screen.
                 </p>
               </div>
 
               <div>
-                <span className="block text-xs font-medium text-slate-700">
-                  Meeting topology
+                <label
+                  htmlFor="join-room-code"
+                  className="block text-sm font-semibold text-[#181613]"
+                >
+                  Room Code
+                </label>
+                <input
+                  id="join-room-code"
+                  type="text"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(normalizeRoomCode(e.target.value))}
+                  placeholder="MK-48A2"
+                  className="mt-2 min-h-[60px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-3 text-center font-mono text-2xl font-semibold uppercase tracking-[0.22em] text-[#181613] placeholder:text-[#A39C90] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="join-name-input"
+                    className="block text-sm font-semibold text-[#181613]"
+                  >
+                    Your Name
+                  </label>
+                  <input
+                    id="join-name-input"
+                    type="text"
+                    value={joinName}
+                    onChange={(e) => setJoinName(e.target.value)}
+                    placeholder="Your name"
+                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="join-lang-select"
+                    className="block text-sm font-semibold text-[#181613]"
+                  >
+                    Language You Want to Hear
+                  </label>
+                  <select
+                    id="join-lang-select"
+                    value={joinLang}
+                    onChange={(e) => setJoinLang(e.target.value as LangCode)}
+                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                  >
+                    <option value="km">Khmer (ភាសាខ្មែរ)</option>
+                    <option value="vi">Vietnamese (Tiếng Việt)</option>
+                    <option value="zh">Chinese (中文)</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </div>
+
+              <p className="rounded-2xl bg-[#FAF8F4] px-4 py-3 text-sm leading-relaxed text-[#524E46] border border-[#181613]/[0.05]">
+                Tip: Wear earphones if you are sitting in the same room so voices stay crisp and clear.
+              </p>
+            </div>
+
+            <div className="mt-6 pt-2">
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.98 }}
+                disabled={isBusy}
+                onClick={() => void handleJoinRoom()}
+                className="inline-flex min-h-[58px] w-full items-center justify-center gap-2 rounded-2xl bg-[#181613] px-6 py-3.5 text-lg font-semibold text-white shadow-sm transition-colors hover:bg-[#2F2B25] disabled:opacity-60"
+              >
+                {isBusy ? "Joining..." : "Join Room"}
+              </motion.button>
+            </div>
+          </section>
+
+          {/* Start a New Room */}
+          <section
+            aria-label="Create a multi-device room"
+            className="surface-card flex flex-col justify-between rounded-3xl p-6 sm:p-7"
+          >
+            <div className="space-y-5">
+              <div>
+                <span className="inline-block rounded-full bg-[#E8F3EF] px-3 py-1 text-xs font-semibold uppercase tracking-wider text-[#0D5C4B]">
+                  For Host / Main Speaker
+                </span>
+                <h2 className="mt-2.5 text-2xl font-bold text-[#181613]">
+                  Start a New Room
+                </h2>
+                <p className="mt-1 text-base text-[#524E46]">
+                  Create a room and share the code or link with everyone.
+                </p>
+              </div>
+
+              <div>
+                <span className="block text-sm font-semibold text-[#181613]">
+                  How will you use this room?
                 </span>
                 <div
                   role="group"
                   aria-label="Room mode"
-                  className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2"
+                  className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2"
                 >
                   <button
                     type="button"
                     aria-pressed={createMode === "broadcast"}
                     onClick={() => setCreateMode("broadcast")}
-                    className={`rounded-lg border p-3 text-left transition-colors ${
+                    className={`min-h-[88px] rounded-2xl border p-4 text-left transition-all ${
                       createMode === "broadcast"
-                        ? "border-[#0F766E] bg-[#0F766E]/[0.04]"
-                        : "border-slate-200 bg-white hover:bg-slate-50"
+                        ? "border-[#0D5C4B] bg-[#E8F3EF]/60 ring-1 ring-[#0D5C4B]"
+                        : "border-[#181613]/12 bg-white hover:bg-[#FAF8F4]"
                     }`}
                   >
-                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
-                      <Radio className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
-                      1 Speaker → Listeners
+                    <div className="flex items-center gap-2 text-base font-bold text-[#181613]">
+                      <Radio className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+                      <span>1 Speaker → Group</span>
                     </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                      Bluetooth mic on host; 5–10 phones hear direct voice in their chosen language.
+                    <p className="mt-1 text-sm text-[#524E46]">
+                      You speak; up to 10 people listen in their chosen language.
                     </p>
                   </button>
 
@@ -725,30 +826,30 @@ export function GroupRoomView({
                     type="button"
                     aria-pressed={createMode === "dialogue"}
                     onClick={() => setCreateMode("dialogue")}
-                    className={`rounded-lg border p-3 text-left transition-colors ${
+                    className={`min-h-[88px] rounded-2xl border p-4 text-left transition-all ${
                       createMode === "dialogue"
-                        ? "border-[#0F766E] bg-[#0F766E]/[0.04]"
-                        : "border-slate-200 bg-white hover:bg-slate-50"
+                        ? "border-[#0D5C4B] bg-[#E8F3EF]/60 ring-1 ring-[#0D5C4B]"
+                        : "border-[#181613]/12 bg-white hover:bg-[#FAF8F4]"
                     }`}
                   >
-                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
-                      <Users className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
-                      2-Language Dialogue
+                    <div className="flex items-center gap-2 text-base font-bold text-[#181613]">
+                      <Users className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+                      <span>Group Discussion</span>
                     </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                      Group takes turns speaking across 2 languages with single-speaker floor lock.
+                    <p className="mt-1 text-sm text-[#524E46]">
+                      Everyone takes turns speaking across two languages.
                     </p>
                   </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <label
                     htmlFor="host-name-input"
-                    className="block text-xs font-medium text-slate-700"
+                    className="block text-sm font-semibold text-[#181613]"
                   >
-                    Your display name
+                    Your Name
                   </label>
                   <input
                     id="host-name-input"
@@ -756,7 +857,7 @@ export function GroupRoomView({
                     value={hostName}
                     onChange={(e) => setHostName(e.target.value)}
                     placeholder="Main Speaker"
-                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
                   />
                 </div>
 
@@ -764,9 +865,9 @@ export function GroupRoomView({
                   <div>
                     <label
                       htmlFor="host-lang-select"
-                      className="block text-xs font-medium text-slate-700"
+                      className="block text-sm font-semibold text-[#181613]"
                     >
-                      Main speaker language
+                      Language You Speak
                     </label>
                     <select
                       id="host-lang-select"
@@ -774,7 +875,7 @@ export function GroupRoomView({
                       onChange={(e) =>
                         setCreateHostLang(e.target.value as LangCode)
                       }
-                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                      className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
                     >
                       <option value="km">Khmer (ភាសាខ្មែរ) → VI / EN / ZH</option>
                       <option value="vi">Vietnamese (Tiếng Việt) → KM</option>
@@ -786,15 +887,15 @@ export function GroupRoomView({
                   <div>
                     <label
                       htmlFor="dialogue-pair-select"
-                      className="block text-xs font-medium text-slate-700"
+                      className="block text-sm font-semibold text-[#181613]"
                     >
-                      Dialogue language pair
+                      Two Languages
                     </label>
                     <select
                       id="dialogue-pair-select"
                       value={createPairId}
                       onChange={(e) => setCreatePairId(e.target.value as PairId)}
-                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none"
+                      className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
                     >
                       {LANGUAGE_PAIRS.map((p) => (
                         <option key={p.id} value={p.id}>
@@ -809,125 +910,38 @@ export function GroupRoomView({
               <div>
                 <label
                   htmlFor="room-glossary-input"
-                  className="block text-xs font-medium text-slate-700"
+                  className="block text-sm font-semibold text-[#181613]"
                 >
-                  Shared meeting glossary (optional)
+                  Special Names or Words (Optional)
                 </label>
                 <input
                   id="room-glossary-input"
                   type="text"
                   value={createGlossary}
                   onChange={(e) => setCreateGlossary(e.target.value)}
-                  placeholder="e.g., Sihanoukville, Bavet, Container #12"
-                  className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
+                  placeholder="e.g., Sihanoukville, Bavet, Doctor Sok"
+                  className="mt-2 min-h-[48px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] placeholder:text-[#8E877B] focus:border-[#0D5C4B] focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="mt-5 border-t border-slate-100 pt-4">
-              <button
+            <div className="mt-6 pt-2">
+              <motion.button
                 type="button"
+                whileTap={{ scale: 0.98 }}
                 disabled={isBusy}
                 onClick={() => void handleCreateRoom()}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#0D625B] disabled:opacity-60"
+                className="inline-flex min-h-[58px] w-full items-center justify-center gap-2 rounded-2xl bg-[#0D5C4B] px-6 py-3.5 text-lg font-semibold text-white shadow-md transition-colors hover:bg-[#094538] disabled:opacity-60"
               >
                 {isBusy ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    Creating room...
+                    <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                    <span>Starting room...</span>
                   </>
                 ) : (
-                  "Create & Enter Room"
+                  "Start New Room"
                 )}
-              </button>
-            </div>
-          </section>
-
-          {/* Join Room Card */}
-          <section
-            aria-label="Join an existing room"
-            className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5"
-          >
-            <div className="space-y-4">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Join Existing Room
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Enter the Room Code from the host device to listen or take turns speaking.
-                </p>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="join-room-code"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  Room Code
-                </label>
-                <input
-                  id="join-room-code"
-                  type="text"
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(normalizeRoomCode(e.target.value))}
-                  placeholder="MK-48A2"
-                  className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm uppercase tracking-wider text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="join-name-input"
-                    className="block text-xs font-medium text-slate-700"
-                  >
-                    Your name
-                  </label>
-                  <input
-                    id="join-name-input"
-                    type="text"
-                    value={joinName}
-                    onChange={(e) => setJoinName(e.target.value)}
-                    placeholder="Listener 1"
-                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="join-lang-select"
-                    className="block text-xs font-medium text-slate-700"
-                  >
-                    My language (earbuds)
-                  </label>
-                  <select
-                    id="join-lang-select"
-                    value={joinLang}
-                    onChange={(e) => setJoinLang(e.target.value as LangCode)}
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none"
-                  >
-                    <option value="km">Khmer (ភាសាខ្មែរ)</option>
-                    <option value="vi">Vietnamese (Tiếng Việt)</option>
-                    <option value="zh">Chinese (中文)</option>
-                    <option value="en">English</option>
-                  </select>
-                </div>
-              </div>
-
-              <p className="rounded-lg border border-slate-100 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600">
-                Wear earbuds when joining from the same physical room so translated audio plays cleanly without triggering nearby microphones.
-              </p>
-            </div>
-
-            <div className="mt-5 border-t border-slate-100 pt-4">
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => void handleJoinRoom()}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-50 disabled:opacity-60"
-              >
-                Join Room
-              </button>
+              </motion.button>
             </div>
           </section>
         </div>
@@ -946,46 +960,45 @@ export function GroupRoomView({
     room.floorHolderId !== selfId;
 
   return (
-    <div className="mx-auto w-full max-w-6xl space-y-5 p-5 lg:p-6">
-      {/* Room Header Bar */}
+    <div className="space-y-6">
+      {/* Room Header Card */}
       <section
         aria-label="Active room header"
-        className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-5 lg:flex-row lg:items-center lg:justify-between"
+        className="surface-card flex flex-col gap-5 rounded-3xl p-6 lg:flex-row lg:items-center lg:justify-between"
       >
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="font-mono text-lg font-semibold tracking-wider text-slate-900">
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="rounded-2xl bg-[#FAF8F4] px-4 py-1.5 font-mono text-2xl font-bold tracking-[0.18em] text-[#181613] border border-[#181613]/10">
               {room.roomCode}
             </span>
-            <span className="text-xs text-slate-500">
-              · {room.mode === "broadcast" ? "Broadcast (1 Speaker → Listeners)" : "2-Language Group Dialogue"}
-            </span>
-            <span className="text-xs font-medium text-[#16A34A]">
-              · {wsConnected ? `${room.participants.length} connected` : "Reconnecting..."}
+            <span className="inline-flex items-center gap-2 rounded-full bg-[#E8F3EF] px-3.5 py-1 text-sm font-semibold text-[#0D5C4B]">
+              {wsConnected
+                ? `${room.participants.length} ${room.participants.length === 1 ? "person" : "people"} connected`
+                : "Reconnecting..."}
             </span>
           </div>
-          <p className="text-xs text-slate-500">
+          <p className="text-base text-[#524E46]">
             {room.mode === "broadcast"
-              ? `Main speaker speaks ${LANGUAGES[room.hostLanguage].name}. Server translates once per active listener language.`
-              : `Pair: ${LANGUAGE_PAIRS.find((p) => p.id === room.pairId)?.label}. Only one speaker holds the mic at a time.`}
+              ? `Speaker speaks ${LANGUAGES[room.hostLanguage].name}. Share this code so others can listen.`
+              : `${LANGUAGE_PAIRS.find((p) => p.id === room.pairId)?.label} conversation — tap the button when it is your turn to speak.`}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             onClick={() => void handleCopyInviteLink()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 whitespace-nowrap hover:bg-slate-50"
+            className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-[#0D5C4B] px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#094538]"
           >
             {copiedLink ? (
               <>
-                <Check className="h-3.5 w-3.5 text-[#16A34A]" aria-hidden="true" />
-                Link Copied
+                <Check className="h-4 w-4" aria-hidden="true" />
+                <span>Invite Link Copied</span>
               </>
             ) : (
               <>
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                Copy Join Link
+                <Copy className="h-4 w-4" aria-hidden="true" />
+                <span>Copy Invite Link</span>
               </>
             )}
           </button>
@@ -994,19 +1007,19 @@ export function GroupRoomView({
             type="button"
             disabled={room.messages.length === 0}
             onClick={handleSaveRoomTranscript}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 whitespace-nowrap hover:bg-slate-50 disabled:opacity-40"
+            className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] whitespace-nowrap hover:bg-[#F6F3EC] disabled:opacity-40"
           >
-            <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            {savedNotice ? "Saved" : "Save Transcript"}
+            <Save className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+            <span>{savedNotice ? "Saved" : "Save Notes"}</span>
           </button>
 
           <button
             type="button"
             onClick={handleLeaveRoom}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-[#DC2626] whitespace-nowrap hover:bg-red-50"
+            className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-red-200 bg-red-50/70 px-4 py-2.5 text-sm font-semibold text-[#C92A2A] whitespace-nowrap hover:bg-red-100/70"
           >
-            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-            Leave
+            <LogOut className="h-4 w-4" aria-hidden="true" />
+            <span>Leave</span>
           </button>
         </div>
       </section>
@@ -1014,90 +1027,92 @@ export function GroupRoomView({
       {errorMsg && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className="flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 px-5 py-4 text-base text-red-900"
         >
           <AlertCircle
-            className="mt-0.5 h-4 w-4 shrink-0 text-[#DC2626]"
+            className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]"
             aria-hidden="true"
           />
           <span>{errorMsg}</span>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Left 8 Columns: Controls + Transcript */}
-        <div className="space-y-5 lg:col-span-8">
-          {/* Audio / Speaking Controls */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Left 8 Columns: Controls + Large-Print Feed */}
+        <div className="space-y-6 lg:col-span-8">
           <section
             aria-label="Room audio controls"
-            className="rounded-xl border border-slate-200 bg-white p-5"
+            className="surface-card rounded-3xl p-6"
           >
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2.5 text-xl font-bold text-[#181613]">
                   {canSpeak ? (
                     <>
-                      <Mic className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                      <Mic className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
                       <span>
                         {room.mode === "broadcast"
-                          ? "Speaker Broadcast Microphone"
-                          : `Speaking as ${LANGUAGES[myLanguage].name}`}
+                          ? "Speaker Microphone"
+                          : `Speaking in ${LANGUAGES[myLanguage].name}`}
                       </span>
                     </>
                   ) : (
                     <>
-                      <Headphones className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
-                      <span>Listener Earbuds Mode</span>
+                      <Headphones className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+                      <span>Listening in {LANGUAGES[myLanguage].name}</span>
                     </>
                   )}
                 </div>
-                <p className="text-xs text-slate-500">
+                <p className="text-base text-[#524E46]">
                   {translatingNotice
                     ? translatingNotice
                     : floorTakenByOther
-                      ? `${room.floorHolderName} currently holds the microphone...`
+                      ? `${room.floorHolderName} is speaking now — please wait.`
                       : canSpeak
-                        ? room.mode === "broadcast"
-                          ? "Speak into your Bluetooth mic; pause briefly after each phrase to broadcast."
-                          : "Take the mic when it is your turn; it releases automatically when you finish."
-                        : `Listening live in ${LANGUAGES[myLanguage].name}. Switch hearing language anytime.`}
+                        ? "Tap the green button, speak clearly, and pause briefly after each sentence."
+                        : "Translated voice and big text captions appear automatically."}
                 </p>
               </div>
 
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-2.5">
                 {canSpeak && (
                   <>
                     {!isCapturingMic ? (
-                      <button
+                      <motion.button
                         type="button"
+                        whileTap={{ scale: 0.98 }}
                         disabled={floorTakenByOther || !wsConnected}
                         onClick={() => void startMicCapture()}
-                        className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2.5 text-xs font-medium text-white whitespace-nowrap transition-colors hover:bg-[#0D625B] disabled:opacity-40"
+                        className="inline-flex min-h-[56px] items-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-sm whitespace-nowrap transition-colors hover:bg-[#094538] disabled:opacity-45"
                       >
-                        <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-                        {room.mode === "broadcast"
-                          ? "Start Broadcasting"
-                          : "Take Mic & Speak"}
-                      </button>
+                        <Mic className="h-5 w-5" aria-hidden="true" />
+                        <span>
+                          {room.mode === "broadcast"
+                            ? "Start Speaking"
+                            : "Tap to Speak"}
+                        </span>
+                      </motion.button>
                     ) : (
                       <>
-                        <button
+                        <motion.button
                           type="button"
+                          whileTap={{ scale: 0.98 }}
                           disabled={!hasBufferedSpeech}
                           onClick={() => sendTurnToRoom(true)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2.5 text-xs font-medium text-white whitespace-nowrap hover:bg-[#0D625B] disabled:opacity-40"
+                          className="inline-flex min-h-[56px] items-center gap-2 rounded-2xl bg-[#0D5C4B] px-5 py-3.5 text-base font-semibold text-white whitespace-nowrap hover:bg-[#094538] disabled:opacity-45"
                         >
-                          <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                          Send Phrase
-                        </button>
-                        <button
+                          <Send className="h-4 w-4" aria-hidden="true" />
+                          <span>Send Now</span>
+                        </motion.button>
+                        <motion.button
                           type="button"
+                          whileTap={{ scale: 0.98 }}
                           onClick={() => stopMicCapture(true)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#DC2626] px-3.5 py-2.5 text-xs font-medium text-white whitespace-nowrap hover:bg-red-700"
+                          className="inline-flex min-h-[56px] items-center gap-2 rounded-2xl bg-[#C92A2A] px-5 py-3.5 text-base font-semibold text-white whitespace-nowrap hover:bg-[#A61E1E]"
                         >
-                          <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                          Stop Mic
-                        </button>
+                          <Square className="h-4 w-4 fill-current" aria-hidden="true" />
+                          <span>Stop Mic</span>
+                        </motion.button>
                       </>
                     )}
                   </>
@@ -1106,33 +1121,32 @@ export function GroupRoomView({
                 <button
                   type="button"
                   onClick={() => setIsOutputMuted((m) => !m)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-700 whitespace-nowrap hover:bg-slate-50"
+                  className="inline-flex min-h-[56px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-3.5 text-base font-semibold text-[#181613] whitespace-nowrap hover:bg-[#F6F3EC]"
                 >
                   {isOutputMuted ? (
                     <>
-                      <VolumeX className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                      Audio Muted
+                      <VolumeX className="h-5 w-5 text-[#787268]" aria-hidden="true" />
+                      <span>Muted</span>
                     </>
                   ) : (
                     <>
-                      <Volume2 className="h-3.5 w-3.5 text-slate-700" aria-hidden="true" />
-                      Audio On
+                      <Volume2 className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+                      <span>Sound On</span>
                     </>
                   )}
                 </button>
               </div>
             </div>
 
-            {/* Language Channel + Noise Reduction + Bluetooth Mic */}
-            <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-3">
-              {/* My Language Switcher */}
-              <div>
+            {/* Language Selector + Settings Toggle */}
+            <div className="mt-5 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-5 sm:flex-row sm:items-end sm:justify-between">
+              <div className="w-full sm:max-w-xs">
                 <label
                   htmlFor="room-my-language"
-                  className="block text-xs font-medium text-slate-600"
+                  className="block text-sm font-semibold text-[#181613]"
                 >
                   {room.mode === "broadcast" && myRole === "speaker"
-                    ? "Broadcasting Language"
+                    ? "Speaking Language"
                     : "My Language"}
                 </label>
                 <select
@@ -1142,7 +1156,7 @@ export function GroupRoomView({
                   onChange={(e) =>
                     handleChangeMyLanguage(e.target.value as LangCode)
                   }
-                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:bg-slate-50"
+                  className="mt-1.5 min-h-[48px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:bg-[#FAF8F4] disabled:text-[#787268]"
                 >
                   {selectableRoomLanguages.map((code) => (
                     <option key={code} value={code}>
@@ -1153,127 +1167,155 @@ export function GroupRoomView({
               </div>
 
               {canSpeak && (
-                <>
-                  <div>
-                    <label
-                      htmlFor="room-mic-select"
-                      className="block text-xs font-medium text-slate-600"
-                    >
-                      Bluetooth / Mic Input
-                    </label>
-                    <select
-                      id="room-mic-select"
-                      disabled={isCapturingMic}
-                      value={selectedDeviceId}
-                      onChange={(e) => setSelectedDeviceId(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:bg-slate-50"
-                    >
-                      <option value="">System default mic</option>
-                      {audioInputs.map((d) => (
-                        <option key={d.deviceId} value={d.deviceId}>
-                          {d.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <span className="block text-xs font-medium text-slate-600">
-                      Noise Reduction
-                    </span>
-                    <div
-                      role="group"
-                      aria-label="Room noise reduction"
-                      className="mt-1 flex items-center gap-1 rounded-lg bg-slate-100 p-0.5"
-                    >
-                      {NOISE_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          aria-pressed={noiseReduction === opt.id}
-                          onClick={() => setNoiseReduction(opt.id)}
-                          className={`flex-1 rounded-md px-2 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                            noiseReduction === opt.id
-                              ? "bg-white text-slate-900 shadow-xs"
-                              : "text-slate-600 hover:text-slate-900"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </>
+                <button
+                  type="button"
+                  aria-expanded={showRoomSettings}
+                  onClick={() => setShowRoomSettings((s) => !s)}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] transition-colors hover:bg-[#EFECE4]"
+                >
+                  <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+                  <span>Mic & Noise Settings</span>
+                  <ChevronDown
+                    className={`h-4 w-4 transition-transform ${showRoomSettings ? "rotate-180" : ""}`}
+                    aria-hidden="true"
+                  />
+                </button>
               )}
             </div>
 
             {canSpeak && (
-              <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
-                <div className="flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 sm:w-52">
-                  <canvas
-                    ref={canvasRef}
-                    width={190}
-                    height={28}
-                    aria-label="Room microphone level"
-                    className="h-7 w-full"
-                  />
-                </div>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    handleSendQuickText();
-                  }}
-                  className="flex flex-1 items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    aria-label="Send typed announcement to room"
-                    value={quickText}
-                    onChange={(e) => setQuickText(e.target.value)}
-                    placeholder={`Type a quick ${LANGUAGES[myLanguage].name} message to broadcast...`}
-                    className="flex-1 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!quickText.trim() || !wsConnected}
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 whitespace-nowrap hover:bg-slate-50 disabled:opacity-40"
+              <AnimatePresence initial={false}>
+                {showRoomSettings && (
+                  <motion.div
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: "auto" }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.2 }}
+                    className="overflow-hidden"
                   >
-                    Send
-                  </button>
-                </form>
-              </div>
+                    <div className="mt-4 grid grid-cols-1 gap-4 rounded-2xl bg-[#FAF8F4] p-4 border border-[#181613]/[0.06] sm:grid-cols-3">
+                      <div>
+                        <label
+                          htmlFor="room-mic-select"
+                          className="block text-sm font-semibold text-[#181613]"
+                        >
+                          Microphone
+                        </label>
+                        <select
+                          id="room-mic-select"
+                          disabled={isCapturingMic}
+                          value={selectedDeviceId}
+                          onChange={(e) => setSelectedDeviceId(e.target.value)}
+                          className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[#181613]/12 bg-white px-3 py-2 text-sm text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                        >
+                          <option value="">Default Microphone</option>
+                          {audioInputs.map((d) => (
+                            <option key={d.deviceId} value={d.deviceId}>
+                              {d.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <span className="block text-sm font-semibold text-[#181613]">
+                          Noise Filter
+                        </span>
+                        <div
+                          role="group"
+                          aria-label="Room noise reduction"
+                          className="mt-1.5 flex items-center gap-1 rounded-xl bg-white p-1 border border-[#181613]/[0.07]"
+                        >
+                          {NOISE_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={noiseReduction === opt.id}
+                              onClick={() => setNoiseReduction(opt.id)}
+                              className={`flex-1 min-h-[38px] rounded-lg px-2 py-1 text-sm font-semibold transition-colors ${
+                                noiseReduction === opt.id
+                                  ? "bg-[#0D5C4B] text-white"
+                                  : "text-[#524E46] hover:text-[#181613]"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col justify-end">
+                        <div className="flex min-h-[44px] items-center justify-center rounded-xl border border-[#181613]/10 bg-white px-3 py-1.5">
+                          <canvas
+                            ref={canvasRef}
+                            width={180}
+                            height={26}
+                            aria-label="Room microphone level"
+                            className="h-6 w-full"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            )}
+
+            {canSpeak && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleSendQuickText();
+                }}
+                className="mt-4 flex flex-col gap-2.5 border-t border-[#181613]/[0.07] pt-4 sm:flex-row sm:items-center"
+              >
+                <input
+                  type="text"
+                  aria-label="Send typed message to room"
+                  value={quickText}
+                  onChange={(e) => setQuickText(e.target.value)}
+                  placeholder={`Or type a short ${LANGUAGES[myLanguage].name} message to send...`}
+                  className="min-h-[48px] flex-1 rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2.5 text-base text-[#181613] placeholder:text-[#787268] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!quickText.trim() || !wsConnected}
+                  className="min-h-[48px] rounded-2xl border border-[#181613]/12 bg-white px-6 py-2.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+                >
+                  Send Text
+                </button>
+              </form>
             )}
           </section>
 
-          {/* Live Room Transcript */}
+          {/* Live Room Conversation */}
           <section
             aria-label="Live room transcript"
-            className="rounded-xl border border-slate-200 bg-white"
+            className="surface-card rounded-3xl overflow-hidden"
           >
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
-              <h3 className="text-sm font-semibold text-slate-900">
-                Room Feed{" "}
-                <span className="font-normal text-slate-500 tabular-nums">
-                  · {room.messages.length}{" "}
-                  {room.messages.length === 1 ? "turn" : "turns"}
+            <div className="flex items-center justify-between border-b border-[#181613]/[0.07] px-6 py-4">
+              <h2 className="text-lg font-bold text-[#181613]">
+                Room Conversation{" "}
+                <span className="ml-1.5 rounded-full bg-[#F6F3EC] px-3 py-0.5 font-mono text-sm font-medium text-[#524E46] tabular-nums">
+                  {room.messages.length}
                 </span>
-              </h3>
+              </h2>
               {translatingNotice && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[#0F766E]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  Translating
+                <span className="inline-flex items-center gap-2 text-sm font-semibold text-[#0D5C4B]">
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>Translating...</span>
                 </span>
               )}
             </div>
 
-            <div className="min-h-[260px] divide-y divide-slate-100">
+            <div className="min-h-[260px] divide-y divide-[#181613]/[0.06]">
               {room.messages.length === 0 ? (
                 <div className="px-6 py-14 text-center">
-                  <p className="text-sm font-medium text-slate-900">
-                    Room {room.roomCode} is live and ready
+                  <p className="font-editorial text-2xl text-[#181613]">
+                    Room {room.roomCode} is ready
                   </p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Share the Join Link with up to 10 devices. Spoken turns and translated voice will appear here in real time.
+                  <p className="mx-auto mt-2 max-w-md text-base text-[#524E46]">
+                    Share the Invite Link with your group. Spoken translations will appear here in large text and play aloud.
                   </p>
                 </div>
               ) : (
@@ -1281,47 +1323,53 @@ export function GroupRoomView({
                   const preferredTranslation =
                     m.translations[myLanguage] ?? Object.values(m.translations)[0];
                   return (
-                    <div key={m.id} className="space-y-2 px-5 py-4">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <motion.div
+                      key={m.id}
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.2 }}
+                      className="space-y-3 p-6"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 text-sm text-[#787268]">
                         <span className="font-mono tabular-nums">
                           {formatClock(m.offsetSeconds)}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-medium text-slate-700">
+                        <span className="font-semibold text-[#181613]">
                           {m.speakerName}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{LANGUAGES[m.sourceLang].name}</span>
                       </div>
-                      <p className="text-sm leading-relaxed text-slate-700">
+                      <p className="text-lg leading-relaxed text-[#3A3731]">
                         {m.sourceText}
                       </p>
                       {myRole === "speaker" && room.mode === "broadcast" ? (
-                        <div className="space-y-1.5 border-t border-slate-100 pt-2">
+                        <div className="space-y-2 rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
                           {Object.values(m.translations).map((tr) => (
                             <div key={tr.targetLang}>
-                              <span className="text-xs font-medium text-[#0F766E]">
+                              <span className="text-sm font-semibold text-[#0D5C4B]">
                                 {LANGUAGES[tr.targetLang].name}:{" "}
                               </span>
-                              <span className="text-sm font-medium text-slate-900">
+                              <span className="text-xl font-semibold text-[#181613]">
                                 {tr.translatedText}
                               </span>
                             </div>
                           ))}
                         </div>
                       ) : preferredTranslation ? (
-                        <div className="border-t border-slate-100 pt-2">
-                          <p className="text-sm font-medium leading-relaxed text-slate-900">
+                        <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
+                          <p className="text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
                             {preferredTranslation.translatedText}
                           </p>
                           {preferredTranslation.phoneticGuide && (
-                            <p className="mt-0.5 text-xs text-slate-500">
+                            <p className="mt-1.5 text-sm text-[#524E46]">
                               {preferredTranslation.phoneticGuide}
                             </p>
                           )}
                         </div>
                       ) : null}
-                    </div>
+                    </motion.div>
                   );
                 })
               )}
@@ -1329,33 +1377,33 @@ export function GroupRoomView({
           </section>
         </div>
 
-        {/* Right 4 Columns: Connected Devices Presence List */}
+        {/* Right 4 Columns: People in Room */}
         <aside
           aria-label="Connected devices"
-          className="rounded-xl border border-slate-200 bg-white lg:col-span-4"
+          className="surface-card h-fit rounded-3xl overflow-hidden lg:col-span-4"
         >
-          <div className="border-b border-slate-100 px-5 py-3.5">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Connected Devices ({room.participants.length})
-            </h3>
+          <div className="border-b border-[#181613]/[0.07] px-6 py-4">
+            <h2 className="text-lg font-bold text-[#181613]">
+              People in Room ({room.participants.length})
+            </h2>
           </div>
-          <ul className="divide-y divide-slate-100">
+          <ul className="divide-y divide-[#181613]/[0.06]">
             {room.participants.map((p) => {
               const isMe = p.id === selfId;
               const hasFloor = room.floorHolderId === p.id;
               return (
-                <li key={p.id} className="px-5 py-3.5">
+                <li key={p.id} className="px-6 py-4">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="truncate text-sm font-medium text-slate-900">
+                    <p className="truncate text-base font-semibold text-[#181613]">
                       {p.name} {isMe ? "(You)" : ""}
                     </p>
                     {hasFloor && (
-                      <span className="text-xs font-medium text-[#0F766E]">
+                      <span className="rounded-full bg-[#E8F3EF] px-2.5 py-0.5 text-xs font-semibold text-[#0D5C4B]">
                         Speaking
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-500">
+                  <p className="mt-0.5 text-sm text-[#524E46]">
                     {p.role === "speaker" ? "Speaker" : "Listener"} ·{" "}
                     {LANGUAGES[p.language].name}
                     {p.isHost ? " · Host" : ""}

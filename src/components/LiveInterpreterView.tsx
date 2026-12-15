@@ -11,7 +11,11 @@ import {
   AlertCircle,
   Send,
   Loader2,
+  SlidersHorizontal,
+  ChevronDown,
+  Play,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   LANGUAGES,
   type PairId,
@@ -57,17 +61,17 @@ const MAX_TURN_MS = 14000;
 const MIN_TURN_SAMPLES = 16000 * 0.45; // >= 450ms of speech
 
 const VOICE_OPTIONS = [
-  { value: "Kore", label: "Kore (Clear, neutral)" },
-  { value: "Puck", label: "Puck (Warm, expressive)" },
-  { value: "Zephyr", label: "Zephyr (Calm, steady)" },
-  { value: "Charon", label: "Charon (Deep, formal)" },
-  { value: "Fenrir", label: "Fenrir (Articulate)" },
-  { value: "mirror", label: "Mirror speaker (Stream only)" },
+  { value: "Kore", label: "Kore (Clear & natural)" },
+  { value: "Puck", label: "Puck (Warm & friendly)" },
+  { value: "Zephyr", label: "Zephyr (Calm & steady)" },
+  { value: "Charon", label: "Charon (Deep & formal)" },
+  { value: "Fenrir", label: "Fenrir (Crisp & bright)" },
+  { value: "mirror", label: "Match speaker voice (Stream mode)" },
 ];
 
 const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
   { id: "off", label: "Off" },
-  { id: "balanced", label: "Balanced" },
+  { id: "balanced", label: "Normal" },
   { id: "strong", label: "Strong" },
 ];
 
@@ -97,6 +101,8 @@ export function LiveInterpreterView({
   const [isTranslatingTurn, setIsTranslatingTurn] = useState(false);
   const [hasBufferedSpeech, setHasBufferedSpeech] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [replayingId, setReplayingId] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const captureRef = useRef<NoiseReducedCapture | null>(null);
@@ -236,6 +242,51 @@ export function LiveInterpreterView({
     });
   };
 
+  const handleReplaySegment = async (seg: TranscriptSegment) => {
+    if (replayingId) return;
+    setErrorMsg(null);
+    setReplayingId(seg.id);
+    try {
+      const response = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: seg.translatedText,
+          targetLang: seg.targetLang,
+          voiceName: voice === "mirror" ? "Kore" : voice,
+        }),
+      });
+      const data = (await response.json()) as {
+        audioBase64?: string;
+        error?: string;
+      };
+      if (!response.ok || !data.audioBase64) {
+        throw new Error(data.error ?? "Could not play voice replay.");
+      }
+      await new Promise<void>((resolve) => {
+        const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
+        activeHtmlAudioRef.current = audio;
+        isSpeakingBackRef.current = true;
+        const done = () => {
+          if (activeHtmlAudioRef.current === audio) {
+            activeHtmlAudioRef.current = null;
+          }
+          isSpeakingBackRef.current = false;
+          resolve();
+        };
+        audio.onended = done;
+        audio.onerror = done;
+        audio.play().catch(done);
+      });
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not replay voice."
+      );
+    } finally {
+      setReplayingId(null);
+    }
+  };
+
   const commitDraftSegment = () => {
     const srcText = inputDraftRef.current.trim();
     const tgtText = outputDraftRef.current.trim();
@@ -278,7 +329,7 @@ export function LiveInterpreterView({
       if (!sessionActiveRef.current && !force) return;
       setIsTranslatingTurn(true);
       setStatusNote(
-        `Translating ${LANGUAGES[dir.source].name} → ${LANGUAGES[dir.target].name}...`
+        `Translating into ${LANGUAGES[dir.target].name}...`
       );
 
       try {
@@ -331,7 +382,7 @@ export function LiveInterpreterView({
 
         if (sessionActiveRef.current) {
           setStatusNote(
-            `Listening for ${LANGUAGES[dir.source].name} (${LANGUAGES[dir.source].nativeName}) · pause briefly after each phrase`
+            `Listening in ${LANGUAGES[dir.source].name} — speak naturally and pause after each sentence.`
           );
         }
       } catch (err) {
@@ -355,7 +406,7 @@ export function LiveInterpreterView({
     ctx.clearRect(0, 0, width, height);
 
     const analyser = captureRef.current?.analyser;
-    const barCount = 48;
+    const barCount = 44;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
 
@@ -368,15 +419,15 @@ export function LiveInterpreterView({
         levels.push(data[i * step] / 255);
       }
     } else {
-      levels = Array.from({ length: barCount }, () => 0.06);
+      levels = Array.from({ length: barCount }, () => 0.08);
     }
 
     for (let i = 0; i < barCount; i++) {
-      const level = Math.max(0.06, levels[i] ?? 0.06);
-      const barH = Math.max(3, Math.round(level * (height - 8)));
+      const level = Math.max(0.08, levels[i] ?? 0.08);
+      const barH = Math.max(3, Math.round(level * (height - 6)));
       const x = i * (barWidth + gap);
       const y = (height - barH) / 2;
-      ctx.fillStyle = level > 0.14 ? "#0F766E" : "#CBD5E1";
+      ctx.fillStyle = level > 0.15 ? "#0D5C4B" : "#D6CFC2";
       ctx.fillRect(x, y, barWidth, barH);
     }
 
@@ -435,13 +486,13 @@ export function LiveInterpreterView({
       if (ctx) {
         const width = canvas.width;
         const height = canvas.height;
-        const barCount = 48;
+        const barCount = 44;
         const gap = 3;
         const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
         ctx.clearRect(0, 0, width, height);
-        ctx.fillStyle = "#CBD5E1";
+        ctx.fillStyle = "#D6CFC2";
         for (let i = 0; i < barCount; i++) {
-          ctx.fillRect(i * (barWidth + gap), height / 2 - 2, barWidth, 4);
+          ctx.fillRect(i * (barWidth + gap), height / 2 - 1.5, barWidth, 3);
         }
       }
     }
@@ -454,7 +505,7 @@ export function LiveInterpreterView({
     setErrorMsg(null);
     setSavedNotice(null);
     setStatus("connecting");
-    setStatusNote("Initializing microphone and noise reduction...");
+    setStatusNote("Turning on microphone...");
 
     try {
       sessionActiveRef.current = true;
@@ -489,7 +540,7 @@ export function LiveInterpreterView({
                 preRollChunksRef.current = [];
                 setHasBufferedSpeech(true);
                 setStatusNote(
-                  `Capturing ${LANGUAGES[directionRef.current.source].name} speech...`
+                  `Hearing ${LANGUAGES[directionRef.current.source].name}...`
                 );
               }
             } else {
@@ -516,13 +567,12 @@ export function LiveInterpreterView({
         },
       });
       captureRef.current = capture;
-      // Refresh device labels now that mic permission is granted
       void listAudioInputDevices().then(setAudioInputs);
 
       if (engineModeRef.current === "precision") {
         setStatus("live");
         setStatusNote(
-          `Listening for ${LANGUAGES[directionRef.current.source].name} (${LANGUAGES[directionRef.current.source].nativeName}) · noise reduction ${noiseReduction}`
+          `Listening in ${LANGUAGES[directionRef.current.source].name} — speak naturally and pause after each sentence.`
         );
       } else {
         const outputCtx = new AudioContext({ sampleRate: 24000 });
@@ -555,12 +605,12 @@ export function LiveInterpreterView({
             if (msg.type === "ready") {
               setStatus("live");
               setStatusNote(
-                `Streaming · ${LANGUAGES[directionRef.current.source].name} → ${LANGUAGES[directionRef.current.target].name}`
+                `Live stream active: ${LANGUAGES[directionRef.current.source].name} → ${LANGUAGES[directionRef.current.target].name}`
               );
             } else if (msg.type === "reconnecting") {
               setStatus("reconnecting");
               setStatusNote(
-                msg.reason ?? "Refreshing upstream link for 60-minute continuity..."
+                msg.reason ?? "Refreshing live audio connection..."
               );
             } else if (msg.type === "inputTranscript" && msg.text) {
               inputDraftRef.current = `${inputDraftRef.current}${msg.text}`;
@@ -608,7 +658,7 @@ export function LiveInterpreterView({
         setElapsedSeconds(elapsedRef.current);
         if (elapsedRef.current >= MAX_SESSION_SECONDS) {
           cleanupSession(true);
-          setStatusNote("Reached 60-minute session cap. Save transcript below.");
+          setStatusNote("Reached 60-minute limit. Save your conversation below.");
         }
       }, 1000);
 
@@ -636,7 +686,7 @@ export function LiveInterpreterView({
     const now = new Date();
     const session: TranslationSession = {
       id: `session-${Date.now()}`,
-      title: `Live ${LANGUAGES[direction.source].name} → ${LANGUAGES[direction.target].name} (${now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`,
+      title: `${LANGUAGES[direction.source].name} → ${LANGUAGES[direction.target].name} (${now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`,
       mode: "live",
       pairId: direction.pairId,
       sourceLang: direction.source,
@@ -646,15 +696,17 @@ export function LiveInterpreterView({
       segments,
     };
     onSaveSession(session);
-    setSavedNotice("Saved to Sessions library.");
+    setSavedNotice("Saved to Saved Notes");
   };
 
   const isRunning =
     status === "live" || status === "connecting" || status === "reconnecting";
   const progressPct = Math.min(100, (elapsedSeconds / MAX_SESSION_SECONDS) * 100);
+  const sourceMeta = LANGUAGES[direction.source];
+  const targetMeta = LANGUAGES[direction.target];
 
   return (
-    <div className="flex flex-col">
+    <div className="space-y-6">
       <LanguagePairBar
         direction={direction}
         onSelectPair={onSelectPair}
@@ -662,486 +714,562 @@ export function LiveInterpreterView({
         disabled={isRunning}
       />
 
-      <div className="mx-auto w-full max-w-6xl space-y-6 p-5 lg:p-6">
-        {/* Session Control Panel */}
-        <section
-          aria-label="Live interpreter controls"
-          className="rounded-xl border border-slate-200 bg-white p-5"
-        >
-          <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
-            <div className="max-w-xl space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h2 className="text-lg font-semibold text-slate-900">
-                  Real-Time Speech Interpreter
-                </h2>
-                {status === "live" && (
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#16A34A]">
-                    <span
-                      className="h-2 w-2 rounded-full bg-[#16A34A]"
-                      aria-hidden="true"
-                    />
-                    {engineMode === "precision"
-                      ? "Listening (Precision)"
-                      : "Live Stream"}
+      {/* Hero Voice Stage */}
+      <section
+        aria-label="Voice interpreter controls"
+        className="surface-card rounded-3xl p-6 sm:p-8"
+      >
+        <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
+          <div className="max-w-2xl space-y-2.5">
+            <div className="flex flex-wrap items-center gap-3">
+              {status === "live" && (
+                <span className="inline-flex items-center gap-2 rounded-full bg-[#E8F3EF] px-3.5 py-1 text-sm font-semibold text-[#0D5C4B]">
+                  <span className="relative flex h-2.5 w-2.5">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#0D5C4B] opacity-60" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#0D5C4B]" />
                   </span>
-                )}
-                {status === "reconnecting" && (
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D97706]">
-                    <RefreshCw
-                      className="h-3.5 w-3.5 animate-spin"
-                      aria-hidden="true"
-                    />
-                    Reconnecting
-                  </span>
-                )}
-              </div>
-              <p className="text-sm text-slate-600">
-                {engineMode === "precision"
-                  ? "Khmer Precision filters room noise, resamples your mic to 16 kHz, transcribes full phrases accurately, and speaks the translation aloud."
-                  : "Instant Stream relays noise-filtered 16 kHz audio over WebSocket for sub-second continuous speech-to-speech interpretation."}
-              </p>
+                  {isMicPaused ? "Microphone Paused" : "Listening Live"}
+                </span>
+              )}
+              {status === "connecting" && (
+                <span className="inline-flex items-center gap-2 rounded-full bg-[#FAF8F4] px-3.5 py-1 text-sm font-semibold text-[#524E46]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#0D5C4B]" aria-hidden="true" />
+                  Starting microphone...
+                </span>
+              )}
+              {status === "reconnecting" && (
+                <span className="inline-flex items-center gap-2 rounded-full bg-amber-50 px-3.5 py-1 text-sm font-semibold text-[#B45309]">
+                  <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Reconnecting...
+                </span>
+              )}
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-2.5 sm:flex-nowrap">
-              {!isRunning ? (
-                <button
-                  type="button"
-                  onClick={handleStartLive}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-5 py-2.5 text-sm font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#0D625B] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E]"
-                >
-                  <Mic className="h-4 w-4" aria-hidden="true" />
-                  Start Live Session
-                </button>
-              ) : (
-                <>
-                  {engineMode === "precision" && (
-                    <button
-                      type="button"
-                      disabled={!hasBufferedSpeech || isTranslatingTurn}
-                      onClick={() => flushPrecisionTurn(true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2.5 text-sm font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#0D625B] disabled:opacity-40"
-                    >
-                      {isTranslatingTurn ? (
-                        <>
-                          <Loader2
-                            className="h-4 w-4 animate-spin"
-                            aria-hidden="true"
-                          />
-                          Translating
-                        </>
-                      ) : (
-                        <>
-                          <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                          Translate Now
-                        </>
-                      )}
-                    </button>
-                  )}
-                  <button
+            <h1 className="font-editorial text-3xl text-[#181613] sm:text-4xl">
+              {isRunning
+                ? `Speak in ${sourceMeta.name}, hear ${targetMeta.name}`
+                : "Tap the button below and start speaking"}
+            </h1>
+
+            <p className="text-base leading-relaxed text-[#524E46]">
+              {statusNote ||
+                `Speak naturally in ${sourceMeta.name} (${sourceMeta.nativeName}) and pause briefly after each sentence. We will show big readable captions and speak the ${targetMeta.name} translation aloud.`}
+            </p>
+          </div>
+
+          {/* Primary Elder-Friendly Touch Controls */}
+          <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center lg:shrink-0">
+            {!isRunning ? (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.98 }}
+                onClick={handleStartLive}
+                className="inline-flex min-h-[60px] items-center justify-center gap-3 rounded-2xl bg-[#0D5C4B] px-8 py-4 text-lg font-semibold text-white shadow-md transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+              >
+                <Mic className="h-6 w-6 shrink-0" aria-hidden="true" />
+                <span>Start Speaking</span>
+              </motion.button>
+            ) : (
+              <>
+                {engineMode === "precision" && (
+                  <motion.button
                     type="button"
-                    onClick={() => setIsMicPaused((p) => !p)}
-                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50"
+                    whileTap={{ scale: 0.98 }}
+                    disabled={!hasBufferedSpeech || isTranslatingTurn}
+                    onClick={() => flushPrecisionTurn(true)}
+                    className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-sm transition-colors hover:bg-[#094538] disabled:opacity-45"
                   >
-                    {isMicPaused ? (
+                    {isTranslatingTurn ? (
                       <>
-                        <Mic
-                          className="h-4 w-4 text-[#0F766E]"
-                          aria-hidden="true"
-                        />
-                        Resume Mic
+                        <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                        <span>Translating...</span>
                       </>
                     ) : (
                       <>
-                        <MicOff
-                          className="h-4 w-4 text-[#D97706]"
-                          aria-hidden="true"
-                        />
-                        Pause Mic
+                        <Send className="h-5 w-5" aria-hidden="true" />
+                        <span>Translate Now</span>
                       </>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleStopLive}
-                    className="inline-flex items-center gap-2 rounded-lg bg-[#DC2626] px-4 py-2.5 text-sm font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-red-700"
-                  >
-                    <Square
-                      className="h-4 w-4 fill-current"
-                      aria-hidden="true"
-                    />
-                    End Session
-                  </button>
+                  </motion.button>
+                )}
+
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.98 }}
+                  onClick={() => setIsMicPaused((p) => !p)}
+                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC]"
+                >
+                  {isMicPaused ? (
+                    <>
+                      <Mic className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+                      <span>Resume Mic</span>
+                    </>
+                  ) : (
+                    <>
+                      <MicOff className="h-5 w-5 text-[#B45309]" aria-hidden="true" />
+                      <span>Pause Mic</span>
+                    </>
+                  )}
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.98 }}
+                  onClick={handleStopLive}
+                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#C92A2A] px-6 py-3.5 text-base font-semibold text-white shadow-sm transition-colors hover:bg-[#A61E1E]"
+                >
+                  <Square className="h-5 w-5 fill-current" aria-hidden="true" />
+                  <span>Stop</span>
+                </motion.button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsOutputMuted((m) => !m)}
+              aria-label={
+                isOutputMuted ? "Turn voice sound on" : "Mute voice sound"
+              }
+              className={`inline-flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border px-5 py-3.5 text-base font-semibold transition-colors ${
+                isOutputMuted
+                  ? "border-[#181613]/12 bg-[#FAF8F4] text-[#787268]"
+                  : "border-[#181613]/12 bg-white text-[#181613] hover:bg-[#F6F3EC]"
+              }`}
+            >
+              {isOutputMuted ? (
+                <>
+                  <VolumeX className="h-5 w-5" aria-hidden="true" />
+                  <span>Sound Muted</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+                  <span>Sound On</span>
                 </>
               )}
-
-              <button
-                type="button"
-                onClick={() => setIsOutputMuted((m) => !m)}
-                aria-label={
-                  isOutputMuted
-                    ? "Unmute translated voice"
-                    : "Mute translated voice"
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50"
-              >
-                {isOutputMuted ? (
-                  <>
-                    <VolumeX
-                      className="h-4 w-4 text-slate-400"
-                      aria-hidden="true"
-                    />
-                    Voice Muted
-                  </>
-                ) : (
-                  <>
-                    <Volume2
-                      className="h-4 w-4 text-slate-700"
-                      aria-hidden="true"
-                    />
-                    Voice On
-                  </>
-                )}
-              </button>
-            </div>
+            </button>
           </div>
+        </div>
 
-          {/* Row 1: Duration, Engine + Waveform, Noise Reduction */}
-          <div className="mt-5 grid grid-cols-1 gap-4 border-t border-slate-100 pt-5 lg:grid-cols-12 lg:items-center">
-            <div className="lg:col-span-4">
-              <div className="flex items-baseline justify-between text-xs text-slate-500">
-                <span>Session duration</span>
-                <span className="font-mono tabular-nums text-slate-800">
-                  {formatClock(elapsedSeconds)} / 01:00:00
-                </span>
-              </div>
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+        {/* Calm Audio Meter & Settings Toggle */}
+        <div className="mt-6 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center sm:gap-5">
+            <div className="flex items-center gap-3 rounded-2xl bg-[#FAF8F4] px-4 py-2.5 border border-[#181613]/[0.06]">
+              <canvas
+                ref={canvasRef}
+                width={220}
+                height={28}
+                data-testid="live-waveform"
+                aria-label="Microphone sound level"
+                className="h-7 w-44 sm:w-52"
+              />
+            </div>
+
+            <div className="flex items-center gap-3 text-sm text-[#524E46]">
+              <span className="font-mono font-medium tabular-nums text-[#181613]">
+                {formatClock(elapsedSeconds)}
+              </span>
+              <div className="h-2 w-28 overflow-hidden rounded-full bg-[#EFECE4]">
                 <div
-                  className="h-full bg-[#0F766E] transition-all duration-300"
+                  className="h-full rounded-full bg-[#0D5C4B] transition-all duration-300"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
-              <p className="mt-1.5 text-xs text-slate-500">
-                {statusNote ||
-                  "Ready · high-pass + adaptive noise gate · 16 kHz capture"}
-              </p>
-            </div>
-
-            <div className="flex flex-col items-center justify-center gap-2 lg:col-span-4">
-              <div
-                role="group"
-                aria-label="Live speech engine"
-                className="flex w-full items-center gap-1 rounded-lg bg-slate-100 p-0.5"
-              >
-                <button
-                  type="button"
-                  disabled={isRunning}
-                  aria-pressed={engineMode === "precision"}
-                  onClick={() => setEngineMode("precision")}
-                  className={`flex-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors disabled:opacity-60 ${
-                    engineMode === "precision"
-                      ? "bg-white text-slate-900 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  Khmer Precision
-                </button>
-                <button
-                  type="button"
-                  disabled={isRunning}
-                  aria-pressed={engineMode === "stream"}
-                  onClick={() => setEngineMode("stream")}
-                  className={`flex-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors disabled:opacity-60 ${
-                    engineMode === "stream"
-                      ? "bg-white text-slate-900 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  Instant Stream
-                </button>
-              </div>
-              <div className="flex w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5">
-                <canvas
-                  ref={canvasRef}
-                  width={260}
-                  height={32}
-                  data-testid="live-waveform"
-                  aria-label="Microphone audio level waveform"
-                  className="h-8 w-full max-w-[260px]"
-                />
-              </div>
-            </div>
-
-            <div className="lg:col-span-4">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-slate-600">
-                  Noise Reduction
-                </span>
-                <span className="text-[11px] text-slate-400">
-                  {noiseReduction === "strong"
-                    ? "135 Hz HPF + strong gate"
-                    : noiseReduction === "balanced"
-                      ? "95 Hz HPF + adaptive gate"
-                      : "Raw microphone"}
-                </span>
-              </div>
-              <div
-                role="group"
-                aria-label="Noise reduction level"
-                className="mt-1.5 flex items-center gap-1 rounded-lg bg-slate-100 p-0.5"
-              >
-                {NOISE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={noiseReduction === opt.id}
-                    onClick={() => setNoiseReduction(opt.id)}
-                    className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                      noiseReduction === opt.id
-                        ? "bg-white text-slate-900 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Row 2: Microphone Input (Bluetooth), Voice & Glossary */}
-          <div className="mt-4 grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 sm:grid-cols-3">
-            <div>
-              <label
-                htmlFor="live-mic-select"
-                className="block text-xs font-medium text-slate-600"
-              >
-                Microphone Input (Bluetooth / USB)
-              </label>
-              <select
-                id="live-mic-select"
-                disabled={isRunning}
-                value={selectedDeviceId}
-                onChange={(e) => setSelectedDeviceId(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
-              >
-                <option value="">System default microphone</option>
-                {audioInputs.map((d) => (
-                  <option key={d.deviceId} value={d.deviceId}>
-                    {d.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label
-                htmlFor="live-voice-select"
-                className="block text-xs font-medium text-slate-600"
-              >
-                Interpreter Voice
-              </label>
-              <select
-                id="live-voice-select"
-                disabled={isRunning}
-                value={voice}
-                onChange={(e) => setVoice(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
-              >
-                {VOICE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label
-                htmlFor="live-glossary-input"
-                className="block text-xs font-medium text-slate-600"
-              >
-                Domain Glossary (optional)
-              </label>
-              <input
-                id="live-glossary-input"
-                type="text"
-                disabled={isRunning}
-                value={glossary}
-                onChange={(e) => setGlossary(e.target.value)}
-                placeholder="e.g., Bavet, FOB, SKU-402"
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
-              />
-            </div>
-          </div>
-
-          {errorMsg && (
-            <div
-              role="alert"
-              className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
-            >
-              <AlertCircle
-                className="mt-0.5 h-4 w-4 shrink-0 text-[#DC2626]"
-                aria-hidden="true"
-              />
-              <div className="flex-1">
-                <p className="font-medium">Live session notice</p>
-                <p className="mt-0.5 text-xs text-red-700">{errorMsg}</p>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Live Bilingual Transcript Stream */}
-        <section
-          aria-label="Live bilingual transcript"
-          className="rounded-xl border border-slate-200 bg-white"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
-            <div className="flex items-center gap-2 text-sm">
-              <h3 className="font-semibold text-slate-900">
-                Bilingual Transcript
-              </h3>
-              <span className="text-xs text-slate-500 tabular-nums">
-                · {segments.length}{" "}
-                {segments.length === 1 ? "segment" : "segments"}
+              <span className="text-xs font-medium text-[#787268]">
+                60m max
               </span>
-              {savedNotice && (
-                <span className="text-xs font-medium text-[#16A34A]">
-                  · {savedNotice}
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={segments.length === 0}
-                onClick={handleSaveTranscript}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50 disabled:opacity-40"
-              >
-                <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                Save Session
-              </button>
-              <button
-                type="button"
-                disabled={
-                  segments.length === 0 && !liveInputDraft && !liveOutputDraft
-                }
-                onClick={() => {
-                  setSegments([]);
-                  setLiveInputDraft("");
-                  setLiveOutputDraft("");
-                  setSavedNotice(null);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50 disabled:opacity-40"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Clear
-              </button>
             </div>
           </div>
 
-          <div className="min-h-[300px] divide-y divide-slate-100">
-            {segments.length === 0 &&
-            !liveInputDraft &&
-            !liveOutputDraft &&
-            !isTranslatingTurn ? (
-              <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
-                <p className="text-sm font-medium text-slate-900">
-                  No live captions recorded yet
-                </p>
-                <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
-                  Click{" "}
-                  <strong className="font-medium text-slate-700">
-                    Start Live Session
-                  </strong>{" "}
-                  and speak naturally in {LANGUAGES[direction.source].name} (
-                  {LANGUAGES[direction.source].nativeName}). Pause briefly after
-                  each sentence—Khmer Precision suppresses room noise,
-                  translates directly into {LANGUAGES[direction.target].name},
-                  and speaks it aloud.
-                </p>
-                <div className="mt-5">
+          <button
+            type="button"
+            aria-expanded={showSettings}
+            onClick={() => setShowSettings((s) => !s)}
+            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] transition-colors hover:bg-[#EFECE4]"
+          >
+            <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+            <span>Voice & Mic Settings</span>
+            <ChevronDown
+              className={`h-4 w-4 transition-transform ${showSettings ? "rotate-180" : ""}`}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+
+        {/* Collapsible Technical Options (Hidden by default so elders stay focused) */}
+        <AnimatePresence initial={false}>
+          {showSettings && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.2 }}
+              className="overflow-hidden"
+            >
+              <div className="mt-5 grid grid-cols-1 gap-4 rounded-2xl bg-[#FAF8F4] p-5 border border-[#181613]/[0.06] md:grid-cols-2 lg:grid-cols-3">
+                <div>
+                  <span className="block text-sm font-semibold text-[#181613]">
+                    Translation Style
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Live speech engine"
+                    className="mt-2 flex items-center gap-1 rounded-xl bg-white p-1 border border-[#181613]/[0.07]"
+                  >
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      aria-pressed={engineMode === "precision"}
+                      onClick={() => setEngineMode("precision")}
+                      className={`flex-1 min-h-[40px] rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors disabled:opacity-60 ${
+                        engineMode === "precision"
+                          ? "bg-[#0D5C4B] text-white"
+                          : "text-[#524E46] hover:text-[#181613]"
+                      }`}
+                    >
+                      Sentence Accuracy
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      aria-pressed={engineMode === "stream"}
+                      onClick={() => setEngineMode("stream")}
+                      className={`flex-1 min-h-[40px] rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors disabled:opacity-60 ${
+                        engineMode === "stream"
+                          ? "bg-[#0D5C4B] text-white"
+                          : "text-[#524E46] hover:text-[#181613]"
+                      }`}
+                    >
+                      Instant Stream
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <span className="block text-sm font-semibold text-[#181613]">
+                    Room Noise Filter
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Noise reduction level"
+                    className="mt-2 flex items-center gap-1 rounded-xl bg-white p-1 border border-[#181613]/[0.07]"
+                  >
+                    {NOISE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={noiseReduction === opt.id}
+                        onClick={() => setNoiseReduction(opt.id)}
+                        className={`flex-1 min-h-[40px] rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors ${
+                          noiseReduction === opt.id
+                            ? "bg-[#0D5C4B] text-white"
+                            : "text-[#524E46] hover:text-[#181613]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="live-voice-select"
+                    className="block text-sm font-semibold text-[#181613]"
+                  >
+                    Voice Tone
+                  </label>
+                  <select
+                    id="live-voice-select"
+                    disabled={isRunning}
+                    value={voice}
+                    onChange={(e) => setVoice(e.target.value)}
+                    className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                  >
+                    {VOICE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="live-mic-select"
+                    className="block text-sm font-semibold text-[#181613]"
+                  >
+                    Microphone Device
+                  </label>
+                  <select
+                    id="live-mic-select"
+                    disabled={isRunning}
+                    value={selectedDeviceId}
+                    onChange={(e) => setSelectedDeviceId(e.target.value)}
+                    className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                  >
+                    <option value="">Default Microphone</option>
+                    {audioInputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="md:col-span-2">
+                  <label
+                    htmlFor="live-glossary-input"
+                    className="block text-sm font-semibold text-[#181613]"
+                  >
+                    Special Names or Words (Optional)
+                  </label>
+                  <input
+                    id="live-glossary-input"
+                    type="text"
+                    disabled={isRunning}
+                    value={glossary}
+                    onChange={(e) => setGlossary(e.target.value)}
+                    placeholder="Names of people, clinics, or places (e.g., Phnom Penh, Bavet)"
+                    className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm text-[#181613] placeholder:text-[#8E877B] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                  />
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {errorMsg && (
+          <div
+            role="alert"
+            className="mt-5 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/90 px-5 py-4 text-base text-red-900"
+          >
+            <AlertCircle
+              className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]"
+              aria-hidden="true"
+            />
+            <div className="flex-1">
+              <p className="font-semibold">Attention needed</p>
+              <p className="mt-0.5 text-sm text-red-800">{errorMsg}</p>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Large-Print Conversation Feed */}
+      <section
+        aria-label="Live conversation transcript"
+        className="surface-card rounded-3xl overflow-hidden"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#181613]/[0.07] px-6 py-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-lg font-bold text-[#181613]">
+              Conversation Captions
+            </h2>
+            <span className="rounded-full bg-[#F6F3EC] px-3 py-0.5 font-mono text-sm font-medium tabular-nums text-[#524E46]">
+              {segments.length}
+            </span>
+            {savedNotice && (
+              <span className="text-sm font-semibold text-[#0D5C4B]">
+                · {savedNotice}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={segments.length === 0}
+              onClick={handleSaveTranscript}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+            >
+              <Save className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+              <span>Save Note</span>
+            </button>
+            <button
+              type="button"
+              disabled={
+                segments.length === 0 && !liveInputDraft && !liveOutputDraft
+              }
+              onClick={() => {
+                setSegments([]);
+                setLiveInputDraft("");
+                setLiveOutputDraft("");
+                setSavedNotice(null);
+              }}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#524E46] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+            >
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="min-h-[300px] divide-y divide-[#181613]/[0.06]">
+          {segments.length === 0 &&
+          !liveInputDraft &&
+          !liveOutputDraft &&
+          !isTranslatingTurn ? (
+            <div className="px-6 py-12 sm:px-10 sm:py-14">
+              {isRunning ? (
+                <div className="mx-auto max-w-xl text-center">
+                  <p className="font-editorial text-2xl text-[#181613] sm:text-3xl">
+                    {isMicPaused
+                      ? "Microphone is paused — tap Resume Mic to continue"
+                      : `Listening in ${sourceMeta.name}...`}
+                  </p>
+                  <p className="mt-2.5 text-base leading-relaxed text-[#524E46]">
+                    Speak clearly and pause for one second when you finish a sentence. Your {targetMeta.name} translation will appear here in large print.
+                  </p>
+                </div>
+              ) : (
+                <div className="mx-auto max-w-2xl text-center">
+                  <p className="font-editorial text-2xl text-[#181613] sm:text-3xl">
+                    Your translated words will appear here in large print
+                  </p>
+                  <div className="mt-6 grid grid-cols-1 gap-3 text-left sm:grid-cols-3">
+                    <div className="surface-soft rounded-2xl p-4">
+                      <span className="font-mono text-xs font-semibold text-[#0D5C4B]">
+                        STEP 1
+                      </span>
+                      <p className="mt-1 text-base font-semibold text-[#181613]">
+                        Pick languages
+                      </p>
+                      <p className="mt-0.5 text-sm text-[#524E46]">
+                        Use the buttons above to choose who speaks first.
+                      </p>
+                    </div>
+                    <div className="surface-soft rounded-2xl p-4">
+                      <span className="font-mono text-xs font-semibold text-[#0D5C4B]">
+                        STEP 2
+                      </span>
+                      <p className="mt-1 text-base font-semibold text-[#181613]">
+                        Tap Start Speaking
+                      </p>
+                      <p className="mt-0.5 text-sm text-[#524E46]">
+                        Talk normally and pause for one second between sentences.
+                      </p>
+                    </div>
+                    <div className="surface-soft rounded-2xl p-4">
+                      <span className="font-mono text-xs font-semibold text-[#0D5C4B]">
+                        STEP 3
+                      </span>
+                      <p className="mt-1 text-base font-semibold text-[#181613]">
+                        Read &amp; hear aloud
+                      </p>
+                      <p className="mt-0.5 text-sm text-[#524E46]">
+                        The translation plays clearly and stays on screen to read.
+                      </p>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     onClick={onOpenDirectText}
-                    className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                    className="mt-6 inline-flex min-h-[46px] items-center justify-center rounded-xl border border-[#181613]/12 bg-white px-5 py-2.5 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC]"
                   >
-                    Translate Typed Text Instead
+                    Or type text instead
                   </button>
                 </div>
-              </div>
-            ) : (
-              <>
-                {segments.map((seg) => (
-                  <div
-                    key={seg.id}
-                    className="grid grid-cols-1 gap-4 px-5 py-4 md:grid-cols-2"
-                  >
-                    <div>
-                      <div className="mb-1 flex items-center gap-2 text-xs text-slate-500">
-                        <span className="font-mono tabular-nums">
-                          {formatClock(seg.offsetSeconds)}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{LANGUAGES[seg.sourceLang].name}</span>
-                      </div>
-                      <p className="text-sm leading-relaxed text-slate-800">
-                        {seg.sourceText}
-                      </p>
+              )}
+            </div>
+          ) : (
+            <>
+              {segments.map((seg) => (
+                <motion.div
+                  key={seg.id}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="grid grid-cols-1 gap-5 p-6 md:grid-cols-2"
+                >
+                  <div>
+                    <div className="mb-1.5 flex items-center gap-2 text-sm text-[#787268]">
+                      <span className="font-mono tabular-nums">
+                        {formatClock(seg.offsetSeconds)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-medium">
+                        {LANGUAGES[seg.sourceLang].name}
+                      </span>
                     </div>
-                    <div>
-                      <div className="mb-1 flex items-center gap-2 text-xs text-[#0F766E]">
-                        <span>{LANGUAGES[seg.targetLang].name} translation</span>
-                      </div>
-                      <p className="text-sm font-medium leading-relaxed text-slate-900">
-                        {seg.translatedText}
-                      </p>
-                      {seg.phoneticGuide && (
-                        <p className="mt-1 text-xs text-slate-500">
-                          {seg.phoneticGuide}
-                        </p>
-                      )}
-                    </div>
+                    <p className="text-lg leading-relaxed text-[#3A3731]">
+                      {seg.sourceText}
+                    </p>
                   </div>
-                ))}
 
-                {isTranslatingTurn && (
-                  <div className="flex items-center gap-2.5 bg-slate-50/70 px-5 py-4 text-xs text-slate-600">
-                    <Loader2
-                      className="h-3.5 w-3.5 animate-spin text-[#0F766E]"
-                      aria-hidden="true"
-                    />
-                    <span>
-                      Transcribing {LANGUAGES[direction.source].name} phrase and
-                      generating {LANGUAGES[direction.target].name} voice...
-                    </span>
+                  <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-[#0D5C4B]">
+                        {LANGUAGES[seg.targetLang].name}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={replayingId === seg.id}
+                        onClick={() => void handleReplaySegment(seg)}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-white px-3 py-1 text-xs font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 transition-colors hover:bg-[#E8F3EF] disabled:opacity-50"
+                      >
+                        {replayingId === seg.id ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            <span>Playing</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                            <span>Hear Again</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
+                      {seg.translatedText}
+                    </p>
+                    {seg.phoneticGuide && (
+                      <p className="mt-2 text-sm text-[#524E46]">
+                        {seg.phoneticGuide}
+                      </p>
+                    )}
                   </div>
-                )}
+                </motion.div>
+              ))}
 
-                {(liveInputDraft || liveOutputDraft) && (
-                  <div className="grid grid-cols-1 gap-4 bg-slate-50/70 px-5 py-4 md:grid-cols-2">
-                    <div>
-                      <div className="mb-1 text-xs text-slate-500">
-                        Listening ({LANGUAGES[direction.source].name})...
-                      </div>
-                      <p className="text-sm leading-relaxed text-slate-700">
-                        {liveInputDraft || "..."}
-                      </p>
+              {isTranslatingTurn && (
+                <div className="flex items-center gap-3 bg-[#FAF8F4] px-6 py-5 text-base font-medium text-[#3A3731]">
+                  <Loader2
+                    className="h-5 w-5 animate-spin text-[#0D5C4B]"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Translating {sourceMeta.name} into {targetMeta.name}...
+                  </span>
+                </div>
+              )}
+
+              {(liveInputDraft || liveOutputDraft) && (
+                <div className="grid grid-cols-1 gap-5 bg-[#FAF8F4] p-6 md:grid-cols-2">
+                  <div>
+                    <div className="mb-1.5 text-sm font-medium text-[#787268]">
+                      Listening ({sourceMeta.name})...
                     </div>
-                    <div>
-                      <div className="mb-1 text-xs text-[#0F766E]">
-                        Interpreting ({LANGUAGES[direction.target].name})...
-                      </div>
-                      <p className="text-sm font-medium leading-relaxed text-slate-900">
-                        {liveOutputDraft || "..."}
-                      </p>
-                    </div>
+                    <p className="text-lg leading-relaxed text-[#3A3731]">
+                      {liveInputDraft || "..."}
+                    </p>
                   </div>
-                )}
-              </>
-            )}
-          </div>
-        </section>
-      </div>
+                  <div>
+                    <div className="mb-1.5 text-sm font-semibold text-[#0D5C4B]">
+                      Translating ({targetMeta.name})...
+                    </div>
+                    <p className="text-xl font-semibold leading-relaxed text-[#181613]">
+                      {liveOutputDraft || "..."}
+                    </p>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

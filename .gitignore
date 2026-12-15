@@ -5,5 +5,7 @@ server.js
 coverage/
 .DS_Store
 *.log
+*.zip
+.aistudio/
 .env*
 !.env.example
