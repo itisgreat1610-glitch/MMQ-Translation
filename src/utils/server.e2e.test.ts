@@ -151,7 +151,7 @@ test("Translation & TTS endpoints enforce API key guard (503) and clean status c
   assert.equal(tts.status, 503);
 });
 
-test("Broadcast rooms align pairId for vi/en/zh hosts, enforce roles, and handle listener language updates", async () => {
+test("Broadcast rooms align pairId for vi/en/zh hosts, support 4 languages, enforce roles, and handle listener language updates", async () => {
   // Missing room returns 404
   const notFound = await fetch(`${baseUrl}/api/rooms/MK-NONE`);
   assert.equal(notFound.status, 404);
@@ -170,10 +170,11 @@ test("Broadcast rooms align pairId for vi/en/zh hosts, enforce roles, and handle
   assert.equal(createRes.status, 201);
   const created = (await createRes.json()) as {
     roomCode: string;
-    room: { pairId: string; hostLanguage: string };
+    room: { pairId: string; hostLanguage: string; languages: string[] };
   };
   assert.equal(created.room.hostLanguage, "vi");
   assert.equal(created.room.pairId, "km-vi");
+  assert.deepEqual(created.room.languages, ["km", "vi", "zh", "en"]);
 
   // Host joins
   const hostWs = new WebSocket(
@@ -182,25 +183,68 @@ test("Broadcast rooms align pairId for vi/en/zh hosts, enforce roles, and handle
   const hostInit = await nextWsMessage(hostWs, (m) => m.type === "room:init");
   assert.equal((hostInit.room as { roomCode: string }).roomCode, created.roomCode);
 
-  // Listener joins with invalid language for a vi room (?lang=zh) -> server normalizes to km!
-  const listenerWs = new WebSocket(
-    `${wsBaseUrl}/api/room-ws?room=${created.roomCode}&name=Guest&role=listener&host=0&lang=zh`
+  // Chinese listener joins (?lang=zh) -> accepted as "zh"
+  const listenerZhWs = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created.roomCode}&name=GuestZh&role=listener&host=0&lang=zh`
   );
-  const listenerInit = await nextWsMessage(listenerWs, (m) => m.type === "room:init");
-  const listenerSelfId = listenerInit.selfId as string;
-  const listenerEntry = (
-    listenerInit.room as { participants: Array<{ id: string; language: string; role: string }> }
-  ).participants.find((p) => p.id === listenerSelfId);
-  assert.equal(listenerEntry?.role, "listener");
-  assert.equal(listenerEntry?.language, "km");
+  const listenerZhInit = await nextWsMessage(listenerZhWs, (m) => m.type === "room:init");
+  const listenerZhId = listenerZhInit.selfId as string;
+  const listenerZhEntry = (
+    listenerZhInit.room as { participants: Array<{ id: string; language: string; role: string }> }
+  ).participants.find((p) => p.id === listenerZhId);
+  assert.equal(listenerZhEntry?.role, "listener");
+  assert.equal(listenerZhEntry?.language, "zh");
+
+  // English listener joins (?lang=en) -> accepted as "en"
+  const listenerEnWs = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created.roomCode}&name=GuestEn&role=listener&host=0&lang=en`
+  );
+  const listenerEnInit = await nextWsMessage(listenerEnWs, (m) => m.type === "room:init");
+  const listenerEnId = listenerEnInit.selfId as string;
+  const listenerEnEntry = (
+    listenerEnInit.room as { participants: Array<{ id: string; language: string; role: string }> }
+  ).participants.find((p) => p.id === listenerEnId);
+  assert.equal(listenerEnEntry?.role, "listener");
+  assert.equal(listenerEnEntry?.language, "en");
+
+  // Listener switches language via participant:update to "km"
+  const switchStatePromise = nextWsMessage(
+    listenerZhWs,
+    (m) =>
+      m.type === "room:state" &&
+      (m.room as { participants: Array<{ id: string; language: string }> }).participants.some(
+        (p) => p.id === listenerZhId && p.language === "km"
+      )
+  );
+  listenerZhWs.send(JSON.stringify({ type: "participant:update", language: "km" }));
+  const switchedState = await switchStatePromise;
+  const switchedParticipants = (
+    switchedState.room as { participants: Array<{ id: string; language: string }> }
+  ).participants;
+  assert.equal(switchedParticipants.find((p) => p.id === listenerZhId)?.language, "km");
+  assert.equal(switchedParticipants.find((p) => p.id === listenerEnId)?.language, "en");
+
+  // Listener joins with invalid language (?lang=fr) -> server normalizes to "km"
+  const listenerInvalidWs = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created.roomCode}&name=GuestInvalid&role=listener&host=0&lang=fr`
+  );
+  const listenerInvalidInit = await nextWsMessage(listenerInvalidWs, (m) => m.type === "room:init");
+  const listenerInvalidId = listenerInvalidInit.selfId as string;
+  const listenerInvalidEntry = (
+    listenerInvalidInit.room as {
+      participants: Array<{ id: string; language: string; role: string }>;
+    }
+  ).participants.find((p) => p.id === listenerInvalidId);
+  assert.equal(listenerInvalidEntry?.role, "listener");
+  assert.equal(listenerInvalidEntry?.language, "km");
 
   // Listener cannot claim floor or broadcast text
-  listenerWs.send(JSON.stringify({ type: "floor:claim" }));
-  const floorErr = await nextWsMessage(listenerWs, (m) => m.type === "room:error");
+  listenerZhWs.send(JSON.stringify({ type: "floor:claim" }));
+  const floorErr = await nextWsMessage(listenerZhWs, (m) => m.type === "room:error");
   assert.match(String(floorErr.message ?? ""), /Only the main speaker/i);
 
-  listenerWs.send(JSON.stringify({ type: "room:speak_text", text: "Hello" }));
-  const speakErr = await nextWsMessage(listenerWs, (m) => m.type === "room:error");
+  listenerZhWs.send(JSON.stringify({ type: "room:speak_text", text: "Hello" }));
+  const speakErr = await nextWsMessage(listenerZhWs, (m) => m.type === "room:error");
   assert.match(String(speakErr.message ?? ""), /Listeners cannot broadcast/i);
 
   // Ping / pong heartbeat works
@@ -209,7 +253,9 @@ test("Broadcast rooms align pairId for vi/en/zh hosts, enforce roles, and handle
   assert.equal(pong.type, "pong");
 
   hostWs.close();
-  listenerWs.close();
+  listenerZhWs.close();
+  listenerEnWs.close();
+  listenerInvalidWs.close();
 });
 
 test("Dialogue rooms enforce floor lock, release cleanly on missing API key, and release on abrupt disconnect", async () => {
@@ -274,6 +320,188 @@ test("Dialogue rooms enforce floor lock, release cleanly on missing API key, and
   assert.equal((stateAfterDrop.room as { floorHolderId: string | null }).floorHolderId, null);
 
   wsA.close();
+});
+
+test("Multi-language Dialogue rooms support 3–4 languages simultaneously and enforce custom room language subsets", async () => {
+  type RoomSnap = {
+    roomCode: string;
+    mode: string;
+    hostLanguage: string;
+    languages: string[];
+    floorHolderId: string | null;
+    participants: Array<{ id: string; name: string; role: string; language: string }>;
+  };
+
+  // 1. Default 4-language Dialogue room
+  const create4Res = await fetch(`${baseUrl}/api/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      mode: "dialogue",
+      languages: ["km", "vi", "zh", "en"],
+      hostLanguage: "km",
+    }),
+  });
+  assert.equal(create4Res.status, 201);
+  const created4 = (await create4Res.json()) as { roomCode: string; room: RoomSnap };
+  assert.equal(created4.room.mode, "dialogue");
+  assert.equal(created4.room.hostLanguage, "km");
+  assert.deepEqual(created4.room.languages, ["km", "vi", "zh", "en"]);
+
+  const wsKm = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created4.roomCode}&name=Sokha&role=speaker&host=1&lang=km`
+  );
+  const initKm = await nextWsMessage(wsKm, (m) => m.type === "room:init");
+  const idKm = initKm.selfId as string;
+
+  const wsVi = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created4.roomCode}&name=Linh&role=speaker&host=0&lang=vi`
+  );
+  const initVi = await nextWsMessage(wsVi, (m) => m.type === "room:init");
+  const idVi = initVi.selfId as string;
+
+  const wsZh = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created4.roomCode}&name=Wei&role=speaker&host=0&lang=zh`
+  );
+  const initZh = await nextWsMessage(wsZh, (m) => m.type === "room:init");
+  const idZh = initZh.selfId as string;
+
+  const wsEn = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created4.roomCode}&name=Alex&role=speaker&host=0&lang=en`
+  );
+  const initEn = await nextWsMessage(wsEn, (m) => m.type === "room:init");
+  const idEn = initEn.selfId as string;
+
+  const participants4 = (initEn.room as RoomSnap).participants;
+  assert.equal(participants4.length, 4);
+  assert.equal(participants4.find((p) => p.id === idKm)?.language, "km");
+  assert.equal(participants4.find((p) => p.id === idVi)?.language, "vi");
+  assert.equal(participants4.find((p) => p.id === idZh)?.language, "zh");
+  assert.equal(participants4.find((p) => p.id === idEn)?.language, "en");
+
+  // Participant switches language (en -> vi) via participant:update
+  const switchPromise = nextWsMessage(
+    wsKm,
+    (m) =>
+      m.type === "room:state" &&
+      (m.room as RoomSnap).participants.some((p) => p.id === idEn && p.language === "vi")
+  );
+  wsEn.send(JSON.stringify({ type: "participant:update", language: "vi" }));
+  const switchedState = await switchPromise;
+  assert.equal(
+    (switchedState.room as RoomSnap).participants.find((p) => p.id === idEn)?.language,
+    "vi"
+  );
+
+  // Verify floor lock across 3+ participants
+  const zhClaimKm = nextWsMessage(
+    wsKm,
+    (m) => m.type === "room:state" && (m.room as RoomSnap).floorHolderId === idZh
+  );
+  const zhClaimVi = nextWsMessage(
+    wsVi,
+    (m) => m.type === "room:state" && (m.room as RoomSnap).floorHolderId === idZh
+  );
+  const zhClaimEn = nextWsMessage(
+    wsEn,
+    (m) => m.type === "room:state" && (m.room as RoomSnap).floorHolderId === idZh
+  );
+  wsZh.send(JSON.stringify({ type: "floor:claim" }));
+  await Promise.all([zhClaimKm, zhClaimVi, zhClaimEn]);
+
+  const viRejected = nextWsMessage(wsVi, (m) => m.type === "room:error");
+  const enRejected = nextWsMessage(wsEn, (m) => m.type === "room:error");
+  wsVi.send(JSON.stringify({ type: "floor:claim" }));
+  wsEn.send(JSON.stringify({ type: "floor:claim" }));
+  const [errVi, errEn] = await Promise.all([viRejected, enRejected]);
+  assert.match(String(errVi.message ?? ""), /Wei/i);
+  assert.match(String(errEn.message ?? ""), /Wei/i);
+
+  const zhReleased = nextWsMessage(
+    wsVi,
+    (m) => m.type === "room:state" && (m.room as RoomSnap).floorHolderId === null
+  );
+  wsZh.send(JSON.stringify({ type: "floor:release" }));
+  await zhReleased;
+
+  const viClaimed = nextWsMessage(
+    wsKm,
+    (m) => m.type === "room:state" && (m.room as RoomSnap).floorHolderId === idVi
+  );
+  wsVi.send(JSON.stringify({ type: "floor:claim" }));
+  const stateViClaim = await viClaimed;
+  assert.equal((stateViClaim.room as RoomSnap).floorHolderId, idVi);
+
+  wsKm.close();
+  wsVi.close();
+  wsZh.close();
+  wsEn.close();
+
+  // 2. Custom 3-language Dialogue room (excludes "en")
+  const create3Res = await fetch(`${baseUrl}/api/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      mode: "dialogue",
+      languages: ["km", "vi", "zh"],
+      hostLanguage: "km",
+    }),
+  });
+  assert.equal(create3Res.status, 201);
+  const created3 = (await create3Res.json()) as { roomCode: string; room: RoomSnap };
+  assert.deepEqual(created3.room.languages, ["km", "vi", "zh"]);
+
+  const ws3Km = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created3.roomCode}&name=Host3&role=speaker&host=1&lang=km`
+  );
+  const init3Km = await nextWsMessage(ws3Km, (m) => m.type === "room:init");
+  const id3Km = init3Km.selfId as string;
+  assert.equal(
+    (init3Km.room as RoomSnap).participants.find((p) => p.id === id3Km)?.language,
+    "km"
+  );
+
+  const ws3Zh = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created3.roomCode}&name=GuestZh3&role=speaker&host=0&lang=zh`
+  );
+  const init3Zh = await nextWsMessage(ws3Zh, (m) => m.type === "room:init");
+  const id3Zh = init3Zh.selfId as string;
+  assert.equal(
+    (init3Zh.room as RoomSnap).participants.find((p) => p.id === id3Zh)?.language,
+    "zh"
+  );
+
+  // Wait for ws3Zh to observe the 3rd participant joining before testing participant:update
+  const zhSeesThird = nextWsMessage(
+    ws3Zh,
+    (m) => m.type === "room:state" && (m.room as RoomSnap).participants.length === 3
+  );
+
+  // ?lang=en is not in room -> normalized to an allowed room language ("vi" or "km")
+  const ws3En = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created3.roomCode}&name=GuestEn3&role=speaker&host=0&lang=en`
+  );
+  const init3En = await nextWsMessage(ws3En, (m) => m.type === "room:init");
+  const id3En = init3En.selfId as string;
+  const en3Entry = (init3En.room as RoomSnap).participants.find((p) => p.id === id3En);
+  assert.ok(
+    en3Entry && (en3Entry.language === "vi" || en3Entry.language === "km"),
+    `Expected normalized room language ("vi" or "km"), got ${en3Entry?.language}`
+  );
+  assert.notEqual(en3Entry.language, "en");
+  await zhSeesThird;
+
+  // participant:update with "en" (disallowed in this 3-language room) is ignored
+  const afterDisallowedUpdate = nextWsMessage(ws3Zh, (m) => m.type === "room:state");
+  ws3Zh.send(JSON.stringify({ type: "participant:update", language: "en" }));
+  const stateAfterIgnored = await afterDisallowedUpdate;
+  const participants3 = (stateAfterIgnored.room as RoomSnap).participants;
+  assert.equal(participants3.find((p) => p.id === id3Zh)?.language, "zh");
+  assert.ok(participants3.every((p) => p.language !== "en"));
+
+  ws3Km.close();
+  ws3Zh.close();
+  ws3En.close();
 });
 
 test("Live Translate WebSocket rejects missing API key and unknown WS upgrade paths fail cleanly", async () => {

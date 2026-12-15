@@ -20,12 +20,11 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  LANGUAGE_PAIRS,
   LANGUAGES,
   getDefaultPairForHostLang,
   type LangCode,
-  type PairId,
 } from "../utils/languagePairs";
+import { LANGUAGE_THEME } from "../utils/languageTheme";
 import {
   concatFloat32Arrays,
   encodeFloat32ToWavBase64,
@@ -38,10 +37,13 @@ import {
   type NoiseReducedCapture,
 } from "../utils/audioCapture";
 import {
+  ALL_ROOM_LANGUAGES,
   getAllowedTargetLanguages,
   getDialogueLanguages,
+  getRoomLanguages,
   mergeRoomMessages,
   normalizeRoomCode,
+  resolveRoomFieldDirection,
   type ParticipantRole,
   type RoomMessage,
   type RoomMode,
@@ -55,6 +57,9 @@ import {
 interface GroupRoomViewProps {
   initialRoomCode?: string;
   onSaveSession: (session: TranslationSession) => void;
+  onRoomFieldChange?: (
+    dir: { source: LangCode; target: LangCode } | null
+  ) => void;
 }
 
 const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
@@ -70,10 +75,13 @@ const MIN_TURN_SAMPLES = 16000 * 0.4;
 export function GroupRoomView({
   initialRoomCode = "",
   onSaveSession,
+  onRoomFieldChange,
 }: GroupRoomViewProps) {
   // Lobby state
   const [createMode, setCreateMode] = useState<RoomMode>("broadcast");
-  const [createPairId, setCreatePairId] = useState<PairId>("km-zh");
+  const [createDialogueLangs, setCreateDialogueLangs] = useState<LangCode[]>(
+    () => [...ALL_ROOM_LANGUAGES]
+  );
   const [createHostLang, setCreateHostLang] = useState<LangCode>("km");
   const [createGlossary, setCreateGlossary] = useState("");
   const [hostName, setHostName] = useState("Main Speaker");
@@ -128,6 +136,7 @@ export function GroupRoomView({
   const isOutputMutedRef = useRef(isOutputMuted);
   const roomRef = useRef<RoomSnapshot | null>(room);
   const isCapturingMicRef = useRef(isCapturingMic);
+  const onRoomFieldChangeRef = useRef(onRoomFieldChange);
   const preRollRef = useRef<Float32Array[]>([]);
   const turnChunksRef = useRef<Float32Array[]>([]);
   const speechActiveRef = useRef(false);
@@ -137,6 +146,33 @@ export function GroupRoomView({
   useEffect(() => {
     void listAudioInputDevices().then(setAudioInputs);
   }, []);
+
+  useEffect(() => {
+    onRoomFieldChangeRef.current = onRoomFieldChange;
+  }, [onRoomFieldChange]);
+
+  useEffect(() => {
+    if (!room) {
+      onRoomFieldChange?.(null);
+      return;
+    }
+    onRoomFieldChange?.(resolveRoomFieldDirection({ room, selfId, myLanguage }));
+  }, [room, selfId, myLanguage, onRoomFieldChange]);
+
+  useEffect(() => {
+    return () => {
+      onRoomFieldChangeRef.current?.(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      createMode === "dialogue" &&
+      !createDialogueLangs.includes(createHostLang)
+    ) {
+      setCreateHostLang(createDialogueLangs[0] ?? "km");
+    }
+  }, [createMode, createDialogueLangs, createHostLang]);
 
   useEffect(() => {
     selfIdRef.current = selfId;
@@ -573,14 +609,37 @@ export function GroupRoomView({
     };
   }, []);
 
+  const handleToggleDialogueLang = (code: LangCode) => {
+    const isSelected = createDialogueLangs.includes(code);
+    if (isSelected) {
+      if (createDialogueLangs.length <= 2) return;
+      const next = createDialogueLangs.filter((c) => c !== code);
+      setCreateDialogueLangs(next);
+      if (createHostLang === code) {
+        setCreateHostLang(next[0]);
+      }
+      return;
+    }
+    const next = ALL_ROOM_LANGUAGES.filter(
+      (c) => createDialogueLangs.includes(c) || c === code
+    );
+    setCreateDialogueLangs(next);
+  };
+
   const handleCreateRoom = async () => {
     setErrorMsg(null);
     setIsBusy(true);
     try {
-      const effectivePairId =
-        createMode === "broadcast"
-          ? getDefaultPairForHostLang(createHostLang)
-          : createPairId;
+      const effectiveHostLang =
+        createMode === "dialogue" &&
+        !createDialogueLangs.includes(createHostLang)
+          ? createDialogueLangs[0] ?? "km"
+          : createHostLang;
+      const effectivePairId = getDefaultPairForHostLang(effectiveHostLang);
+      const roomLanguages =
+        createMode === "dialogue"
+          ? createDialogueLangs
+          : [...ALL_ROOM_LANGUAGES];
 
       const res = await fetch("/api/rooms", {
         method: "POST",
@@ -588,10 +647,8 @@ export function GroupRoomView({
         body: JSON.stringify({
           mode: createMode,
           pairId: effectivePairId,
-          hostLanguage:
-            createMode === "broadcast"
-              ? createHostLang
-              : getDialogueLanguages(effectivePairId)[0],
+          hostLanguage: effectiveHostLang,
+          languages: roomLanguages,
           glossary: createGlossary,
         }),
       });
@@ -604,13 +661,11 @@ export function GroupRoomView({
         throw new Error(data.error ?? "Could not create room.");
       }
 
-      const [langA] = getDialogueLanguages(effectivePairId);
-      const startLang = createMode === "broadcast" ? createHostLang : langA;
       connectToRoom({
         roomCode: data.roomCode,
         name: hostName.trim() || "Main Speaker",
         role: "speaker",
-        lang: startLang,
+        lang: effectiveHostLang,
         isHost: true,
       });
     } catch (err) {
@@ -639,14 +694,19 @@ export function GroupRoomView({
       }
 
       const targetRoom = data.room;
+      const roomLangs = getRoomLanguages(targetRoom);
       let chosenLang: LangCode = joinLang;
       if (targetRoom.mode === "dialogue") {
-        const [a, b] = getDialogueLanguages(targetRoom.pairId);
-        if (chosenLang !== a && chosenLang !== b) {
-          chosenLang = b;
+        if (!roomLangs.includes(chosenLang)) {
+          chosenLang =
+            roomLangs.find((code) => code !== targetRoom.hostLanguage) ??
+            roomLangs[0];
         }
       } else {
-        const allowed = getAllowedTargetLanguages(targetRoom.hostLanguage);
+        const allowed = getAllowedTargetLanguages(
+          targetRoom.hostLanguage,
+          roomLangs
+        );
         if (!allowed.includes(chosenLang)) {
           chosenLang = allowed[0] ?? targetRoom.hostLanguage;
         }
@@ -777,13 +837,18 @@ export function GroupRoomView({
     setSavedNotice(true);
   };
 
+  const roomLanguages = useMemo(
+    () => (room ? getRoomLanguages(room) : []),
+    [room]
+  );
+
   const selectableRoomLanguages = useMemo(() => {
     if (!room) return [];
     if (room.mode === "dialogue") {
-      return getDialogueLanguages(room.pairId);
+      return roomLanguages;
     }
-    return getAllowedTargetLanguages(room.hostLanguage);
-  }, [room]);
+    return getAllowedTargetLanguages(room.hostLanguage, roomLanguages);
+  }, [room, roomLanguages]);
 
   const broadcastTargetsText = useMemo(
     () =>
@@ -983,7 +1048,7 @@ export function GroupRoomView({
                       <span>Group Discussion</span>
                     </div>
                     <p className="mt-1 text-sm text-[#524E46]">
-                      Everyone takes turns speaking across two languages.
+                      Everyone takes turns speaking across 2–4 languages.
                     </p>
                   </button>
                 </div>
@@ -1040,32 +1105,85 @@ export function GroupRoomView({
                     </p>
                   </div>
                 ) : (
-                  <div>
-                    <label
-                      htmlFor="dialogue-pair-select"
-                      className="block text-sm font-semibold text-[#181613]"
-                    >
-                      Two Languages
-                    </label>
-                    <div className="relative mt-2">
-                      <select
-                        id="dialogue-pair-select"
-                        value={createPairId}
-                        onChange={(e) => setCreatePairId(e.target.value as PairId)}
-                        className="min-h-[50px] w-full appearance-none rounded-2xl border border-[#181613]/15 bg-white py-2.5 pl-4 pr-10 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                  <>
+                    <div>
+                      <span className="block text-sm font-semibold text-[#181613]">
+                        Languages in This Room (2–4)
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="Languages in this room"
+                        className="mt-2 flex flex-wrap gap-2"
                       >
-                        {LANGUAGE_PAIRS.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.label}
-                          </option>
-                        ))}
-                      </select>
-                      <ChevronDown
-                        className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#524E46]"
-                        aria-hidden="true"
-                      />
+                        {ALL_ROOM_LANGUAGES.map((code) => {
+                          const isSelected = createDialogueLangs.includes(code);
+                          const theme = LANGUAGE_THEME[code];
+                          const meta = LANGUAGES[code];
+                          const label =
+                            meta.nativeName !== meta.name
+                              ? `${meta.name} · ${meta.nativeName}`
+                              : meta.name;
+                          return (
+                            <button
+                              key={code}
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={() => handleToggleDialogueLang(code)}
+                              className={`inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-full border px-3.5 py-2 text-sm font-semibold leading-[1.45] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+                                isSelected
+                                  ? "border-[#0D5C4B] bg-[#0D5C4B] text-white shadow-xs"
+                                  : "border-[#181613]/12 bg-[#FAF8F4] text-[#3A3731] hover:bg-[#EFECE4] hover:text-[#181613]"
+                              }`}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`h-2 w-2 shrink-0 rounded-full ${
+                                  isSelected ? "ring-1 ring-white/45" : ""
+                                }`}
+                                style={{ backgroundColor: theme.field }}
+                              />
+                              <span className="break-words">{label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="mt-1.5 text-xs font-medium text-[#635D54]">
+                        Select 2 to 4 languages — everyone hears translations in their own language.
+                      </p>
                     </div>
-                  </div>
+
+                    <div>
+                      <label
+                        htmlFor="dialogue-host-lang-select"
+                        className="block text-sm font-semibold text-[#181613]"
+                      >
+                        Your Language (Host)
+                      </label>
+                      <div className="relative mt-2">
+                        <select
+                          id="dialogue-host-lang-select"
+                          value={createHostLang}
+                          onChange={(e) =>
+                            setCreateHostLang(e.target.value as LangCode)
+                          }
+                          className="min-h-[50px] w-full appearance-none rounded-2xl border border-[#181613]/15 bg-white py-2.5 pl-4 pr-10 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                        >
+                          {createDialogueLangs.map((code) => (
+                            <option key={code} value={code}>
+                              {LANGUAGES[code].nativeName !==
+                              LANGUAGES[code].name
+                                ? `${LANGUAGES[code].name} (${LANGUAGES[code].nativeName})`
+                                : LANGUAGES[code].name}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown
+                          className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                          aria-hidden="true"
+                        />
+                      </div>
+                    </div>
+                  </>
                 )}
               </div>
 
@@ -1151,8 +1269,30 @@ export function GroupRoomView({
           <p className="text-base text-[#524E46]">
             {room.mode === "broadcast"
               ? `Speaker speaks ${LANGUAGES[room.hostLanguage].name}. Share this code so others can listen.`
-              : `${LANGUAGE_PAIRS.find((p) => p.id === room.pairId)?.label} conversation — tap the button when it is your turn to speak.`}
+              : `${roomLanguages.length}-language group discussion — tap to speak in your language.`}
           </p>
+          <div
+            aria-label="Active room languages"
+            className="flex flex-wrap items-center gap-1.5 pt-0.5"
+          >
+            {roomLanguages.map((code) => {
+              const theme = LANGUAGE_THEME[code];
+              return (
+                <span
+                  key={code}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#181613]/[0.08] bg-[#FAF8F4] px-2.5 py-1 text-xs font-semibold leading-[1.4]"
+                  style={{ color: theme.ink }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: theme.field }}
+                  />
+                  <span>{LANGUAGES[code].name}</span>
+                </span>
+              );
+            })}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -1559,11 +1699,17 @@ export function GroupRoomView({
                 </div>
               ) : (
                 room.messages.map((m) => {
+                  const translationList = Object.values(m.translations);
                   const myTranslation = m.translations[myLanguage];
-                  const fallbackTranslation = Object.values(m.translations)[0];
+                  const fallbackTranslation = translationList[0];
+                  const activeTranslation = myTranslation ?? fallbackTranslation;
+                  const showAllTranslations =
+                    (m.speakerId === selfId ||
+                      (myRole === "speaker" && room.mode === "broadcast")) &&
+                    translationList.length > 0;
                   const showTranslationCard =
-                    m.sourceLang !== myLanguage &&
-                    (myTranslation ?? fallbackTranslation);
+                    m.sourceLang !== myLanguage && Boolean(activeTranslation);
+                  const sourceTheme = LANGUAGE_THEME[m.sourceLang];
 
                   return (
                     <motion.div
@@ -1582,37 +1728,97 @@ export function GroupRoomView({
                           {m.speakerName}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span>{LANGUAGES[m.sourceLang].name}</span>
+                        <span
+                          className="inline-flex items-center gap-1.5 font-semibold"
+                          style={{ color: sourceTheme.ink }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: sourceTheme.field }}
+                          />
+                          <span>{LANGUAGES[m.sourceLang].name}</span>
+                        </span>
                       </div>
-                      <p className="break-words text-lg leading-relaxed text-[#3A3731]">
+                      <p
+                        lang={m.sourceLang}
+                        className="break-words text-lg leading-[1.5] text-[#3A3731]"
+                      >
                         {m.sourceText}
                       </p>
-                      {myRole === "speaker" && room.mode === "broadcast" ? (
-                        <div className="space-y-2 rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
-                          {Object.values(m.translations).map((tr) => (
-                            <div key={tr.targetLang} className="break-words">
-                              <span className="text-sm font-semibold text-[#0D5C4B]">
-                                {LANGUAGES[tr.targetLang].name}:{" "}
-                              </span>
-                              <span className="text-xl font-semibold text-[#181613]">
-                                {tr.translatedText}
-                              </span>
-                            </div>
-                          ))}
+                      {showAllTranslations ? (
+                        <div className="space-y-2.5 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] p-4">
+                          {translationList.map((tr) => {
+                            const trTheme = LANGUAGE_THEME[tr.targetLang];
+                            return (
+                              <div
+                                key={tr.targetLang}
+                                className="space-y-0.5 break-words"
+                              >
+                                <div
+                                  className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                                  style={{ color: trTheme.ink }}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className="h-2 w-2 shrink-0 rounded-full"
+                                    style={{ backgroundColor: trTheme.field }}
+                                  />
+                                  <span>{LANGUAGES[tr.targetLang].name}</span>
+                                </div>
+                                <p
+                                  lang={tr.targetLang}
+                                  className="break-words text-xl font-semibold leading-[1.5] text-[#181613]"
+                                >
+                                  {tr.translatedText}
+                                </p>
+                                {tr.phoneticGuide && (
+                                  <p className="break-words text-sm text-[#524E46]">
+                                    {tr.phoneticGuide}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
-                      ) : showTranslationCard ? (
-                        <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
-                          {!myTranslation && fallbackTranslation && (
-                            <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-[#0D5C4B]">
-                              {LANGUAGES[fallbackTranslation.targetLang].name}
-                            </p>
-                          )}
-                          <p className="break-words text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
-                            {(myTranslation ?? fallbackTranslation)!.translatedText}
+                      ) : showTranslationCard && activeTranslation ? (
+                        <div
+                          className="rounded-2xl border border-[#181613]/[0.08] p-4"
+                          style={{
+                            backgroundColor:
+                              "color-mix(in oklch, var(--lang-b) 7%, #FAF8F4)",
+                          }}
+                        >
+                          <div
+                            className="mb-1 inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                            style={{
+                              color:
+                                LANGUAGE_THEME[activeTranslation.targetLang]
+                                  .ink,
+                            }}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{
+                                backgroundColor:
+                                  LANGUAGE_THEME[activeTranslation.targetLang]
+                                    .field,
+                              }}
+                            />
+                            <span>
+                              {LANGUAGES[activeTranslation.targetLang].name}
+                            </span>
+                          </div>
+                          <p
+                            lang={activeTranslation.targetLang}
+                            className="break-words text-xl sm:text-2xl font-semibold leading-[1.5] text-[#181613]"
+                          >
+                            {activeTranslation.translatedText}
                           </p>
-                          {(myTranslation ?? fallbackTranslation)?.phoneticGuide && (
+                          {activeTranslation.phoneticGuide && (
                             <p className="mt-1.5 break-words text-sm text-[#524E46]">
-                              {(myTranslation ?? fallbackTranslation)!.phoneticGuide}
+                              {activeTranslation.phoneticGuide}
                             </p>
                           )}
                         </div>
@@ -1639,6 +1845,7 @@ export function GroupRoomView({
             {room.participants.map((p) => {
               const isMe = p.id === selfId;
               const hasFloor = room.floorHolderId === p.id;
+              const langTheme = LANGUAGE_THEME[p.language];
               return (
                 <li key={p.id} className="px-6 py-4">
                   <div className="flex items-center justify-between gap-2">
@@ -1651,11 +1858,27 @@ export function GroupRoomView({
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 text-sm text-[#524E46]">
-                    {p.role === "speaker" ? "Speaker" : "Listener"} ·{" "}
-                    {LANGUAGES[p.language].name}
-                    {p.isHost ? " · Host" : ""}
-                  </p>
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-sm text-[#524E46]">
+                    <span>{p.role === "speaker" ? "Speaker" : "Listener"}</span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className="inline-flex items-center gap-1.5 font-semibold"
+                      style={{ color: langTheme.ink }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: langTheme.field }}
+                      />
+                      <span>{LANGUAGES[p.language].name}</span>
+                    </span>
+                    {p.isHost && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Host</span>
+                      </>
+                    )}
+                  </div>
                 </li>
               );
             })}

@@ -1,5 +1,7 @@
 import { LANGUAGE_PAIRS, type LangCode, type PairId } from "./languagePairs";
 
+export const ALL_ROOM_LANGUAGES: readonly LangCode[] = ["km", "vi", "zh", "en"];
+
 export type RoomMode = "broadcast" | "dialogue";
 export type ParticipantRole = "speaker" | "listener";
 
@@ -32,6 +34,7 @@ export interface RoomSnapshot {
   mode: RoomMode;
   pairId: PairId;
   hostLanguage: LangCode;
+  languages?: LangCode[];
   glossary: string;
   createdAt: number;
   floorHolderId: string | null;
@@ -56,11 +59,17 @@ export function generateRoomCode(): string {
   return `MK-${suffix}`;
 }
 
-export function getAllowedTargetLanguages(sourceLang: LangCode): LangCode[] {
+export function getAllowedTargetLanguages(
+  sourceLang: LangCode,
+  roomLanguages?: readonly LangCode[]
+): LangCode[] {
+  const pool =
+    roomLanguages && roomLanguages.length > 0
+      ? roomLanguages
+      : ALL_ROOM_LANGUAGES;
   const targets = new Set<LangCode>();
-  for (const pair of LANGUAGE_PAIRS) {
-    if (pair.langA === sourceLang) targets.add(pair.langB);
-    if (pair.langB === sourceLang) targets.add(pair.langA);
+  for (const code of pool) {
+    if (code !== sourceLang) targets.add(code);
   }
   return Array.from(targets);
 }
@@ -68,6 +77,67 @@ export function getAllowedTargetLanguages(sourceLang: LangCode): LangCode[] {
 export function getDialogueLanguages(pairId: PairId): [LangCode, LangCode] {
   const pair = LANGUAGE_PAIRS.find((p) => p.id === pairId) ?? LANGUAGE_PAIRS[0];
   return [pair.langA, pair.langB];
+}
+
+export function getRoomLanguages(
+  room: Pick<RoomSnapshot, "mode" | "pairId" | "languages">
+): LangCode[] {
+  if (Array.isArray(room.languages)) {
+    const valid = new Set<LangCode>();
+    for (const code of room.languages) {
+      if (ALL_ROOM_LANGUAGES.includes(code)) {
+        valid.add(code);
+      }
+    }
+    if (valid.size >= 2) {
+      return Array.from(valid);
+    }
+  }
+  return [...ALL_ROOM_LANGUAGES];
+}
+
+/**
+ * Resolves the two-sided Language Field colours for an active Group Room on
+ * this participant's device: Left (`source`) = active speaker's language,
+ * Right (`target`) = this participant's own language.
+ */
+export function resolveRoomFieldDirection(params: {
+  room: RoomSnapshot;
+  selfId: string | null;
+  myLanguage: LangCode;
+}): { source: LangCode; target: LangCode } {
+  const { room, selfId, myLanguage } = params;
+  const roomLangs = getRoomLanguages(room);
+  const firstOtherFrom = (lang: LangCode): LangCode => {
+    const peerOther = room.participants.find(
+      (p) => p.id !== selfId && p.language !== lang
+    )?.language;
+    if (peerOther) return peerOther;
+    return roomLangs.find((c) => c !== lang) ?? (lang === "km" ? "vi" : "km");
+  };
+
+  if (room.mode === "broadcast") {
+    const source = room.hostLanguage;
+    const target = myLanguage !== source ? myLanguage : firstOtherFrom(source);
+    return { source, target };
+  }
+
+  const floorHolder = room.floorHolderId
+    ? room.participants.find((p) => p.id === room.floorHolderId)
+    : undefined;
+  const lastMsg = room.messages[room.messages.length - 1];
+  const otherPeer = room.participants.find(
+    (p) => p.id !== selfId && p.language !== myLanguage
+  );
+
+  const source =
+    floorHolder?.language ??
+    lastMsg?.sourceLang ??
+    otherPeer?.language ??
+    (room.hostLanguage !== myLanguage ? room.hostLanguage : firstOtherFrom(myLanguage));
+  const target = myLanguage !== source ? myLanguage : firstOtherFrom(source);
+
+  return { source, target };
 }
 
 /**

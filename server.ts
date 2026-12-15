@@ -102,8 +102,30 @@ const ALLOWED_VOICES = new Set([
   "Fenrir",
 ]);
 
+const ALL_ROOM_LANGS: LangCode[] = ["km", "vi", "zh", "en"];
+
 function isValidLang(val: unknown): val is LangCode {
   return val === "km" || val === "vi" || val === "en" || val === "zh";
+}
+
+function normalizeRoomLanguages(
+  raw: unknown,
+  requiredLang: LangCode,
+  fallback: LangCode[] = ALL_ROOM_LANGS
+): LangCode[] {
+  const unique = new Set<LangCode>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (isValidLang(item)) unique.add(item);
+    }
+  }
+  if (unique.size < 2) {
+    for (const code of fallback) unique.add(code);
+  }
+  if (!unique.has(requiredLang)) {
+    return [requiredLang, ...Array.from(unique)];
+  }
+  return Array.from(unique);
 }
 
 function isValidPairId(val: unknown): val is PairId {
@@ -265,7 +287,7 @@ async function translateAudioMultiTarget(params: {
     params;
 
   const validTargets = Array.from(
-    new Set(targetLangs.filter((t) => ALLOWED_DIRECTIONS.has(`${sourceLang}->${t}`)))
+    new Set(targetLangs.filter((t) => isValidLang(t) && t !== sourceLang))
   );
   if (validTargets.length === 0) {
     return { hasSpeech: false, sourceTranscript: "", translations: {} };
@@ -420,6 +442,7 @@ interface ServerRoom {
   mode: RoomMode;
   pairId: PairId;
   hostLanguage: LangCode;
+  languages: LangCode[];
   glossary: string;
   createdAt: number;
   lastActiveAt: number;
@@ -452,6 +475,7 @@ function serializeRoom(room: ServerRoom) {
     mode: room.mode,
     pairId: room.pairId,
     hostLanguage: room.hostLanguage,
+    languages: room.languages,
     glossary: room.glossary,
     createdAt: room.createdAt,
     floorHolderId: room.floorHolderId,
@@ -509,27 +533,39 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Create a multi-device translation room
+  // Create a multi-device translation room (supports 2–4 languages in Broadcast & Dialogue)
   app.post("/api/rooms", (req, res) => {
     const {
       mode = "broadcast",
       pairId = "km-vi",
       hostLanguage,
+      languages,
       glossary = "",
     } = req.body ?? {};
 
     const safeMode: RoomMode = mode === "dialogue" ? "dialogue" : "broadcast";
     let safePair: PairId = isValidPairId(pairId) ? pairId : "km-vi";
     let safeHostLang: LangCode;
+    let safeLanguages: LangCode[];
+
     if (safeMode === "broadcast") {
       safeHostLang = isValidLang(hostLanguage) ? hostLanguage : PAIR_LANGUAGES[safePair][0];
       safePair = resolveBroadcastPair(safeHostLang, pairId);
+      safeLanguages = normalizeRoomLanguages(languages, safeHostLang, ALL_ROOM_LANGS);
     } else {
-      const [langA, langB] = PAIR_LANGUAGES[safePair];
-      safeHostLang =
-        isValidLang(hostLanguage) && (hostLanguage === langA || hostLanguage === langB)
-          ? hostLanguage
-          : langA;
+      const requestedValid: LangCode[] = Array.isArray(languages)
+        ? Array.from(new Set(languages.filter(isValidLang)))
+        : [];
+      const [langA] = PAIR_LANGUAGES[safePair];
+      safeHostLang = isValidLang(hostLanguage)
+        ? hostLanguage
+        : requestedValid[0] ?? langA;
+      safeLanguages = normalizeRoomLanguages(
+        requestedValid.length >= 2 ? requestedValid : ALL_ROOM_LANGS,
+        safeHostLang,
+        ALL_ROOM_LANGS
+      );
+      safePair = resolveBroadcastPair(safeHostLang, safePair);
     }
 
     const roomCode = generateUniqueRoomCode();
@@ -539,6 +575,7 @@ async function startServer(): Promise<void> {
       mode: safeMode,
       pairId: safePair,
       hostLanguage: safeHostLang,
+      languages: safeLanguages,
       glossary: typeof glossary === "string" ? glossary.trim().slice(0, 500) : "",
       createdAt: now,
       lastActiveAt: now,
@@ -1061,15 +1098,17 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const [langA, langB] = PAIR_LANGUAGES[room.pairId];
+    const roomLangs = room.languages.length >= 2 ? room.languages : ALL_ROOM_LANGS;
+    const firstNonHostLang: LangCode =
+      roomLangs.find((c) => c !== room.hostLanguage) ?? roomLangs[0];
     const defaultLang: LangCode =
       room.mode === "broadcast"
         ? roleParam === "speaker"
           ? room.hostLanguage
-          : langA === room.hostLanguage
-            ? langB
-            : langA
-        : langA;
+          : firstNonHostLang
+        : isHost
+          ? room.hostLanguage
+          : firstNonHostLang;
 
     const effectiveRole: ParticipantRole =
       room.mode === "dialogue" ? "speaker" : roleParam;
@@ -1077,15 +1116,12 @@ async function startServer(): Promise<void> {
     let safeLang: LangCode = defaultLang;
     if (isValidLang(langParam)) {
       if (room.mode === "dialogue") {
-        if (langParam === langA || langParam === langB) {
+        if (roomLangs.includes(langParam)) {
           safeLang = langParam;
         }
       } else if (effectiveRole === "speaker") {
         safeLang = room.hostLanguage;
-      } else if (
-        langParam === room.hostLanguage ||
-        ALLOWED_DIRECTIONS.has(`${room.hostLanguage}->${langParam}`)
-      ) {
+      } else if (roomLangs.includes(langParam)) {
         safeLang = langParam;
       }
     }
@@ -1151,30 +1187,24 @@ async function startServer(): Promise<void> {
         room.mode === "broadcast" ? room.hostLanguage : client.language;
 
       // Determine active target languages across connected participants (translate ONCE per unique target!)
-      let targetLangs: LangCode[] = [];
-      if (room.mode === "broadcast") {
-        const listenerTargets = new Set<LangCode>();
-        for (const peer of room.clients.values()) {
-          if (
-            peer.id !== client.id &&
-            peer.language !== sourceLang &&
-            ALLOWED_DIRECTIONS.has(`${sourceLang}->${peer.language}`)
-          ) {
-            listenerTargets.add(peer.language);
-          }
+      const activeTargets = new Set<LangCode>();
+      for (const peer of room.clients.values()) {
+        if (
+          peer.id !== client.id &&
+          peer.language !== sourceLang &&
+          roomLangs.includes(peer.language)
+        ) {
+          activeTargets.add(peer.language);
         }
-        // If no listeners joined yet, fall back to the room's pair partner so the speaker can test live
-        if (listenerTargets.size === 0) {
-          const fallback = langA === sourceLang ? langB : langA;
-          if (ALLOWED_DIRECTIONS.has(`${sourceLang}->${fallback}`)) {
-            listenerTargets.add(fallback);
-          }
-        }
-        targetLangs = Array.from(listenerTargets);
-      } else {
-        const partner = langA === sourceLang ? langB : langA;
-        targetLangs = [partner];
       }
+      // If no peers in another language have joined yet, fall back to another room language so the speaker can test live
+      if (activeTargets.size === 0) {
+        const fallback = roomLangs.find((c) => c !== sourceLang);
+        if (fallback) {
+          activeTargets.add(fallback);
+        }
+      }
+      const targetLangs: LangCode[] = Array.from(activeTargets);
 
       const releaseDialogueFloor = () => {
         if (room.mode === "dialogue" && room.floorHolderId === client.id) {
@@ -1284,18 +1314,9 @@ async function startServer(): Promise<void> {
         }
 
         if (msg.type === "participant:update") {
-          if (isValidLang(msg.language)) {
-            if (room.mode === "dialogue") {
-              if (msg.language === langA || msg.language === langB) {
-                client.language = msg.language;
-              }
-            } else if (client.role === "listener") {
-              if (
-                msg.language === room.hostLanguage ||
-                ALLOWED_DIRECTIONS.has(`${room.hostLanguage}->${msg.language}`)
-              ) {
-                client.language = msg.language;
-              }
+          if (isValidLang(msg.language) && roomLangs.includes(msg.language)) {
+            if (room.mode === "dialogue" || client.role === "listener") {
+              client.language = msg.language;
             }
           }
           broadcastToRoom(room, {

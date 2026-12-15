@@ -12,10 +12,11 @@ import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
   selectPair,
   swapDirection,
+  type LangCode,
   type PairId,
   type TranslationDirection,
 } from "./utils/languagePairs";
-import { directionColors } from "./utils/languageTheme";
+import { LANGUAGE_THEME, directionColors } from "./utils/languageTheme";
 import {
   SEED_SESSIONS,
   type TranslationSession,
@@ -85,6 +86,10 @@ export default function App() {
   const [direction, setDirection] = useState<TranslationDirection>(() =>
     selectPair("km-vi")
   );
+  const [roomFieldOverride, setRoomFieldOverride] = useState<{
+    source: LangCode;
+    target: LangCode;
+  } | null>(null);
   const [sessions, setSessions] = useState<TranslationSession[]>(loadInitialSessions);
   const [apiKeyConfigured, setApiKeyConfigured] = useState<boolean | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
@@ -128,8 +133,14 @@ export default function App() {
 
   const colors = directionColors(direction);
   const languageThemeStyle = {
-    "--lang-a": colors.a,
-    "--lang-b": colors.b,
+    "--lang-a":
+      activeTab === "rooms" && roomFieldOverride
+        ? LANGUAGE_THEME[roomFieldOverride.source].field
+        : colors.a,
+    "--lang-b":
+      activeTab === "rooms" && roomFieldOverride
+        ? LANGUAGE_THEME[roomFieldOverride.target].field
+        : colors.b,
   } as CSSProperties;
 
   return (
@@ -279,6 +290,7 @@ export default function App() {
                 <GroupRoomView
                   initialRoomCode={initialRoomCode}
                   onSaveSession={handleSaveSession}
+                  onRoomFieldChange={setRoomFieldOverride}
                 />
               )}
 
