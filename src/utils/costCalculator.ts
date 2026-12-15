@@ -50,14 +50,15 @@ export const DEFAULT_SCENARIO: UsageScenario = {
 
 export function evaluateCloudflare(scenario: UsageScenario): CloudflareAssessment {
   const needsLongWs = scenario.maxSessionMinutes > 15;
+  const totalMinutes = scenario.hoursPerMonth * 60 * scenario.concurrentSessions;
   const sessionCount = Math.max(
     1,
-    Math.ceil((scenario.hoursPerMonth * 60) / Math.max(15, scenario.maxSessionMinutes))
+    Math.ceil(totalMinutes / Math.max(15, scenario.maxSessionMinutes))
   );
   // Cloudflare Workers Paid base is $5/mo; Durable Objects duration + requests for 10-50h/mo fit inside included allowance.
   const extraGbSeconds = Math.max(
     0,
-    scenario.hoursPerMonth * 3600 * 0.128 - 400000
+    scenario.hoursPerMonth * scenario.concurrentSessions * 3600 * 0.128 - 400000
   );
   const doOverage = (extraGbSeconds / 1000000) * 12.5;
   const paidMonthly = Number((5 + doOverage).toFixed(2));

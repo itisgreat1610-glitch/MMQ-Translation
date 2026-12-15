@@ -6,6 +6,7 @@ import {
   swapDirection,
   selectPair,
   findPairForDirection,
+  getDefaultPairForHostLang,
 } from "./languagePairs";
 import {
   DEFAULT_SCENARIO,
@@ -175,4 +176,52 @@ test("room protocol helpers normalize codes, resolve allowed targets, and merge 
   const once = mergeRoomMessages([], msg);
   const twice = mergeRoomMessages(once, msg);
   assert.equal(twice.length, 1);
+});
+
+test("getDefaultPairForHostLang aligns Broadcast host languages cleanly", () => {
+  assert.equal(getDefaultPairForHostLang("km"), "km-vi");
+  assert.equal(getDefaultPairForHostLang("vi"), "km-vi");
+  assert.equal(getDefaultPairForHostLang("en"), "km-en");
+  assert.equal(getDefaultPairForHostLang("zh"), "km-zh");
+});
+
+test("evaluateCloudflare scales Durable Object usage with concurrentSessions and SRT timestamps never overlap", () => {
+  const scaledCf = evaluateCloudflare({
+    hoursPerMonth: 100,
+    maxSessionMinutes: 60,
+    concurrentSessions: 10,
+    textCharsPerMonth: 150000,
+  });
+  assert.ok(scaledCf.monthlyCostUsd > 5);
+
+  const srt = exportSessionToSrt({
+    id: "same-ts",
+    title: "Same timestamp test",
+    mode: "live",
+    pairId: "km-vi",
+    sourceLang: "km",
+    targetLang: "vi",
+    createdAt: "2026-12-15T00:00:00Z",
+    durationSeconds: 10,
+    segments: [
+      {
+        id: "s1",
+        offsetSeconds: 0,
+        sourceLang: "km",
+        targetLang: "vi",
+        sourceText: "First",
+        translatedText: "One",
+      },
+      {
+        id: "s2",
+        offsetSeconds: 0,
+        sourceLang: "km",
+        targetLang: "vi",
+        sourceText: "Second",
+        translatedText: "Two",
+      },
+    ],
+  });
+  assert.ok(srt.includes("00:00:00,000 --> 00:00:05,000"));
+  assert.ok(srt.includes("00:00:05,000 --> 00:00:10,000"));
 });

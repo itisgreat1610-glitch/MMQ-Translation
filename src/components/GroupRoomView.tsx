@@ -16,11 +16,13 @@ import {
   Headphones,
   SlidersHorizontal,
   ChevronDown,
+  RefreshCw,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   LANGUAGE_PAIRS,
   LANGUAGES,
+  getDefaultPairForHostLang,
   type LangCode,
   type PairId,
 } from "../utils/languagePairs";
@@ -110,12 +112,22 @@ export function GroupRoomView({
   const pingIntervalRef = useRef<number | null>(null);
   const audioQueueRef = useRef<string[]>([]);
   const isPlayingAudioRef = useRef(false);
+  const activeRoomAudioRef = useRef<HTMLAudioElement | null>(null);
+  const intentionalLeaveRef = useRef(false);
+  const lastRoomParamsRef = useRef<{
+    roomCode: string;
+    name: string;
+    role: ParticipantRole;
+    lang: LangCode;
+    isHost: boolean;
+  } | null>(null);
 
   // Synced refs for WebSocket & audio callbacks
   const selfIdRef = useRef<string | null>(null);
   const myLanguageRef = useRef<LangCode>(myLanguage);
   const isOutputMutedRef = useRef(isOutputMuted);
   const roomRef = useRef<RoomSnapshot | null>(room);
+  const isCapturingMicRef = useRef(isCapturingMic);
   const preRollRef = useRef<Float32Array[]>([]);
   const turnChunksRef = useRef<Float32Array[]>([]);
   const speechActiveRef = useRef(false);
@@ -143,11 +155,14 @@ export function GroupRoomView({
   }, [room]);
 
   useEffect(() => {
+    isCapturingMicRef.current = isCapturingMic;
+  }, [isCapturingMic]);
+
+  useEffect(() => {
     captureRef.current?.setNoiseReduction(noiseReduction);
   }, [noiseReduction]);
 
-  useEffect(() => {
-    if (!room || isCapturingMic) return;
+  const drawIdleRoomWaveform = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -155,17 +170,39 @@ export function GroupRoomView({
     const width = canvas.width;
     const height = canvas.height;
     ctx.clearRect(0, 0, width, height);
-    const barCount = 36;
+    const barCount = 32;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
-    ctx.fillStyle = "#D6CFC2";
+    ctx.fillStyle = "#B8B0A2";
     for (let i = 0; i < barCount; i++) {
-      const barH = 3;
+      const barH = 5;
       const x = i * (barWidth + gap);
       const y = (height - barH) / 2;
       ctx.fillRect(x, y, barWidth, barH);
     }
+  };
+
+  useEffect(() => {
+    if (!room || !showRoomSettings) return;
+    if (!isCapturingMic) {
+      drawIdleRoomWaveform();
+    } else if (rafRef.current === null) {
+      drawWaveform();
+    }
   }, [room, isCapturingMic, showRoomSettings]);
+
+  const stopAllRoomAudio = () => {
+    audioQueueRef.current = [];
+    if (activeRoomAudioRef.current) {
+      try {
+        activeRoomAudioRef.current.pause();
+      } catch {
+        // Ignore pause errors
+      }
+      activeRoomAudioRef.current = null;
+    }
+    isPlayingAudioRef.current = false;
+  };
 
   const playNextQueuedAudio = () => {
     if (isPlayingAudioRef.current || isOutputMutedRef.current) return;
@@ -173,7 +210,11 @@ export function GroupRoomView({
     if (!nextBase64) return;
     isPlayingAudioRef.current = true;
     const audio = new Audio(`data:audio/wav;base64,${nextBase64}`);
+    activeRoomAudioRef.current = audio;
     const finish = () => {
+      if (activeRoomAudioRef.current === audio) {
+        activeRoomAudioRef.current = null;
+      }
       isPlayingAudioRef.current = false;
       playNextQueuedAudio();
     };
@@ -191,18 +232,21 @@ export function GroupRoomView({
   const drawWaveform = () => {
     const canvas = canvasRef.current;
     if (!canvas) {
-      rafRef.current = requestAnimationFrame(drawWaveform);
+      rafRef.current = null;
       return;
     }
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) {
+      rafRef.current = null;
+      return;
+    }
 
     const width = canvas.width;
     const height = canvas.height;
     ctx.clearRect(0, 0, width, height);
 
     const analyser = captureRef.current?.analyser;
-    const barCount = 36;
+    const barCount = 32;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
 
@@ -215,15 +259,15 @@ export function GroupRoomView({
         levels.push(data[i * step] / 255);
       }
     } else {
-      levels = Array.from({ length: barCount }, () => 0.08);
+      levels = Array.from({ length: barCount }, () => 0.1);
     }
 
     for (let i = 0; i < barCount; i++) {
-      const level = Math.max(0.08, levels[i] ?? 0.08);
-      const barH = Math.max(3, Math.round(level * (height - 6)));
+      const level = Math.max(0.1, levels[i] ?? 0.1);
+      const barH = Math.max(4, Math.round(level * (height - 6)));
       const x = i * (barWidth + gap);
       const y = (height - barH) / 2;
-      ctx.fillStyle = level > 0.15 ? "#0D5C4B" : "#D6CFC2";
+      ctx.fillStyle = level > 0.16 ? "#0D5C4B" : "#B8B0A2";
       ctx.fillRect(x, y, barWidth, barH);
     }
 
@@ -231,8 +275,9 @@ export function GroupRoomView({
   };
 
   const stopMicCapture = (sendRemaining = false) => {
+    let sentTurn = false;
     if (sendRemaining && turnChunksRef.current.length > 0) {
-      sendTurnToRoom(true);
+      sentTurn = sendTurnToRoom(true);
     }
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -247,28 +292,32 @@ export function GroupRoomView({
     speechActiveRef.current = false;
     setHasBufferedSpeech(false);
     setIsCapturingMic(false);
+    drawIdleRoomWaveform();
 
+    // Only release client-side if no turn is in flight (server releases floor after translating)
     if (
+      !sentTurn &&
       roomRef.current?.mode === "dialogue" &&
+      roomRef.current.floorHolderId === selfIdRef.current &&
       wsRef.current?.readyState === WebSocket.OPEN
     ) {
       wsRef.current.send(JSON.stringify({ type: "floor:release" }));
     }
   };
 
-  const sendTurnToRoom = (force = false) => {
+  const sendTurnToRoom = (force = false): boolean => {
     const chunks = turnChunksRef.current;
-    if (chunks.length === 0) return;
+    if (chunks.length === 0) return false;
 
     const merged = concatFloat32Arrays(chunks);
     turnChunksRef.current = [];
     speechActiveRef.current = false;
     setHasBufferedSpeech(false);
 
-    if (!force && merged.length < MIN_TURN_SAMPLES) return;
+    if (!force && merged.length < MIN_TURN_SAMPLES) return false;
 
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
 
     const audioBase64 = encodeFloat32ToWavBase64(merged, 16000);
     ws.send(
@@ -279,6 +328,7 @@ export function GroupRoomView({
         voiceName: "Kore",
       })
     );
+    return true;
   };
 
   const startMicCapture = async () => {
@@ -333,9 +383,25 @@ export function GroupRoomView({
             const silenceMs = now - lastSpeechRef.current;
             const totalMs = now - speechStartRef.current;
             if (silenceMs >= SILENCE_FLUSH_MS || totalMs >= MAX_TURN_MS) {
-              sendTurnToRoom(false);
+              const sent = sendTurnToRoom(false);
               if (roomRef.current?.mode === "dialogue") {
-                stopMicCapture(false);
+                // Stop mic without prematurely releasing floor if a turn was sent to server
+                if (sent) {
+                  if (rafRef.current !== null) {
+                    cancelAnimationFrame(rafRef.current);
+                    rafRef.current = null;
+                  }
+                  captureRef.current?.stop();
+                  captureRef.current = null;
+                  preRollRef.current = [];
+                  turnChunksRef.current = [];
+                  speechActiveRef.current = false;
+                  setHasBufferedSpeech(false);
+                  setIsCapturingMic(false);
+                  drawIdleRoomWaveform();
+                } else {
+                  stopMicCapture(false);
+                }
               }
             }
           }
@@ -344,7 +410,9 @@ export function GroupRoomView({
       captureRef.current = capture;
       setIsCapturingMic(true);
       void listAudioInputDevices().then(setAudioInputs);
-      drawWaveform();
+      if (canvasRef.current) {
+        drawWaveform();
+      }
     } catch (err) {
       if (currentRoom.mode === "dialogue") {
         ws.send(JSON.stringify({ type: "floor:release" }));
@@ -364,6 +432,8 @@ export function GroupRoomView({
     lang: LangCode;
     isHost: boolean;
   }) => {
+    intentionalLeaveRef.current = false;
+    lastRoomParamsRef.current = params;
     setErrorMsg(null);
     setSavedNotice(false);
 
@@ -388,6 +458,7 @@ export function GroupRoomView({
 
     ws.onopen = () => {
       setWsConnected(true);
+      setErrorMsg(null);
       if (pingIntervalRef.current !== null) {
         window.clearInterval(pingIntervalRef.current);
       }
@@ -418,9 +489,23 @@ export function GroupRoomView({
           if (me) {
             setMyRole(me.role);
             setMyLanguage(me.language);
+            if (lastRoomParamsRef.current) {
+              lastRoomParamsRef.current = {
+                ...lastRoomParamsRef.current,
+                lang: me.language,
+              };
+            }
           }
         } else if (msg.type === "room:state" && msg.room) {
           setRoom(msg.room);
+          if (
+            msg.room.mode === "dialogue" &&
+            isCapturingMicRef.current &&
+            msg.room.floorHolderId &&
+            msg.room.floorHolderId !== selfIdRef.current
+          ) {
+            stopMicCapture(false);
+          }
         } else if (msg.type === "room:translating") {
           setTranslatingNotice(
             `Translating ${msg.speakerName ?? "speaker"} (${LANGUAGES[msg.sourceLang ?? "km"].name})...`
@@ -459,17 +544,27 @@ export function GroupRoomView({
       }
     };
 
+    ws.onerror = () => {
+      setWsConnected(false);
+      setErrorMsg("Room connection interrupted. Tap Reconnect below to rejoin.");
+    };
+
     ws.onclose = () => {
       setWsConnected(false);
       if (pingIntervalRef.current !== null) {
         window.clearInterval(pingIntervalRef.current);
         pingIntervalRef.current = null;
       }
+      if (!intentionalLeaveRef.current) {
+        stopMicCapture(false);
+      }
     };
   };
 
   useEffect(() => {
     return () => {
+      intentionalLeaveRef.current = true;
+      stopAllRoomAudio();
       stopMicCapture(false);
       if (pingIntervalRef.current !== null) {
         window.clearInterval(pingIntervalRef.current);
@@ -482,16 +577,21 @@ export function GroupRoomView({
     setErrorMsg(null);
     setIsBusy(true);
     try {
+      const effectivePairId =
+        createMode === "broadcast"
+          ? getDefaultPairForHostLang(createHostLang)
+          : createPairId;
+
       const res = await fetch("/api/rooms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: createMode,
-          pairId: createPairId,
+          pairId: effectivePairId,
           hostLanguage:
             createMode === "broadcast"
               ? createHostLang
-              : getDialogueLanguages(createPairId)[0],
+              : getDialogueLanguages(effectivePairId)[0],
           glossary: createGlossary,
         }),
       });
@@ -504,7 +604,7 @@ export function GroupRoomView({
         throw new Error(data.error ?? "Could not create room.");
       }
 
-      const [langA] = getDialogueLanguages(createPairId);
+      const [langA] = getDialogueLanguages(effectivePairId);
       const startLang = createMode === "broadcast" ? createHostLang : langA;
       connectToRoom({
         roomCode: data.roomCode,
@@ -547,10 +647,7 @@ export function GroupRoomView({
         }
       } else {
         const allowed = getAllowedTargetLanguages(targetRoom.hostLanguage);
-        if (
-          chosenLang !== targetRoom.hostLanguage &&
-          !allowed.includes(chosenLang)
-        ) {
+        if (!allowed.includes(chosenLang)) {
           chosenLang = allowed[0] ?? targetRoom.hostLanguage;
         }
       }
@@ -570,6 +667,9 @@ export function GroupRoomView({
   };
 
   const handleLeaveRoom = () => {
+    intentionalLeaveRef.current = true;
+    lastRoomParamsRef.current = null;
+    stopAllRoomAudio();
     stopMicCapture(false);
     wsRef.current?.close();
     wsRef.current = null;
@@ -577,11 +677,19 @@ export function GroupRoomView({
     setSelfId(null);
     setWsConnected(false);
     setTranslatingNotice(null);
-    audioQueueRef.current = [];
+  };
+
+  const handleReconnect = () => {
+    if (lastRoomParamsRef.current) {
+      connectToRoom(lastRoomParamsRef.current);
+    }
   };
 
   const handleChangeMyLanguage = (lang: LangCode) => {
     setMyLanguage(lang);
+    if (lastRoomParamsRef.current) {
+      lastRoomParamsRef.current = { ...lastRoomParamsRef.current, lang };
+    }
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({ type: "participant:update", language: lang })
@@ -602,6 +710,16 @@ export function GroupRoomView({
     setQuickText("");
   };
 
+  const handleToggleMute = () => {
+    setIsOutputMuted((prev) => {
+      const next = !prev;
+      if (next) {
+        stopAllRoomAudio();
+      }
+      return next;
+    });
+  };
+
   const handleCopyInviteLink = async () => {
     if (!room) return;
     const shareUrl = `${window.location.origin}/?room=${room.roomCode}`;
@@ -618,16 +736,25 @@ export function GroupRoomView({
     if (!room || room.messages.length === 0) return;
     const [a, b] = getDialogueLanguages(room.pairId);
     const segments = room.messages.map((m) => {
-      const firstTranslation =
-        m.translations[myLanguage] ?? Object.values(m.translations)[0];
+      const allTranslations = Object.values(m.translations);
+      const primary =
+        m.translations[myLanguage] ??
+        allTranslations[0];
+      const combinedText =
+        allTranslations.length > 1
+          ? allTranslations
+              .map((tr) => `[${LANGUAGES[tr.targetLang].name}] ${tr.translatedText}`)
+              .join(" | ")
+          : primary?.translatedText ?? m.sourceText;
+
       return {
         id: m.id,
         offsetSeconds: m.offsetSeconds,
         sourceLang: m.sourceLang,
-        targetLang: firstTranslation?.targetLang ?? (m.sourceLang === a ? b : a),
+        targetLang: primary?.targetLang ?? (m.sourceLang === a ? b : a),
         sourceText: `${m.speakerName}: ${m.sourceText}`,
-        translatedText: firstTranslation?.translatedText ?? m.sourceText,
-        phoneticGuide: firstTranslation?.phoneticGuide,
+        translatedText: combinedText,
+        phoneticGuide: primary?.phoneticGuide,
       };
     });
     const lastOffset = room.messages[room.messages.length - 1]?.offsetSeconds ?? 60;
@@ -636,8 +763,13 @@ export function GroupRoomView({
       title: `Room ${room.roomCode} (${room.mode === "broadcast" ? "Broadcast" : "Group Dialogue"})`,
       mode: "live",
       pairId: room.pairId,
-      sourceLang: a,
-      targetLang: b,
+      sourceLang: room.mode === "broadcast" ? room.hostLanguage : a,
+      targetLang:
+        room.mode === "broadcast"
+          ? a === room.hostLanguage
+            ? b
+            : a
+          : b,
       createdAt: new Date(room.createdAt).toISOString(),
       durationSeconds: Math.max(60, lastOffset),
       segments,
@@ -650,8 +782,16 @@ export function GroupRoomView({
     if (room.mode === "dialogue") {
       return getDialogueLanguages(room.pairId);
     }
-    return [room.hostLanguage, ...getAllowedTargetLanguages(room.hostLanguage)];
+    return getAllowedTargetLanguages(room.hostLanguage);
   }, [room]);
+
+  const broadcastTargetsText = useMemo(
+    () =>
+      getAllowedTargetLanguages(createHostLang)
+        .map((c) => LANGUAGES[c].name)
+        .join(", "),
+    [createHostLang]
+  );
 
   // ============================================================
   // Lobby View (Start or Join a Room)
@@ -682,17 +822,17 @@ export function GroupRoomView({
         )}
 
         <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
-          {/* Join Existing Room (First on mobile for invited elders!) */}
+          {/* Join Existing Room */}
           <section
             aria-label="Join an existing room"
-            className={`surface-card flex flex-col justify-between rounded-3xl p-6 sm:p-7 ${
+            className={`surface-card min-w-0 flex flex-col justify-between rounded-3xl p-6 sm:p-7 ${
               initialRoomCode ? "ring-2 ring-[#0D5C4B]/35" : ""
             }`}
           >
             <div className="space-y-5">
               <div>
                 <span className="inline-block rounded-full bg-[#FAF8F4] px-3 py-1 text-xs font-semibold uppercase tracking-wider text-[#0D5C4B] border border-[#181613]/[0.06]">
-                  For Listeners & Guests
+                  For Listeners &amp; Guests
                 </span>
                 <h2 className="mt-2.5 text-2xl font-bold text-[#181613]">
                   Join a Room with Code
@@ -715,11 +855,11 @@ export function GroupRoomView({
                   value={joinCode}
                   onChange={(e) => setJoinCode(normalizeRoomCode(e.target.value))}
                   placeholder="MK-48A2"
-                  className="mt-2 min-h-[60px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-3 text-center font-mono text-2xl font-semibold uppercase tracking-[0.22em] text-[#181613] placeholder:text-[#A39C90] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
+                  className="mt-2 min-h-[60px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-3 text-center font-mono text-2xl font-semibold uppercase tracking-[0.22em] text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4">
                 <div>
                   <label
                     htmlFor="join-name-input"
@@ -733,7 +873,7 @@ export function GroupRoomView({
                     value={joinName}
                     onChange={(e) => setJoinName(e.target.value)}
                     placeholder="Your name"
-                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:outline-none"
                   />
                 </div>
 
@@ -744,17 +884,23 @@ export function GroupRoomView({
                   >
                     Language You Want to Hear
                   </label>
-                  <select
-                    id="join-lang-select"
-                    value={joinLang}
-                    onChange={(e) => setJoinLang(e.target.value as LangCode)}
-                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
-                  >
-                    <option value="km">Khmer (ភាសាខ្មែរ)</option>
-                    <option value="vi">Vietnamese (Tiếng Việt)</option>
-                    <option value="zh">Chinese (中文)</option>
-                    <option value="en">English</option>
-                  </select>
+                  <div className="relative mt-2">
+                    <select
+                      id="join-lang-select"
+                      value={joinLang}
+                      onChange={(e) => setJoinLang(e.target.value as LangCode)}
+                      className="min-h-[50px] w-full appearance-none rounded-2xl border border-[#181613]/15 bg-white py-2.5 pl-4 pr-10 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                    >
+                      <option value="km">Khmer (ភាសាខ្មែរ)</option>
+                      <option value="vi">Vietnamese (Tiếng Việt)</option>
+                      <option value="zh">Chinese (中文)</option>
+                      <option value="en">English</option>
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                      aria-hidden="true"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -779,7 +925,7 @@ export function GroupRoomView({
           {/* Start a New Room */}
           <section
             aria-label="Create a multi-device room"
-            className="surface-card flex flex-col justify-between rounded-3xl p-6 sm:p-7"
+            className="surface-card min-w-0 flex flex-col justify-between rounded-3xl p-6 sm:p-7"
           >
             <div className="space-y-5">
               <div>
@@ -843,7 +989,8 @@ export function GroupRoomView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              {/* Stacked full-width fields so options & language names never clip */}
+              <div className="grid grid-cols-1 gap-4">
                 <div>
                   <label
                     htmlFor="host-name-input"
@@ -857,7 +1004,7 @@ export function GroupRoomView({
                     value={hostName}
                     onChange={(e) => setHostName(e.target.value)}
                     placeholder="Main Speaker"
-                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                    className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:outline-none"
                   />
                 </div>
 
@@ -869,19 +1016,28 @@ export function GroupRoomView({
                     >
                       Language You Speak
                     </label>
-                    <select
-                      id="host-lang-select"
-                      value={createHostLang}
-                      onChange={(e) =>
-                        setCreateHostLang(e.target.value as LangCode)
-                      }
-                      className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
-                    >
-                      <option value="km">Khmer (ភាសាខ្មែរ) → VI / EN / ZH</option>
-                      <option value="vi">Vietnamese (Tiếng Việt) → KM</option>
-                      <option value="zh">Chinese (中文) → KM / EN</option>
-                      <option value="en">English → KM / ZH</option>
-                    </select>
+                    <div className="relative mt-2">
+                      <select
+                        id="host-lang-select"
+                        value={createHostLang}
+                        onChange={(e) =>
+                          setCreateHostLang(e.target.value as LangCode)
+                        }
+                        className="min-h-[50px] w-full appearance-none rounded-2xl border border-[#181613]/15 bg-white py-2.5 pl-4 pr-10 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                      >
+                        <option value="km">Khmer (ភាសាខ្មែរ)</option>
+                        <option value="vi">Vietnamese (Tiếng Việt)</option>
+                        <option value="zh">Chinese (中文)</option>
+                        <option value="en">English</option>
+                      </select>
+                      <ChevronDown
+                        className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <p className="mt-1.5 text-xs font-medium text-[#635D54]">
+                      Listeners can hear in: {broadcastTargetsText}
+                    </p>
                   </div>
                 ) : (
                   <div>
@@ -891,18 +1047,24 @@ export function GroupRoomView({
                     >
                       Two Languages
                     </label>
-                    <select
-                      id="dialogue-pair-select"
-                      value={createPairId}
-                      onChange={(e) => setCreatePairId(e.target.value as PairId)}
-                      className="mt-2 min-h-[50px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
-                    >
-                      {LANGUAGE_PAIRS.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
+                    <div className="relative mt-2">
+                      <select
+                        id="dialogue-pair-select"
+                        value={createPairId}
+                        onChange={(e) => setCreatePairId(e.target.value as PairId)}
+                        className="min-h-[50px] w-full appearance-none rounded-2xl border border-[#181613]/15 bg-white py-2.5 pl-4 pr-10 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                      >
+                        {LANGUAGE_PAIRS.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown
+                        className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                        aria-hidden="true"
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -919,9 +1081,12 @@ export function GroupRoomView({
                   type="text"
                   value={createGlossary}
                   onChange={(e) => setCreateGlossary(e.target.value)}
-                  placeholder="e.g., Sihanoukville, Bavet, Doctor Sok"
-                  className="mt-2 min-h-[48px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] placeholder:text-[#8E877B] focus:border-[#0D5C4B] focus:outline-none"
+                  placeholder="e.g., Phnom Penh, Bavet, Dr. Sok"
+                  className="mt-2 min-h-[48px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2.5 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:outline-none"
                 />
+                <p className="mt-1 text-xs text-[#635D54]">
+                  Add people, clinics, or places so names translate accurately.
+                </p>
               </div>
             </div>
 
@@ -966,15 +1131,21 @@ export function GroupRoomView({
         aria-label="Active room header"
         className="surface-card flex flex-col gap-5 rounded-3xl p-6 lg:flex-row lg:items-center lg:justify-between"
       >
-        <div className="space-y-2">
+        <div className="min-w-0 space-y-2">
           <div className="flex flex-wrap items-center gap-3">
             <span className="rounded-2xl bg-[#FAF8F4] px-4 py-1.5 font-mono text-2xl font-bold tracking-[0.18em] text-[#181613] border border-[#181613]/10">
               {room.roomCode}
             </span>
-            <span className="inline-flex items-center gap-2 rounded-full bg-[#E8F3EF] px-3.5 py-1 text-sm font-semibold text-[#0D5C4B]">
+            <span
+              className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1 text-sm font-semibold ${
+                wsConnected
+                  ? "bg-[#E8F3EF] text-[#0D5C4B]"
+                  : "bg-amber-50 text-[#B45309]"
+              }`}
+            >
               {wsConnected
                 ? `${room.participants.length} ${room.participants.length === 1 ? "person" : "people"} connected`
-                : "Reconnecting..."}
+                : "Disconnected"}
             </span>
           </div>
           <p className="text-base text-[#524E46]">
@@ -985,6 +1156,17 @@ export function GroupRoomView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {!wsConnected && lastRoomParamsRef.current && (
+            <button
+              type="button"
+              onClick={handleReconnect}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-[#B45309] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap hover:bg-[#92400E]"
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              <span>Reconnect</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void handleCopyInviteLink()}
@@ -1033,23 +1215,23 @@ export function GroupRoomView({
             className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]"
             aria-hidden="true"
           />
-          <span>{errorMsg}</span>
+          <span className="break-words">{errorMsg}</span>
         </div>
       )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left 8 Columns: Controls + Large-Print Feed */}
-        <div className="space-y-6 lg:col-span-8">
+        <div className="min-w-0 space-y-6 lg:col-span-8">
           <section
             aria-label="Room audio controls"
             className="surface-card rounded-3xl p-6"
           >
-            <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="space-y-1.5">
+            <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
+              <div className="min-w-0 space-y-1.5">
                 <div className="flex items-center gap-2.5 text-xl font-bold text-[#181613]">
                   {canSpeak ? (
                     <>
-                      <Mic className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+                      <Mic className="h-5 w-5 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
                       <span>
                         {room.mode === "broadcast"
                           ? "Speaker Microphone"
@@ -1058,7 +1240,7 @@ export function GroupRoomView({
                     </>
                   ) : (
                     <>
-                      <Headphones className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+                      <Headphones className="h-5 w-5 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
                       <span>Listening in {LANGUAGES[myLanguage].name}</span>
                     </>
                   )}
@@ -1074,7 +1256,7 @@ export function GroupRoomView({
                 </p>
               </div>
 
-              <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5 sm:flex-nowrap shrink-0">
                 {canSpeak && (
                   <>
                     {!isCapturingMic ? (
@@ -1098,7 +1280,23 @@ export function GroupRoomView({
                           type="button"
                           whileTap={{ scale: 0.98 }}
                           disabled={!hasBufferedSpeech}
-                          onClick={() => sendTurnToRoom(true)}
+                          onClick={() => {
+                            const sent = sendTurnToRoom(true);
+                            if (sent && room.mode === "dialogue") {
+                              if (rafRef.current !== null) {
+                                cancelAnimationFrame(rafRef.current);
+                                rafRef.current = null;
+                              }
+                              captureRef.current?.stop();
+                              captureRef.current = null;
+                              preRollRef.current = [];
+                              turnChunksRef.current = [];
+                              speechActiveRef.current = false;
+                              setHasBufferedSpeech(false);
+                              setIsCapturingMic(false);
+                              drawIdleRoomWaveform();
+                            }
+                          }}
                           className="inline-flex min-h-[56px] items-center gap-2 rounded-2xl bg-[#0D5C4B] px-5 py-3.5 text-base font-semibold text-white whitespace-nowrap hover:bg-[#094538] disabled:opacity-45"
                         >
                           <Send className="h-4 w-4" aria-hidden="true" />
@@ -1120,12 +1318,12 @@ export function GroupRoomView({
 
                 <button
                   type="button"
-                  onClick={() => setIsOutputMuted((m) => !m)}
+                  onClick={handleToggleMute}
                   className="inline-flex min-h-[56px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-3.5 text-base font-semibold text-[#181613] whitespace-nowrap hover:bg-[#F6F3EC]"
                 >
                   {isOutputMuted ? (
                     <>
-                      <VolumeX className="h-5 w-5 text-[#787268]" aria-hidden="true" />
+                      <VolumeX className="h-5 w-5 text-[#635D54]" aria-hidden="true" />
                       <span>Muted</span>
                     </>
                   ) : (
@@ -1140,30 +1338,54 @@ export function GroupRoomView({
 
             {/* Language Selector + Settings Toggle */}
             <div className="mt-5 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-5 sm:flex-row sm:items-end sm:justify-between">
-              <div className="w-full sm:max-w-xs">
-                <label
-                  htmlFor="room-my-language"
-                  className="block text-sm font-semibold text-[#181613]"
-                >
-                  {room.mode === "broadcast" && myRole === "speaker"
-                    ? "Speaking Language"
-                    : "My Language"}
-                </label>
-                <select
-                  id="room-my-language"
-                  disabled={room.mode === "broadcast" && myRole === "speaker"}
-                  value={myLanguage}
-                  onChange={(e) =>
-                    handleChangeMyLanguage(e.target.value as LangCode)
-                  }
-                  className="mt-1.5 min-h-[48px] w-full rounded-2xl border border-[#181613]/15 bg-white px-4 py-2 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:bg-[#FAF8F4] disabled:text-[#787268]"
-                >
-                  {selectableRoomLanguages.map((code) => (
-                    <option key={code} value={code}>
-                      {LANGUAGES[code].name} ({LANGUAGES[code].nativeName})
-                    </option>
-                  ))}
-                </select>
+              <div className="w-full sm:max-w-sm">
+                {room.mode === "broadcast" && myRole === "speaker" ? (
+                  <div>
+                    <span className="block text-sm font-semibold text-[#181613]">
+                      Speaking Language
+                    </span>
+                    <div className="mt-1.5 flex min-h-[48px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2.5">
+                      <span className="text-base font-semibold text-[#181613]">
+                        {LANGUAGES[myLanguage].name}{" "}
+                        <span className="font-normal text-[#524E46]">
+                          ({LANGUAGES[myLanguage].nativeName})
+                        </span>
+                      </span>
+                      <span className="rounded-full bg-[#E8F3EF] px-2.5 py-0.5 text-xs font-semibold text-[#0D5C4B]">
+                        Locked for room
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <label
+                      htmlFor="room-my-language"
+                      className="block text-sm font-semibold text-[#181613]"
+                    >
+                      My Language
+                    </label>
+                    <div className="relative mt-1.5">
+                      <select
+                        id="room-my-language"
+                        value={myLanguage}
+                        onChange={(e) =>
+                          handleChangeMyLanguage(e.target.value as LangCode)
+                        }
+                        className="min-h-[48px] w-full appearance-none rounded-2xl border border-[#181613]/15 bg-white py-2 pl-4 pr-10 text-base font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none"
+                      >
+                        {selectableRoomLanguages.map((code) => (
+                          <option key={code} value={code}>
+                            {LANGUAGES[code].name} ({LANGUAGES[code].nativeName})
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown
+                        className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {canSpeak && (
@@ -1171,10 +1393,10 @@ export function GroupRoomView({
                   type="button"
                   aria-expanded={showRoomSettings}
                   onClick={() => setShowRoomSettings((s) => !s)}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] transition-colors hover:bg-[#EFECE4]"
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] whitespace-nowrap shrink-0 transition-colors hover:bg-[#EFECE4]"
                 >
                   <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-                  <span>Mic & Noise Settings</span>
+                  <span>Mic &amp; Noise Settings</span>
                   <ChevronDown
                     className={`h-4 w-4 transition-transform ${showRoomSettings ? "rotate-180" : ""}`}
                     aria-hidden="true"
@@ -1193,7 +1415,7 @@ export function GroupRoomView({
                     transition={{ duration: 0.2 }}
                     className="overflow-hidden"
                   >
-                    <div className="mt-4 grid grid-cols-1 gap-4 rounded-2xl bg-[#FAF8F4] p-4 border border-[#181613]/[0.06] sm:grid-cols-3">
+                    <div className="mt-4 grid grid-cols-1 gap-4 rounded-2xl bg-[#FAF8F4] p-4 border border-[#181613]/[0.06] md:grid-cols-2 xl:grid-cols-3">
                       <div>
                         <label
                           htmlFor="room-mic-select"
@@ -1201,20 +1423,26 @@ export function GroupRoomView({
                         >
                           Microphone
                         </label>
-                        <select
-                          id="room-mic-select"
-                          disabled={isCapturingMic}
-                          value={selectedDeviceId}
-                          onChange={(e) => setSelectedDeviceId(e.target.value)}
-                          className="mt-1.5 min-h-[44px] w-full rounded-xl border border-[#181613]/12 bg-white px-3 py-2 text-sm text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
-                        >
-                          <option value="">Default Microphone</option>
-                          {audioInputs.map((d) => (
-                            <option key={d.deviceId} value={d.deviceId}>
-                              {d.label}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="relative mt-1.5">
+                          <select
+                            id="room-mic-select"
+                            disabled={isCapturingMic}
+                            value={selectedDeviceId}
+                            onChange={(e) => setSelectedDeviceId(e.target.value)}
+                            className="min-h-[44px] w-full appearance-none rounded-xl border border-[#181613]/12 bg-white py-2 pl-3.5 pr-9 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                          >
+                            <option value="">Default Microphone</option>
+                            {audioInputs.map((d) => (
+                              <option key={d.deviceId} value={d.deviceId}>
+                                {d.label}
+                              </option>
+                            ))}
+                          </select>
+                          <ChevronDown
+                            className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                            aria-hidden="true"
+                          />
+                        </div>
                       </div>
 
                       <div>
@@ -1244,14 +1472,24 @@ export function GroupRoomView({
                         </div>
                       </div>
 
-                      <div className="flex flex-col justify-end">
-                        <div className="flex min-h-[44px] items-center justify-center rounded-xl border border-[#181613]/10 bg-white px-3 py-1.5">
+                      <div className="md:col-span-2 xl:col-span-1">
+                        <span className="block text-sm font-semibold text-[#181613]">
+                          Mic Level
+                        </span>
+                        <div className="mt-1.5 flex min-h-[44px] items-center gap-2.5 rounded-xl border border-[#181613]/10 bg-white px-3 py-1.5">
+                          <span
+                            className={`shrink-0 text-xs font-semibold ${
+                              isCapturingMic ? "text-[#0D5C4B]" : "text-[#635D54]"
+                            }`}
+                          >
+                            {isCapturingMic ? "Live" : "Idle"}
+                          </span>
                           <canvas
                             ref={canvasRef}
                             width={180}
                             height={26}
                             aria-label="Room microphone level"
-                            className="h-6 w-full"
+                            className="h-6 flex-1 min-w-0"
                           />
                         </div>
                       </div>
@@ -1271,15 +1509,16 @@ export function GroupRoomView({
               >
                 <input
                   type="text"
+                  disabled={floorTakenByOther || !wsConnected}
                   aria-label="Send typed message to room"
                   value={quickText}
                   onChange={(e) => setQuickText(e.target.value)}
-                  placeholder={`Or type a short ${LANGUAGES[myLanguage].name} message to send...`}
-                  className="min-h-[48px] flex-1 rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2.5 text-base text-[#181613] placeholder:text-[#787268] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
+                  placeholder={`Type a ${LANGUAGES[myLanguage].name} message...`}
+                  className="min-h-[48px] flex-1 rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2.5 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none disabled:opacity-50"
                 />
                 <button
                   type="submit"
-                  disabled={!quickText.trim() || !wsConnected}
+                  disabled={!quickText.trim() || !wsConnected || floorTakenByOther}
                   className="min-h-[48px] rounded-2xl border border-[#181613]/12 bg-white px-6 py-2.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
                 >
                   Send Text
@@ -1320,8 +1559,12 @@ export function GroupRoomView({
                 </div>
               ) : (
                 room.messages.map((m) => {
-                  const preferredTranslation =
-                    m.translations[myLanguage] ?? Object.values(m.translations)[0];
+                  const myTranslation = m.translations[myLanguage];
+                  const fallbackTranslation = Object.values(m.translations)[0];
+                  const showTranslationCard =
+                    m.sourceLang !== myLanguage &&
+                    (myTranslation ?? fallbackTranslation);
+
                   return (
                     <motion.div
                       key={m.id}
@@ -1330,7 +1573,7 @@ export function GroupRoomView({
                       transition={{ duration: 0.2 }}
                       className="space-y-3 p-6"
                     >
-                      <div className="flex flex-wrap items-center gap-2 text-sm text-[#787268]">
+                      <div className="flex flex-wrap items-center gap-2 text-sm text-[#635D54]">
                         <span className="font-mono tabular-nums">
                           {formatClock(m.offsetSeconds)}
                         </span>
@@ -1341,13 +1584,13 @@ export function GroupRoomView({
                         <span aria-hidden="true">·</span>
                         <span>{LANGUAGES[m.sourceLang].name}</span>
                       </div>
-                      <p className="text-lg leading-relaxed text-[#3A3731]">
+                      <p className="break-words text-lg leading-relaxed text-[#3A3731]">
                         {m.sourceText}
                       </p>
                       {myRole === "speaker" && room.mode === "broadcast" ? (
                         <div className="space-y-2 rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
                           {Object.values(m.translations).map((tr) => (
-                            <div key={tr.targetLang}>
+                            <div key={tr.targetLang} className="break-words">
                               <span className="text-sm font-semibold text-[#0D5C4B]">
                                 {LANGUAGES[tr.targetLang].name}:{" "}
                               </span>
@@ -1357,14 +1600,19 @@ export function GroupRoomView({
                             </div>
                           ))}
                         </div>
-                      ) : preferredTranslation ? (
+                      ) : showTranslationCard ? (
                         <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
-                          <p className="text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
-                            {preferredTranslation.translatedText}
+                          {!myTranslation && fallbackTranslation && (
+                            <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-[#0D5C4B]">
+                              {LANGUAGES[fallbackTranslation.targetLang].name}
+                            </p>
+                          )}
+                          <p className="break-words text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
+                            {(myTranslation ?? fallbackTranslation)!.translatedText}
                           </p>
-                          {preferredTranslation.phoneticGuide && (
-                            <p className="mt-1.5 text-sm text-[#524E46]">
-                              {preferredTranslation.phoneticGuide}
+                          {(myTranslation ?? fallbackTranslation)?.phoneticGuide && (
+                            <p className="mt-1.5 break-words text-sm text-[#524E46]">
+                              {(myTranslation ?? fallbackTranslation)!.phoneticGuide}
                             </p>
                           )}
                         </div>
@@ -1380,7 +1628,7 @@ export function GroupRoomView({
         {/* Right 4 Columns: People in Room */}
         <aside
           aria-label="Connected devices"
-          className="surface-card h-fit rounded-3xl overflow-hidden lg:col-span-4"
+          className="surface-card h-fit min-w-0 rounded-3xl overflow-hidden lg:col-span-4"
         >
           <div className="border-b border-[#181613]/[0.07] px-6 py-4">
             <h2 className="text-lg font-bold text-[#181613]">
@@ -1394,11 +1642,11 @@ export function GroupRoomView({
               return (
                 <li key={p.id} className="px-6 py-4">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="truncate text-base font-semibold text-[#181613]">
+                    <p className="min-w-0 truncate text-base font-semibold text-[#181613]">
                       {p.name} {isMe ? "(You)" : ""}
                     </p>
                     {hasFloor && (
-                      <span className="rounded-full bg-[#E8F3EF] px-2.5 py-0.5 text-xs font-semibold text-[#0D5C4B]">
+                      <span className="shrink-0 rounded-full bg-[#E8F3EF] px-2.5 py-0.5 text-xs font-semibold text-[#0D5C4B]">
                         Speaking
                       </span>
                     )}

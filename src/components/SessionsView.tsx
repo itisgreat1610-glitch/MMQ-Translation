@@ -57,7 +57,7 @@ export function SessionsView({
   return (
     <div className="space-y-6">
       {/* Filter & Search Bar */}
-      <div className="surface-card flex flex-col gap-4 rounded-3xl px-6 py-4 lg:flex-row lg:items-center lg:justify-between">
+      <div className="surface-card flex flex-col gap-4 rounded-3xl px-6 py-4 xl:flex-row xl:items-center xl:justify-between">
         <div
           role="group"
           aria-label="Filter sessions by language pair"
@@ -92,9 +92,9 @@ export function SessionsView({
           ))}
         </div>
 
-        <div className="relative w-full lg:w-72">
+        <div className="relative w-full xl:w-72">
           <Search
-            className="pointer-events-none absolute top-1/2 left-4 h-4 w-4 -translate-y-1/2 text-[#787268]"
+            className="pointer-events-none absolute top-1/2 left-4 h-4 w-4 -translate-y-1/2 text-[#635D54]"
             aria-hidden="true"
           />
           <input
@@ -103,7 +103,7 @@ export function SessionsView({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search saved notes..."
-            className="min-h-[46px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] py-2 pr-4 pl-10 text-base text-[#181613] placeholder:text-[#8E877B] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
+            className="min-h-[46px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] py-2 pr-4 pl-10 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
           />
         </div>
       </div>
@@ -127,7 +127,7 @@ export function SessionsView({
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Session List */}
-          <div className="surface-card h-fit rounded-3xl overflow-hidden lg:col-span-5">
+          <div className="surface-card h-fit min-w-0 rounded-3xl overflow-hidden lg:col-span-5">
             <div className="border-b border-[#181613]/[0.07] px-6 py-4">
               <h2 className="text-base font-bold text-[#181613]">
                 Saved Conversations ({filtered.length})
@@ -162,7 +162,7 @@ export function SessionsView({
                             : "Text"}
                         </span>
                         {session.isSample && (
-                          <span className="rounded-full bg-[#F6F3EC] px-2.5 py-0.5 text-xs font-medium text-[#787268]">
+                          <span className="rounded-full bg-[#F6F3EC] px-2.5 py-0.5 text-xs font-medium text-[#635D54]">
                             Example
                           </span>
                         )}
@@ -176,7 +176,7 @@ export function SessionsView({
 
           {/* Detail Reader */}
           {activeSession && (
-            <div className="surface-card rounded-3xl overflow-hidden lg:col-span-7">
+            <div className="surface-card min-w-0 rounded-3xl overflow-hidden lg:col-span-7">
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#181613]/[0.07] px-6 py-5">
                 <div>
                   <h3 className="font-editorial text-2xl text-[#181613] sm:text-3xl">
@@ -256,7 +256,7 @@ export function SessionsView({
               <div className="divide-y divide-[#181613]/[0.06]">
                 {activeSession.segments.map((seg) => (
                   <div key={seg.id} className="space-y-3 p-6">
-                    <div className="flex items-center gap-2 text-sm text-[#787268]">
+                    <div className="flex items-center gap-2 text-sm text-[#635D54]">
                       <span className="font-mono tabular-nums">
                         {formatClock(seg.offsetSeconds)}
                       </span>
@@ -266,10 +266,10 @@ export function SessionsView({
                         {LANGUAGES[seg.targetLang].name}
                       </span>
                     </div>
-                    <p className="text-lg leading-relaxed text-[#3A3731]">
+                    <p className="break-words text-lg leading-relaxed text-[#3A3731]">
                       {seg.sourceText}
                     </p>
-                    <p className="rounded-2xl bg-[#FAF8F4] p-4 text-xl font-semibold leading-relaxed text-[#181613] border border-[#0D5C4B]/10">
+                    <p className="break-words rounded-2xl bg-[#FAF8F4] p-4 text-xl font-semibold leading-relaxed text-[#181613] border border-[#0D5C4B]/10">
                       {seg.translatedText}
                     </p>
                     {seg.phoneticGuide && (

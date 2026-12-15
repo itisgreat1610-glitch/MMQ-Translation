@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Languages,
   Volume2,
@@ -61,6 +61,26 @@ export function DirectTextView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
 
+  const activeTtsAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopSpeakingAudio = () => {
+    if (activeTtsAudioRef.current) {
+      try {
+        activeTtsAudioRef.current.pause();
+      } catch {
+        // Ignore pause errors
+      }
+      activeTtsAudioRef.current = null;
+    }
+    setIsSpeaking(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopSpeakingAudio();
+    };
+  }, []);
+
   const dirKey = getDirectionKey(direction.source, direction.target);
   const samples = SAMPLE_PHRASES[dirKey] ?? [];
   const sourceMeta = LANGUAGES[direction.source];
@@ -73,6 +93,7 @@ export function DirectTextView({
       return;
     }
 
+    stopSpeakingAudio();
     setErrorMsg(null);
     setSavedNotice(false);
     setIsTranslating(true);
@@ -138,11 +159,18 @@ export function DirectTextView({
         throw new Error(data.error ?? "Speech synthesis failed.");
       }
       const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
-      audio.onended = () => setIsSpeaking(false);
-      audio.onerror = () => setIsSpeaking(false);
+      activeTtsAudioRef.current = audio;
+      const done = () => {
+        if (activeTtsAudioRef.current === audio) {
+          activeTtsAudioRef.current = null;
+        }
+        setIsSpeaking(false);
+      };
+      audio.onended = done;
+      audio.onerror = done;
       await audio.play();
     } catch (err) {
-      setIsSpeaking(false);
+      stopSpeakingAudio();
       setErrorMsg(
         err instanceof Error ? err.message : "Could not synthesize speech."
       );
@@ -180,7 +208,9 @@ export function DirectTextView({
           targetLang: direction.target,
           sourceText: sourceText.trim(),
           translatedText: result.translatedText,
-          phoneticGuide: result.phoneticGuide || undefined,
+          phoneticGuide: includePhonetic
+            ? result.phoneticGuide || undefined
+            : undefined,
         },
       ],
     });
@@ -188,6 +218,7 @@ export function DirectTextView({
   };
 
   const handleSwapWithCarry = () => {
+    stopSpeakingAudio();
     if (result?.translatedText) {
       setSourceText(result.translatedText);
       setResult(null);
@@ -200,7 +231,9 @@ export function DirectTextView({
     <div className="space-y-6">
       <LanguagePairBar
         direction={direction}
+        disabled={isTranslating}
         onSelectPair={(id) => {
+          stopSpeakingAudio();
           setResult(null);
           setErrorMsg(null);
           setSavedNotice(false);
@@ -241,10 +274,10 @@ export function DirectTextView({
             type="button"
             aria-expanded={showOptions}
             onClick={() => setShowOptions((s) => !s)}
-            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-1.5 text-sm font-semibold text-[#3A3731] transition-colors hover:bg-[#EFECE4]"
+            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-1.5 text-sm font-semibold text-[#3A3731] whitespace-nowrap shrink-0 transition-colors hover:bg-[#EFECE4]"
           >
             <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-            <span>Pronunciation & Terms</span>
+            <span>Pronunciation &amp; Terms</span>
             <ChevronDown
               className={`h-4 w-4 transition-transform ${showOptions ? "rotate-180" : ""}`}
               aria-hidden="true"
@@ -261,7 +294,7 @@ export function DirectTextView({
               transition={{ duration: 0.2 }}
               className="overflow-hidden"
             >
-              <div className="mt-4 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="mt-4 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-4 md:flex-row md:items-center md:justify-between">
                 <label className="inline-flex cursor-pointer items-center gap-2.5 text-base font-medium text-[#181613]">
                   <input
                     type="checkbox"
@@ -271,14 +304,20 @@ export function DirectTextView({
                   />
                   <span>Show pronunciation / Pinyin reading guide</span>
                 </label>
-                <input
-                  type="text"
-                  aria-label="Glossary terms"
-                  value={glossary}
-                  onChange={(e) => setGlossary(e.target.value)}
-                  placeholder="Special names or words (optional)"
-                  className="min-h-[46px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2 text-base text-[#181613] placeholder:text-[#8E877B] focus:border-[#0D5C4B] focus:bg-white focus:outline-none sm:w-80"
-                />
+                <div className="w-full md:w-80">
+                  <label htmlFor="text-glossary-input" className="sr-only">
+                    Special names or words (optional)
+                  </label>
+                  <input
+                    id="text-glossary-input"
+                    type="text"
+                    aria-label="Glossary terms"
+                    value={glossary}
+                    onChange={(e) => setGlossary(e.target.value)}
+                    placeholder="Special names or words"
+                    className="min-h-[46px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
+                  />
+                </div>
               </div>
             </motion.div>
           )}
@@ -288,8 +327,8 @@ export function DirectTextView({
       {/* Dual Large-Print Editor */}
       <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
         {/* Source Pane */}
-        <div className="surface-card flex flex-col rounded-3xl overflow-hidden">
-          <div className="flex items-center justify-between border-b border-[#181613]/[0.07] px-6 py-4">
+        <div className="surface-card min-w-0 flex flex-col rounded-3xl overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#181613]/[0.07] px-6 py-4">
             <label
               htmlFor="source-text-input"
               className="text-base font-bold text-[#181613]"
@@ -299,7 +338,7 @@ export function DirectTextView({
                 ({sourceMeta.nativeName})
               </span>
             </label>
-            <span className="font-mono text-xs tabular-nums text-[#787268]">
+            <span className="font-mono text-xs tabular-nums shrink-0 text-[#635D54]">
               {sourceText.length} / 8,000
             </span>
           </div>
@@ -309,15 +348,19 @@ export function DirectTextView({
             rows={7}
             maxLength={8000}
             value={sourceText}
-            onChange={(e) => setSourceText(e.target.value)}
+            onChange={(e) => {
+              setSourceText(e.target.value);
+              setResult(null);
+              setSavedNotice(false);
+            }}
             placeholder={`Type or paste ${sourceMeta.name} here...`}
-            className="w-full flex-1 resize-none border-0 bg-transparent px-6 py-5 text-lg sm:text-xl leading-relaxed text-[#181613] placeholder:text-[#9B9488] focus:outline-none"
+            className="w-full flex-1 resize-none border-0 bg-transparent px-6 py-5 text-lg sm:text-xl leading-relaxed text-[#181613] placeholder:text-[#6E685E] focus:outline-none"
           />
 
           <div className="border-t border-[#181613]/[0.07] bg-[#FAF8F4] px-6 py-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-medium text-[#787268]">
+                <span className="text-sm font-medium text-[#635D54]">
                   Try sample:
                 </span>
                 {samples.map((sample) => (
@@ -326,6 +369,8 @@ export function DirectTextView({
                     type="button"
                     onClick={() => {
                       setSourceText(sample.text);
+                      setResult(null);
+                      setSavedNotice(false);
                       setErrorMsg(null);
                     }}
                     className="rounded-full bg-white px-3 py-1 text-sm font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 transition-colors hover:bg-[#E8F3EF]"
@@ -359,8 +404,8 @@ export function DirectTextView({
         </div>
 
         {/* Target Pane */}
-        <div className="surface-card flex flex-col rounded-3xl overflow-hidden">
-          <div className="flex items-center justify-between border-b border-[#181613]/[0.07] px-6 py-4">
+        <div className="surface-card min-w-0 flex flex-col rounded-3xl overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#181613]/[0.07] px-6 py-4">
             <span className="text-base font-bold text-[#0D5C4B]">
               {targetMeta.name}{" "}
               <span className="font-normal text-[#3A6B5F]">
@@ -387,32 +432,32 @@ export function DirectTextView({
               </div>
             ) : result?.translatedText ? (
               <div className="space-y-5">
-                <p className="text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
+                <p className="break-words text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
                   {result.translatedText}
                 </p>
-                {result.phoneticGuide && (
+                {includePhonetic && result.phoneticGuide && (
                   <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#181613]/[0.06]">
-                    <p className="text-xs font-semibold uppercase tracking-wider text-[#787268]">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#635D54]">
                       How to pronounce
                     </p>
-                    <p className="mt-1 text-base leading-relaxed text-[#3A3731]">
+                    <p className="mt-1 break-words text-base leading-relaxed text-[#3A3731]">
                       {result.phoneticGuide}
                     </p>
                   </div>
                 )}
                 {result.registerNotes && (
                   <div className="border-t border-[#181613]/[0.07] pt-3.5">
-                    <p className="text-xs font-semibold uppercase tracking-wider text-[#787268]">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#635D54]">
                       Note
                     </p>
-                    <p className="mt-1 text-sm leading-relaxed text-[#524E46]">
+                    <p className="mt-1 break-words text-sm leading-relaxed text-[#524E46]">
                       {result.registerNotes}
                     </p>
                   </div>
                 )}
               </div>
             ) : (
-              <p className="py-6 text-lg text-[#9B9488]">
+              <p className="py-6 text-lg text-[#6E685E]">
                 Your {targetMeta.name} translation will appear here in large print.
               </p>
             )}
@@ -459,7 +504,7 @@ export function DirectTextView({
 
             <button
               type="button"
-              disabled={!result?.translatedText}
+              disabled={!result?.translatedText || !sourceText.trim()}
               onClick={handleSave}
               className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
             >

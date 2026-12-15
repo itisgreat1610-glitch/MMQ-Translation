@@ -62,11 +62,15 @@ export function exportSessionToTxt(session: TranslationSession): string {
 }
 
 export function exportSessionToSrt(session: TranslationSession): string {
+  let prevEnd = 0;
   return session.segments
     .map((seg, idx) => {
-      const start = seg.offsetSeconds;
+      const start = Math.max(seg.offsetSeconds, prevEnd);
       const next = session.segments[idx + 1]?.offsetSeconds;
-      const end = next && next > start ? Math.min(next - 0.1, start + 6) : start + 5;
+      const candidateEnd =
+        next !== undefined && next > start ? Math.min(next - 0.1, start + 6) : start + 5;
+      const end = Math.max(start + 0.5, candidateEnd);
+      prevEnd = end;
       return [
         String(idx + 1),
         `${formatSrtTime(start)} --> ${formatSrtTime(end)}`,

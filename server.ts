@@ -110,14 +110,27 @@ function isValidPairId(val: unknown): val is PairId {
   return val === "km-vi" || val === "km-en" || val === "km-zh" || val === "zh-en";
 }
 
+function resolveBroadcastPair(hostLang: LangCode, requestedPairId: unknown): PairId {
+  if (isValidPairId(requestedPairId)) {
+    const [a, b] = PAIR_LANGUAGES[requestedPairId];
+    if (a === hostLang || b === hostLang) {
+      return requestedPairId;
+    }
+  }
+  if (hostLang === "vi") return "km-vi";
+  if (hostLang === "en") return "km-en";
+  if (hostLang === "zh") return "km-zh";
+  return "km-vi";
+}
+
 function extractErrorMessage(err: unknown): { status: number; message: string } {
   if (err && typeof err === "object") {
     const anyErr = err as { status?: number; message?: string };
-    const status =
+    const rawMsg = anyErr.message ?? "Upstream translation service error.";
+    let status =
       typeof anyErr.status === "number" && anyErr.status >= 400 && anyErr.status < 600
         ? anyErr.status
         : 500;
-    const rawMsg = anyErr.message ?? "Upstream translation service error.";
     if (rawMsg.includes("API_KEY_INVALID") || status === 403) {
       return {
         status: 403,
@@ -129,6 +142,12 @@ function extractErrorMessage(err: unknown): { status: number; message: string } 
         status: 429,
         message: "Rate limit reached. Please retry shortly or upgrade your API quota.",
       };
+    }
+    if (
+      status === 500 &&
+      (rawMsg.includes("503") || rawMsg.includes("UNAVAILABLE") || rawMsg.includes("overloaded"))
+    ) {
+      status = 503;
     }
     return { status, message: rawMsg };
   }
@@ -329,7 +348,7 @@ async function translateAudioMultiTarget(params: {
   );
 
   const raw = (response.text ?? "").trim();
-  const parsed = JSON.parse(raw) as {
+  let parsed: {
     hasSpeech?: boolean;
     sourceTranscript?: string;
     translations?: Array<{
@@ -338,6 +357,13 @@ async function translateAudioMultiTarget(params: {
       phoneticGuide?: string;
     }>;
   };
+  try {
+    parsed = JSON.parse(raw) as typeof parsed;
+  } catch {
+    throw Object.assign(new Error("Translation model returned malformed output. Please retry."), {
+      status: 502,
+    });
+  }
 
   const map: MultiTargetTranslationResult["translations"] = {};
   for (const item of parsed.translations ?? []) {
@@ -358,7 +384,7 @@ async function translateAudioMultiTarget(params: {
   const hasAnyTranslation = Object.keys(map).length > 0;
   return {
     hasSpeech: Boolean(parsed.hasSpeech) && hasAnyTranslation,
-    sourceTranscript: (parsed.sourceTranscript ?? textInput ?? "").trim(),
+    sourceTranscript: (parsed.sourceTranscript?.trim() || (textInput ?? "").trim()),
     translations: map,
   };
 }
@@ -464,6 +490,13 @@ async function startServer(): Promise<void> {
   const app = express();
   app.set("trust proxy", 1);
   app.use(express.json({ limit: "12mb" }));
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === "object" && "type" in err && (err as { type?: string }).type === "entity.parse.failed") {
+      res.status(400).json({ error: "Invalid JSON request body." });
+      return;
+    }
+    next(err);
+  });
 
   app.get("/api/health", (_req, res) => {
     res.json({
@@ -486,9 +519,18 @@ async function startServer(): Promise<void> {
     } = req.body ?? {};
 
     const safeMode: RoomMode = mode === "dialogue" ? "dialogue" : "broadcast";
-    const safePair: PairId = isValidPairId(pairId) ? pairId : "km-vi";
-    const [langA] = PAIR_LANGUAGES[safePair];
-    const safeHostLang: LangCode = isValidLang(hostLanguage) ? hostLanguage : langA;
+    let safePair: PairId = isValidPairId(pairId) ? pairId : "km-vi";
+    let safeHostLang: LangCode;
+    if (safeMode === "broadcast") {
+      safeHostLang = isValidLang(hostLanguage) ? hostLanguage : PAIR_LANGUAGES[safePair][0];
+      safePair = resolveBroadcastPair(safeHostLang, pairId);
+    } else {
+      const [langA, langB] = PAIR_LANGUAGES[safePair];
+      safeHostLang =
+        isValidLang(hostLanguage) && (hostLanguage === langA || hostLanguage === langB)
+          ? hostLanguage
+          : langA;
+    }
 
     const roomCode = generateUniqueRoomCode();
     const now = Date.now();
@@ -571,10 +613,15 @@ async function startServer(): Promise<void> {
           ? ` Honor these domain glossary terms strictly: ${glossary.trim().slice(0, 600)}.`
           : "";
 
+      const safeRegister =
+        typeof register === "string" && Object.hasOwn(registerInstruction, register)
+          ? register
+          : "natural";
+
       const systemInstruction = [
         `You are an expert direct interpreter translating strictly from ${sourceName} to ${targetName}.`,
         `Translate directly without pivoting artifacts, preserving tone, numbers, dates, names, and cultural politeness.`,
-        `Register: ${registerInstruction[register] ?? registerInstruction.natural}`,
+        `Register: ${registerInstruction[safeRegister]}`,
         includePhonetic
           ? `Provide a clean phoneticGuide (romanization / Pinyin / pronunciation guide) for the translated text when the target language is Khmer or Chinese, or a concise pronunciation aid otherwise.`
           : `Set phoneticGuide to an empty string.`,
@@ -615,11 +662,17 @@ async function startServer(): Promise<void> {
       );
 
       const raw = (response.text ?? "").trim();
-      const parsed = JSON.parse(raw) as {
+      let parsed: {
         translatedText?: string;
         phoneticGuide?: string;
         registerNotes?: string;
       };
+      try {
+        parsed = JSON.parse(raw) as typeof parsed;
+      } catch {
+        res.status(502).json({ error: "Translation model returned malformed output. Please retry." });
+        return;
+      }
 
       res.json({
         translatedText: parsed.translatedText ?? "",
@@ -654,6 +707,11 @@ async function startServer(): Promise<void> {
 
       if (typeof audioBase64 !== "string" || audioBase64.length < 100) {
         res.status(400).json({ error: "Captured audio clip is empty or too short." });
+        return;
+      }
+
+      if (typeof mimeType !== "string" || !mimeType.startsWith("audio/")) {
+        res.status(400).json({ error: "Invalid audio mimeType." });
         return;
       }
 
@@ -727,8 +785,11 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: "Text is required for speech synthesis." });
         return;
       }
-      const safeLang: LangCode = isValidLang(targetLang) ? targetLang : "en";
-      const tts = await synthesizeSpeechWav(text, safeLang, voiceName);
+      if (!isValidLang(targetLang)) {
+        res.status(400).json({ error: "Invalid target language code." });
+        return;
+      }
+      const tts = await synthesizeSpeechWav(text, targetLang, voiceName);
       res.json({
         audioBase64: tts.audioBase64,
         mimeType: "audio/wav",
@@ -745,15 +806,23 @@ async function startServer(): Promise<void> {
   const roomWss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-    if (url.pathname === "/api/live-translate") {
-      liveWss.handleUpgrade(req, socket, head, (ws) => {
-        liveWss.emit("connection", ws, req);
-      });
-    } else if (url.pathname === "/api/room-ws") {
-      roomWss.handleUpgrade(req, socket, head, (ws) => {
-        roomWss.emit("connection", ws, req);
-      });
+    try {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      if (url.pathname === "/api/live-translate") {
+        liveWss.handleUpgrade(req, socket, head, (ws) => {
+          liveWss.emit("connection", ws, req);
+        });
+      } else if (url.pathname === "/api/room-ws") {
+        roomWss.handleUpgrade(req, socket, head, (ws) => {
+          roomWss.emit("connection", ws, req);
+        });
+      } else {
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+      }
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
     }
   });
 
@@ -789,6 +858,40 @@ async function startServer(): Promise<void> {
     let closedByClient = false;
     let activeSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let reconnectCount = 0;
+
+    const heartbeat = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.ping();
+      }
+    }, 25000);
+
+    clientWs.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as { type?: string; audio?: string };
+        if (msg.type === "ping") {
+          sendJson(clientWs, { type: "pong" });
+          return;
+        }
+        if (typeof msg.audio === "string" && activeSession) {
+          activeSession.sendRealtimeInput({
+            audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
+          });
+        }
+      } catch {
+        // Ignore malformed client frames
+      }
+    });
+
+    clientWs.on("close", () => {
+      clearInterval(heartbeat);
+      closedByClient = true;
+      try {
+        activeSession?.close();
+      } catch {
+        // Ignore close errors
+      }
+      activeSession = null;
+    });
 
     const connectUpstream = async (): Promise<void> => {
       if (closedByClient || clientWs.readyState !== WebSocket.OPEN) return;
@@ -892,19 +995,36 @@ async function startServer(): Promise<void> {
               sendJson(clientWs, { type: "error", message });
             },
             onclose: () => {
-              if (!closedByClient && clientWs.readyState === WebSocket.OPEN && reconnectCount < 8) {
-                reconnectCount += 1;
-                sendJson(clientWs, {
-                  type: "reconnecting",
-                  reason: `Re-establishing live interpreter link (handover #${reconnectCount}).`,
-                });
-                setTimeout(() => {
-                  void connectUpstream();
-                }, 400);
+              activeSession = null;
+              if (!closedByClient && clientWs.readyState === WebSocket.OPEN) {
+                if (reconnectCount < 8) {
+                  reconnectCount += 1;
+                  sendJson(clientWs, {
+                    type: "reconnecting",
+                    reason: `Re-establishing live interpreter link (handover #${reconnectCount}).`,
+                  });
+                  setTimeout(() => {
+                    void connectUpstream();
+                  }, 400);
+                } else {
+                  sendJson(clientWs, {
+                    type: "error",
+                    message: "Live interpreter upstream session ended. Please start again.",
+                  });
+                  clientWs.close(1011, "Upstream reconnect limit reached");
+                }
               }
             },
           },
         });
+        if (closedByClient || clientWs.readyState !== WebSocket.OPEN) {
+          try {
+            session.close();
+          } catch {
+            // Ignore close errors
+          }
+          return;
+        }
         activeSession = session;
       } catch (err) {
         const { message } = extractErrorMessage(err);
@@ -914,40 +1034,6 @@ async function startServer(): Promise<void> {
     };
 
     await connectUpstream();
-
-    clientWs.on("message", (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString()) as { type?: string; audio?: string };
-        if (msg.type === "ping") {
-          sendJson(clientWs, { type: "pong" });
-          return;
-        }
-        if (typeof msg.audio === "string" && activeSession) {
-          activeSession.sendRealtimeInput({
-            audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
-          });
-        }
-      } catch {
-        // Ignore malformed client frames
-      }
-    });
-
-    const heartbeat = setInterval(() => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.ping();
-      }
-    }, 25000);
-
-    clientWs.on("close", () => {
-      clearInterval(heartbeat);
-      closedByClient = true;
-      try {
-        activeSession?.close();
-      } catch {
-        // Ignore close errors
-      }
-      activeSession = null;
-    });
   });
 
   // ============================================================
@@ -985,9 +1071,24 @@ async function startServer(): Promise<void> {
             : langA
         : langA;
 
-    const safeLang: LangCode = isValidLang(langParam) ? langParam : defaultLang;
     const effectiveRole: ParticipantRole =
       room.mode === "dialogue" ? "speaker" : roleParam;
+
+    let safeLang: LangCode = defaultLang;
+    if (isValidLang(langParam)) {
+      if (room.mode === "dialogue") {
+        if (langParam === langA || langParam === langB) {
+          safeLang = langParam;
+        }
+      } else if (effectiveRole === "speaker") {
+        safeLang = room.hostLanguage;
+      } else if (
+        langParam === room.hostLanguage ||
+        ALLOWED_DIRECTIONS.has(`${room.hostLanguage}->${langParam}`)
+      ) {
+        safeLang = langParam;
+      }
+    }
 
     const clientId = `u-${crypto.randomBytes(4).toString("hex")}`;
     const client: RoomClient = {
@@ -1028,17 +1129,22 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (
-        room.mode === "dialogue" &&
-        room.floorHolderId &&
-        room.floorHolderId !== client.id
-      ) {
-        const holder = room.clients.get(room.floorHolderId);
-        sendJson(ws, {
-          type: "room:error",
-          message: `${holder?.name ?? "Another participant"} currently has the microphone.`,
-        });
-        return;
+      if (room.mode === "dialogue") {
+        if (room.floorHolderId && room.floorHolderId !== client.id) {
+          const holder = room.clients.get(room.floorHolderId);
+          sendJson(ws, {
+            type: "room:error",
+            message: `${holder?.name ?? "Another participant"} currently has the microphone.`,
+          });
+          return;
+        }
+        if (!room.floorHolderId) {
+          room.floorHolderId = client.id;
+          broadcastToRoom(room, {
+            type: "room:state",
+            room: serializeRoom(room),
+          });
+        }
       }
 
       const sourceLang =
@@ -1070,7 +1176,18 @@ async function startServer(): Promise<void> {
         targetLangs = [partner];
       }
 
+      const releaseDialogueFloor = () => {
+        if (room.mode === "dialogue" && room.floorHolderId === client.id) {
+          room.floorHolderId = null;
+          broadcastToRoom(room, {
+            type: "room:state",
+            room: serializeRoom(room),
+          });
+        }
+      };
+
       if (!hasConfiguredApiKey()) {
+        releaseDialogueFloor();
         sendJson(ws, { type: "room:error", message: API_KEY_MISSING_MSG });
         return;
       }
@@ -1093,6 +1210,7 @@ async function startServer(): Promise<void> {
         });
 
         if (!result.hasSpeech || Object.keys(result.translations).length === 0) {
+          releaseDialogueFloor();
           broadcastToRoom(room, { type: "room:translating_done" });
           return;
         }
@@ -1143,6 +1261,7 @@ async function startServer(): Promise<void> {
         });
       } catch (err) {
         const { message } = extractErrorMessage(err);
+        releaseDialogueFloor();
         broadcastToRoom(room, { type: "room:translating_done" });
         sendJson(ws, { type: "room:error", message });
       }
@@ -1221,10 +1340,17 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        if (msg.type === "room:speak_audio" && typeof msg.audioBase64 === "string") {
+        if (
+          msg.type === "room:speak_audio" &&
+          typeof msg.audioBase64 === "string" &&
+          msg.audioBase64.length >= 100
+        ) {
           void handleSpeakTurn({
             audioBase64: msg.audioBase64,
-            mimeType: msg.mimeType,
+            mimeType:
+              typeof msg.mimeType === "string" && msg.mimeType.startsWith("audio/")
+                ? msg.mimeType
+                : "audio/wav",
             voiceName: msg.voiceName,
           });
           return;
@@ -1262,11 +1388,15 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.all("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, "dist");
-    app.all("/api/*", (_req, res) => {
-      res.status(404).json({ error: "API endpoint not found." });
-    });
     app.use(express.static(distPath));
     app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));

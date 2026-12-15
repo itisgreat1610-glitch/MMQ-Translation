@@ -43,8 +43,8 @@ export function ArchitectureAdvisorView() {
               Tailored for Khmer ↔ Vietnamese, Khmer ↔ English, Khmer ↔ Chinese, and Chinese ↔ English live sessions up to 1 hour long.
             </p>
           </div>
-          <div className="shrink-0 rounded-2xl border border-[#0D5C4B]/15 bg-[#FAF8F4] px-5 py-4 text-right">
-            <p className="text-xs font-semibold uppercase tracking-wider text-[#787268]">
+          <div className="shrink-0 rounded-2xl border border-[#0D5C4B]/15 bg-[#FAF8F4] px-5 py-4 text-left lg:text-right">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#635D54]">
               Recommended stack estimate
             </p>
             <p
@@ -60,16 +60,16 @@ export function ArchitectureAdvisorView() {
           </div>
         </div>
 
-        <div className="mt-6 grid grid-cols-1 gap-5 border-t border-[#181613]/[0.07] pt-5 md:grid-cols-3">
+        <div className="mt-6 grid grid-cols-1 gap-5 border-t border-[#181613]/[0.07] pt-5 lg:grid-cols-3">
           <div>
-            <div className="flex items-center justify-between text-sm">
+            <div className="flex items-center justify-between gap-2 text-sm">
               <label
                 htmlFor="hours-per-month"
                 className="font-semibold text-[#181613]"
               >
                 Live translation hours / month
               </label>
-              <span className="font-mono font-semibold tabular-nums text-[#0D5C4B]">
+              <span className="shrink-0 font-mono font-semibold tabular-nums text-[#0D5C4B]">
                 {scenario.hoursPerMonth} hrs
               </span>
             </div>
@@ -88,22 +88,22 @@ export function ArchitectureAdvisorView() {
               }
               className="mt-2.5 w-full accent-[#0D5C4B]"
             />
-            <div className="mt-1 flex justify-between font-mono text-xs text-[#787268]">
+            <div className="mt-1 flex justify-between font-mono text-xs text-[#635D54]">
               <span>2 hrs</span>
-              <span>10 hrs (default)</span>
+              <span>10 hrs (rec.)</span>
               <span>100 hrs</span>
             </div>
           </div>
 
           <div>
-            <div className="flex items-center justify-between text-sm">
+            <div className="flex items-center justify-between gap-2 text-sm">
               <label
                 htmlFor="max-session-minutes"
                 className="font-semibold text-[#181613]"
               >
                 Max session length
               </label>
-              <span className="font-mono font-semibold tabular-nums text-[#0D5C4B]">
+              <span className="shrink-0 font-mono font-semibold tabular-nums text-[#0D5C4B]">
                 {scenario.maxSessionMinutes} min
               </span>
             </div>
@@ -122,22 +122,22 @@ export function ArchitectureAdvisorView() {
               }
               className="mt-2.5 w-full accent-[#0D5C4B]"
             />
-            <div className="mt-1 flex justify-between font-mono text-xs text-[#787268]">
+            <div className="mt-1 flex justify-between font-mono text-xs text-[#635D54]">
               <span>10 min</span>
-              <span>60 min (1 hr)</span>
+              <span>60 min</span>
               <span>120 min</span>
             </div>
           </div>
 
           <div>
-            <div className="flex items-center justify-between text-sm">
+            <div className="flex items-center justify-between gap-2 text-sm">
               <label
                 htmlFor="concurrent-sessions"
                 className="font-semibold text-[#181613]"
               >
                 Concurrent live rooms
               </label>
-              <span className="font-mono font-semibold tabular-nums text-[#0D5C4B]">
+              <span className="shrink-0 font-mono font-semibold tabular-nums text-[#0D5C4B]">
                 {scenario.concurrentSessions}
               </span>
             </div>
@@ -156,7 +156,7 @@ export function ArchitectureAdvisorView() {
               }
               className="mt-2.5 w-full accent-[#0D5C4B]"
             />
-            <div className="mt-1 flex justify-between font-mono text-xs text-[#787268]">
+            <div className="mt-1 flex justify-between font-mono text-xs text-[#635D54]">
               <span>1 room</span>
               <span>5 rooms</span>
               <span>10 rooms</span>
@@ -224,6 +224,9 @@ export function ArchitectureAdvisorView() {
           </h2>
           <p className="mt-1 text-sm text-[#524E46]">
             Evaluated for 60-minute continuous WebSocket audio relays serving Cambodia, Vietnam, and regional users.
+          </p>
+          <p className="mt-1.5 text-xs font-medium text-[#635D54] lg:hidden">
+            Swipe table horizontally to compare all columns →
           </p>
         </div>
 
@@ -314,6 +317,9 @@ export function ArchitectureAdvisorView() {
           <p className="mt-1 text-sm text-[#524E46]">
             Khmer (km) spoken accuracy and single-hop speech-to-speech latency are the primary bottlenecks across providers.
           </p>
+          <p className="mt-1.5 text-xs font-medium text-[#635D54] lg:hidden">
+            Swipe table horizontally to compare all columns →
+          </p>
         </div>
 
         <div className="overflow-x-auto">
@@ -338,7 +344,7 @@ export function ArchitectureAdvisorView() {
                   }
                 >
                   <td className="px-6 py-4 align-top">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <p className="text-base font-bold text-[#181613]">{api.name}</p>
                       {api.recommended && (
                         <span className="rounded-full bg-[#E8F3EF] px-2.5 py-0.5 text-xs font-semibold text-[#0D5C4B]">

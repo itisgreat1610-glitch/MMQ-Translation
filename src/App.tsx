@@ -46,11 +46,21 @@ const PRIMARY_NAV: {
 function loadInitialSessions(): TranslationSession[] {
   try {
     const raw =
-      localStorage.getItem(STORAGE_KEY) ??
+      localStorage.getItem(STORAGE_KEY) ||
       localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return SEED_SESSIONS;
     const parsed = JSON.parse(raw) as TranslationSession[];
-    return Array.isArray(parsed) ? parsed : SEED_SESSIONS;
+    if (!Array.isArray(parsed)) return SEED_SESSIONS;
+    const validCodes = new Set(["km", "vi", "en", "zh"]);
+    return parsed.filter(
+      (s) =>
+        s &&
+        typeof s.id === "string" &&
+        typeof s.title === "string" &&
+        validCodes.has(s.sourceLang) &&
+        validCodes.has(s.targetLang) &&
+        Array.isArray(s.segments)
+    );
   } catch {
     return SEED_SESSIONS;
   }
@@ -116,7 +126,7 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 lg:pb-12">
+      <div className="relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 xl:pb-12">
         {/* Soft atmospheric top wash */}
         <div
           aria-hidden="true"
@@ -139,7 +149,7 @@ export default function App() {
                 <span className="font-display text-base font-bold tracking-tight text-[#181613]">
                   MMQTranslator
                 </span>
-                <span className="mt-0.5 text-[11px] font-medium text-[#787268] hidden sm:inline">
+                <span className="mt-0.5 text-[11px] font-medium text-[#635D54] hidden xl:inline">
                   Direct Voice Interpreter
                 </span>
               </span>
@@ -148,7 +158,7 @@ export default function App() {
             {/* Desktop Pill Nav */}
             <nav
               aria-label="Primary navigation"
-              className="hidden items-center gap-1 lg:flex"
+              className="hidden items-center gap-1 xl:flex"
             >
               {PRIMARY_NAV.map((item) => {
                 const Icon = item.icon;
@@ -198,7 +208,7 @@ export default function App() {
               type="button"
               aria-current={activeTab === "architecture" ? "page" : undefined}
               onClick={() => setActiveTab("architecture")}
-              className={`flex min-h-[40px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+              className={`flex min-h-[40px] items-center gap-1.5 rounded-full px-3 sm:px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
                 activeTab === "architecture"
                   ? "bg-[#181613] text-white"
                   : "border border-[#181613]/10 bg-white/80 text-[#524E46] hover:bg-white hover:text-[#181613]"
@@ -288,9 +298,9 @@ export default function App() {
         {/* Mobile & Tablet Bottom Thumb Dock (Elder-friendly large touch targets) */}
         <nav
           aria-label="Mobile navigation"
-          className="fixed inset-x-3 bottom-3 z-40 lg:hidden"
+          className="fixed inset-x-3 bottom-3 z-40 xl:hidden"
         >
-          <div className="liquid-glass grid grid-cols-4 gap-1 rounded-2xl p-1.5">
+          <div className="liquid-glass-dock grid grid-cols-4 gap-1 rounded-2xl p-1.5">
             {PRIMARY_NAV.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;

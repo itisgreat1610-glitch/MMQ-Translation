@@ -68,7 +68,15 @@ export async function startNoiseReducedCapture(options: {
   });
 
   const context = new AudioContext();
-  await context.resume();
+  try {
+    await context.resume();
+  } catch (err) {
+    for (const track of stream.getTracks()) {
+      track.stop();
+    }
+    void context.close();
+    throw err;
+  }
 
   const source = context.createMediaStreamSource(stream);
 

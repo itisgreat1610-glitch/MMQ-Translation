@@ -214,3 +214,10 @@ export function selectPair(pairId: PairId): TranslationDirection {
 export function getDirectionKey(source: LangCode, target: LangCode): string {
   return `${source}->${target}`;
 }
+
+export function getDefaultPairForHostLang(hostLang: LangCode): PairId {
+  if (hostLang === "vi") return "km-vi";
+  if (hostLang === "en") return "km-en";
+  if (hostLang === "zh") return "km-zh";
+  return "km-vi";
+}

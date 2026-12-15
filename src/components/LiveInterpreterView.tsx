@@ -66,7 +66,7 @@ const VOICE_OPTIONS = [
   { value: "Zephyr", label: "Zephyr (Calm & steady)" },
   { value: "Charon", label: "Charon (Deep & formal)" },
   { value: "Fenrir", label: "Fenrir (Crisp & bright)" },
-  { value: "mirror", label: "Match speaker voice (Stream mode)" },
+  { value: "mirror", label: "Match speaker (Stream)" },
 ];
 
 const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
@@ -125,6 +125,7 @@ export function LiveInterpreterView({
   const voiceRef = useRef(voice);
   const glossaryRef = useRef(glossary);
   const engineModeRef = useRef<LiveEngineMode>(engineMode);
+  const sessionIdRef = useRef(0);
 
   // Precision-mode VAD turn buffers
   const preRollChunksRef = useRef<Float32Array[]>([]);
@@ -149,10 +150,10 @@ export function LiveInterpreterView({
 
   useEffect(() => {
     directionRef.current = direction;
-    if (status === "idle" && direction.source === "km") {
+    if (direction.source === "km") {
       setEngineMode("precision");
     }
-  }, [direction, status]);
+  }, [direction]);
 
   useEffect(() => {
     voiceRef.current = voice;
@@ -169,6 +170,23 @@ export function LiveInterpreterView({
   useEffect(() => {
     captureRef.current?.setNoiseReduction(noiseReduction);
   }, [noiseReduction]);
+
+  const drawIdleWaveform = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const width = canvas.width;
+    const height = canvas.height;
+    const barCount = 44;
+    const gap = 3;
+    const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = "#B8B0A2";
+    for (let i = 0; i < barCount; i++) {
+      ctx.fillRect(i * (barWidth + gap), height / 2 - 2.5, barWidth, 5);
+    }
+  };
 
   const stopScheduledAudio = () => {
     for (const src of scheduledSourcesRef.current) {
@@ -202,6 +220,7 @@ export function LiveInterpreterView({
 
     const pcm16 = base64ToPcm16(base64Data);
     const float32 = pcm16ToFloat32(pcm16);
+    if (float32.length === 0) return;
     const audioBuffer = ctx.createBuffer(1, float32.length, 24000);
     audioBuffer.copyToChannel(float32, 0);
 
@@ -221,8 +240,16 @@ export function LiveInterpreterView({
     };
   };
 
-  const playWavReply = (base64Wav: string): Promise<void> => {
-    if (isOutputMutedRef.current) return Promise.resolve();
+  const playWavReply = (
+    base64Wav: string,
+    turnSessionId: number
+  ): Promise<void> => {
+    if (
+      isOutputMutedRef.current ||
+      turnSessionId !== sessionIdRef.current
+    ) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
       activeHtmlAudioRef.current = audio;
@@ -324,13 +351,14 @@ export function LiveInterpreterView({
     const offsetAtTurn = elapsedRef.current;
     const dir = directionRef.current;
     const wavBase64 = encodeFloat32ToWavBase64(merged, 16000);
+    const turnSessionId = sessionIdRef.current;
 
     pendingQueueRef.current = pendingQueueRef.current.then(async () => {
       if (!sessionActiveRef.current && !force) return;
-      setIsTranslatingTurn(true);
-      setStatusNote(
-        `Translating into ${LANGUAGES[dir.target].name}...`
-      );
+      if (sessionActiveRef.current && turnSessionId === sessionIdRef.current) {
+        setIsTranslatingTurn(true);
+        setStatusNote(`Translating into ${LANGUAGES[dir.target].name}...`);
+      }
 
       try {
         const res = await fetch("/api/translate-audio", {
@@ -342,7 +370,9 @@ export function LiveInterpreterView({
             sourceLang: dir.source,
             targetLang: dir.target,
             glossary: glossaryRef.current.trim(),
-            speakOutput: !isOutputMutedRef.current,
+            speakOutput:
+              !isOutputMutedRef.current &&
+              (sessionActiveRef.current || force),
             voiceName: voiceRef.current,
           }),
         });
@@ -374,13 +404,18 @@ export function LiveInterpreterView({
             },
           ]);
 
-          if (data.audioBase64 && !isOutputMutedRef.current) {
+          if (
+            data.audioBase64 &&
+            !isOutputMutedRef.current &&
+            turnSessionId === sessionIdRef.current &&
+            sessionActiveRef.current
+          ) {
             setStatusNote(`Speaking ${LANGUAGES[dir.target].name} translation...`);
-            await playWavReply(data.audioBase64);
+            await playWavReply(data.audioBase64, turnSessionId);
           }
         }
 
-        if (sessionActiveRef.current) {
+        if (sessionActiveRef.current && turnSessionId === sessionIdRef.current) {
           setStatusNote(
             `Listening in ${LANGUAGES[dir.source].name} — speak naturally and pause after each sentence.`
           );
@@ -419,15 +454,15 @@ export function LiveInterpreterView({
         levels.push(data[i * step] / 255);
       }
     } else {
-      levels = Array.from({ length: barCount }, () => 0.08);
+      levels = Array.from({ length: barCount }, () => 0.1);
     }
 
     for (let i = 0; i < barCount; i++) {
-      const level = Math.max(0.08, levels[i] ?? 0.08);
-      const barH = Math.max(3, Math.round(level * (height - 6)));
+      const level = Math.max(0.1, levels[i] ?? 0.1);
+      const barH = Math.max(4, Math.round(level * (height - 6)));
       const x = i * (barWidth + gap);
       const y = (height - barH) / 2;
-      ctx.fillStyle = level > 0.15 ? "#0D5C4B" : "#D6CFC2";
+      ctx.fillStyle = level > 0.16 ? "#0D5C4B" : "#B8B0A2";
       ctx.fillRect(x, y, barWidth, barH);
     }
 
@@ -436,6 +471,7 @@ export function LiveInterpreterView({
 
   const cleanupSession = (keepIdle = true) => {
     sessionActiveRef.current = false;
+    sessionIdRef.current += 1;
 
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
@@ -473,6 +509,7 @@ export function LiveInterpreterView({
 
     commitDraftSegment();
     setIsMicPaused(false);
+    drawIdleWaveform();
     if (keepIdle) {
       setStatus("idle");
       setStatusNote("");
@@ -480,28 +517,16 @@ export function LiveInterpreterView({
   };
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        const width = canvas.width;
-        const height = canvas.height;
-        const barCount = 44;
-        const gap = 3;
-        const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
-        ctx.clearRect(0, 0, width, height);
-        ctx.fillStyle = "#D6CFC2";
-        for (let i = 0; i < barCount; i++) {
-          ctx.fillRect(i * (barWidth + gap), height / 2 - 1.5, barWidth, 3);
-        }
-      }
-    }
+    drawIdleWaveform();
     return () => {
       cleanupSession(false);
     };
   }, []);
 
   const handleStartLive = async () => {
+    cleanupSession(false);
+    const activeSessionId = sessionIdRef.current;
+
     setErrorMsg(null);
     setSavedNotice(null);
     setStatus("connecting");
@@ -520,7 +545,8 @@ export function LiveInterpreterView({
           if (
             !sessionActiveRef.current ||
             isMicPausedRef.current ||
-            isSpeakingBackRef.current
+            isSpeakingBackRef.current ||
+            activeSessionId !== sessionIdRef.current
           ) {
             return;
           }
@@ -629,6 +655,7 @@ export function LiveInterpreterView({
               setErrorMsg(
                 msg.message ?? "Live translation session encountered an error."
               );
+              cleanupSession(false);
               setStatus("error");
             }
           } catch {
@@ -640,6 +667,7 @@ export function LiveInterpreterView({
           setErrorMsg(
             "Unable to maintain live WebSocket connection with the translation server."
           );
+          cleanupSession(false);
           setStatus("error");
         };
 
@@ -681,6 +709,16 @@ export function LiveInterpreterView({
     cleanupSession(true);
   };
 
+  const handleToggleMute = () => {
+    setIsOutputMuted((prev) => {
+      const next = !prev;
+      if (next) {
+        stopScheduledAudio();
+      }
+      return next;
+    });
+  };
+
   const handleSaveTranscript = () => {
     if (segments.length === 0) return;
     const now = new Date();
@@ -720,7 +758,7 @@ export function LiveInterpreterView({
         className="surface-card rounded-3xl p-6 sm:p-8"
       >
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
-          <div className="max-w-2xl space-y-2.5">
+          <div className="min-w-0 max-w-2xl space-y-2.5">
             <div className="flex flex-wrap items-center gap-3">
               {status === "live" && (
                 <span className="inline-flex items-center gap-2 rounded-full bg-[#E8F3EF] px-3.5 py-1 text-sm font-semibold text-[#0D5C4B]">
@@ -764,7 +802,7 @@ export function LiveInterpreterView({
                 type="button"
                 whileTap={{ scale: 0.98 }}
                 onClick={handleStartLive}
-                className="inline-flex min-h-[60px] items-center justify-center gap-3 rounded-2xl bg-[#0D5C4B] px-8 py-4 text-lg font-semibold text-white shadow-md transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                className="inline-flex min-h-[60px] items-center justify-center gap-3 rounded-2xl bg-[#0D5C4B] px-8 py-4 text-lg font-semibold text-white shadow-md whitespace-nowrap transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
               >
                 <Mic className="h-6 w-6 shrink-0" aria-hidden="true" />
                 <span>Start Speaking</span>
@@ -777,7 +815,7 @@ export function LiveInterpreterView({
                     whileTap={{ scale: 0.98 }}
                     disabled={!hasBufferedSpeech || isTranslatingTurn}
                     onClick={() => flushPrecisionTurn(true)}
-                    className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-sm transition-colors hover:bg-[#094538] disabled:opacity-45"
+                    className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-sm whitespace-nowrap transition-colors hover:bg-[#094538] disabled:opacity-45"
                   >
                     {isTranslatingTurn ? (
                       <>
@@ -797,7 +835,7 @@ export function LiveInterpreterView({
                   type="button"
                   whileTap={{ scale: 0.98 }}
                   onClick={() => setIsMicPaused((p) => !p)}
-                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC]"
+                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC]"
                 >
                   {isMicPaused ? (
                     <>
@@ -816,7 +854,7 @@ export function LiveInterpreterView({
                   type="button"
                   whileTap={{ scale: 0.98 }}
                   onClick={handleStopLive}
-                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#C92A2A] px-6 py-3.5 text-base font-semibold text-white shadow-sm transition-colors hover:bg-[#A61E1E]"
+                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#C92A2A] px-6 py-3.5 text-base font-semibold text-white shadow-sm whitespace-nowrap transition-colors hover:bg-[#A61E1E]"
                 >
                   <Square className="h-5 w-5 fill-current" aria-hidden="true" />
                   <span>Stop</span>
@@ -826,13 +864,13 @@ export function LiveInterpreterView({
 
             <button
               type="button"
-              onClick={() => setIsOutputMuted((m) => !m)}
+              onClick={handleToggleMute}
               aria-label={
                 isOutputMuted ? "Turn voice sound on" : "Mute voice sound"
               }
-              className={`inline-flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border px-5 py-3.5 text-base font-semibold transition-colors ${
+              className={`inline-flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border px-5 py-3.5 text-base font-semibold whitespace-nowrap transition-colors ${
                 isOutputMuted
-                  ? "border-[#181613]/12 bg-[#FAF8F4] text-[#787268]"
+                  ? "border-[#181613]/12 bg-[#FAF8F4] text-[#635D54]"
                   : "border-[#181613]/12 bg-white text-[#181613] hover:bg-[#F6F3EC]"
               }`}
             >
@@ -853,15 +891,28 @@ export function LiveInterpreterView({
 
         {/* Calm Audio Meter & Settings Toggle */}
         <div className="mt-6 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center sm:gap-5">
+          <div className="flex flex-1 flex-wrap items-center gap-4">
             <div className="flex items-center gap-3 rounded-2xl bg-[#FAF8F4] px-4 py-2.5 border border-[#181613]/[0.06]">
+              <Mic
+                className={`h-4 w-4 shrink-0 ${
+                  isRunning && !isMicPaused ? "text-[#0D5C4B]" : "text-[#635D54]"
+                }`}
+                aria-hidden="true"
+              />
+              <span className="shrink-0 text-xs font-semibold text-[#635D54]">
+                {isRunning
+                  ? isMicPaused
+                    ? "Paused"
+                    : "Mic level"
+                  : "Ready"}
+              </span>
               <canvas
                 ref={canvasRef}
                 width={220}
                 height={28}
                 data-testid="live-waveform"
                 aria-label="Microphone sound level"
-                className="h-7 w-44 sm:w-52"
+                className="h-7 w-36 sm:w-48"
               />
             </div>
 
@@ -869,13 +920,13 @@ export function LiveInterpreterView({
               <span className="font-mono font-medium tabular-nums text-[#181613]">
                 {formatClock(elapsedSeconds)}
               </span>
-              <div className="h-2 w-28 overflow-hidden rounded-full bg-[#EFECE4]">
+              <div className="h-2 w-24 sm:w-28 overflow-hidden rounded-full bg-[#EFECE4]">
                 <div
                   className="h-full rounded-full bg-[#0D5C4B] transition-all duration-300"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
-              <span className="text-xs font-medium text-[#787268]">
+              <span className="text-xs font-medium text-[#635D54]">
                 60m max
               </span>
             </div>
@@ -885,10 +936,10 @@ export function LiveInterpreterView({
             type="button"
             aria-expanded={showSettings}
             onClick={() => setShowSettings((s) => !s)}
-            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] transition-colors hover:bg-[#EFECE4]"
+            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] whitespace-nowrap shrink-0 transition-colors hover:bg-[#EFECE4]"
           >
             <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-            <span>Voice & Mic Settings</span>
+            <span>Voice &amp; Mic Settings</span>
             <ChevronDown
               className={`h-4 w-4 transition-transform ${showSettings ? "rotate-180" : ""}`}
               aria-hidden="true"
@@ -906,7 +957,7 @@ export function LiveInterpreterView({
               transition={{ duration: 0.2 }}
               className="overflow-hidden"
             >
-              <div className="mt-5 grid grid-cols-1 gap-4 rounded-2xl bg-[#FAF8F4] p-5 border border-[#181613]/[0.06] md:grid-cols-2 lg:grid-cols-3">
+              <div className="mt-5 grid grid-cols-1 gap-4 rounded-2xl bg-[#FAF8F4] p-5 border border-[#181613]/[0.06] md:grid-cols-2 xl:grid-cols-3">
                 <div>
                   <span className="block text-sm font-semibold text-[#181613]">
                     Translation Style
@@ -921,7 +972,7 @@ export function LiveInterpreterView({
                       disabled={isRunning}
                       aria-pressed={engineMode === "precision"}
                       onClick={() => setEngineMode("precision")}
-                      className={`flex-1 min-h-[40px] rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors disabled:opacity-60 ${
+                      className={`flex-1 min-h-[40px] rounded-lg px-2.5 py-1.5 text-sm font-semibold leading-tight transition-colors disabled:opacity-60 ${
                         engineMode === "precision"
                           ? "bg-[#0D5C4B] text-white"
                           : "text-[#524E46] hover:text-[#181613]"
@@ -934,7 +985,7 @@ export function LiveInterpreterView({
                       disabled={isRunning}
                       aria-pressed={engineMode === "stream"}
                       onClick={() => setEngineMode("stream")}
-                      className={`flex-1 min-h-[40px] rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors disabled:opacity-60 ${
+                      className={`flex-1 min-h-[40px] rounded-lg px-2.5 py-1.5 text-sm font-semibold leading-tight transition-colors disabled:opacity-60 ${
                         engineMode === "stream"
                           ? "bg-[#0D5C4B] text-white"
                           : "text-[#524E46] hover:text-[#181613]"
@@ -979,19 +1030,25 @@ export function LiveInterpreterView({
                   >
                     Voice Tone
                   </label>
-                  <select
-                    id="live-voice-select"
-                    disabled={isRunning}
-                    value={voice}
-                    onChange={(e) => setVoice(e.target.value)}
-                    className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
-                  >
-                    {VOICE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative mt-2">
+                    <select
+                      id="live-voice-select"
+                      disabled={isRunning}
+                      value={voice}
+                      onChange={(e) => setVoice(e.target.value)}
+                      className="min-h-[46px] w-full appearance-none rounded-xl border border-[#181613]/12 bg-white py-2 pl-3.5 pr-10 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                    >
+                      {VOICE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-3.5 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                      aria-hidden="true"
+                    />
+                  </div>
                 </div>
 
                 <div>
@@ -1001,20 +1058,26 @@ export function LiveInterpreterView({
                   >
                     Microphone Device
                   </label>
-                  <select
-                    id="live-mic-select"
-                    disabled={isRunning}
-                    value={selectedDeviceId}
-                    onChange={(e) => setSelectedDeviceId(e.target.value)}
-                    className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
-                  >
-                    <option value="">Default Microphone</option>
-                    {audioInputs.map((d) => (
-                      <option key={d.deviceId} value={d.deviceId}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative mt-2">
+                    <select
+                      id="live-mic-select"
+                      disabled={isRunning}
+                      value={selectedDeviceId}
+                      onChange={(e) => setSelectedDeviceId(e.target.value)}
+                      className="min-h-[46px] w-full appearance-none rounded-xl border border-[#181613]/12 bg-white py-2 pl-3.5 pr-10 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                    >
+                      <option value="">Default Microphone</option>
+                      {audioInputs.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-3.5 h-4 w-4 -translate-y-1/2 text-[#524E46]"
+                      aria-hidden="true"
+                    />
+                  </div>
                 </div>
 
                 <div className="md:col-span-2">
@@ -1030,9 +1093,12 @@ export function LiveInterpreterView({
                     disabled={isRunning}
                     value={glossary}
                     onChange={(e) => setGlossary(e.target.value)}
-                    placeholder="Names of people, clinics, or places (e.g., Phnom Penh, Bavet)"
-                    className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm text-[#181613] placeholder:text-[#8E877B] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
+                    placeholder="e.g., Phnom Penh, Bavet, Dr. Sok"
+                    className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
                   />
+                  <p className="mt-1 text-xs text-[#635D54]">
+                    Add names of people, clinics, or places to improve accuracy.
+                  </p>
                 </div>
               </div>
             </motion.div>
@@ -1048,9 +1114,9 @@ export function LiveInterpreterView({
               className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]"
               aria-hidden="true"
             />
-            <div className="flex-1">
+            <div className="flex-1 min-w-0">
               <p className="font-semibold">Attention needed</p>
-              <p className="mt-0.5 text-sm text-red-800">{errorMsg}</p>
+              <p className="mt-0.5 break-words text-sm text-red-800">{errorMsg}</p>
             </div>
           </div>
         )}
@@ -1092,6 +1158,8 @@ export function LiveInterpreterView({
                 segments.length === 0 && !liveInputDraft && !liveOutputDraft
               }
               onClick={() => {
+                inputDraftRef.current = "";
+                outputDraftRef.current = "";
                 setSegments([]);
                 setLiveInputDraft("");
                 setLiveOutputDraft("");
@@ -1183,8 +1251,8 @@ export function LiveInterpreterView({
                   transition={{ duration: 0.2 }}
                   className="grid grid-cols-1 gap-5 p-6 md:grid-cols-2"
                 >
-                  <div>
-                    <div className="mb-1.5 flex items-center gap-2 text-sm text-[#787268]">
+                  <div className="min-w-0">
+                    <div className="mb-1.5 flex items-center gap-2 text-sm text-[#635D54]">
                       <span className="font-mono tabular-nums">
                         {formatClock(seg.offsetSeconds)}
                       </span>
@@ -1193,13 +1261,13 @@ export function LiveInterpreterView({
                         {LANGUAGES[seg.sourceLang].name}
                       </span>
                     </div>
-                    <p className="text-lg leading-relaxed text-[#3A3731]">
+                    <p className="break-words text-lg leading-relaxed text-[#3A3731]">
                       {seg.sourceText}
                     </p>
                   </div>
 
-                  <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0 rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-[#0D5C4B]">
                         {LANGUAGES[seg.targetLang].name}
                       </span>
@@ -1207,7 +1275,7 @@ export function LiveInterpreterView({
                         type="button"
                         disabled={replayingId === seg.id}
                         onClick={() => void handleReplaySegment(seg)}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-white px-3 py-1 text-xs font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 transition-colors hover:bg-[#E8F3EF] disabled:opacity-50"
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-xs font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 whitespace-nowrap shrink-0 transition-colors hover:bg-[#E8F3EF] disabled:opacity-50"
                       >
                         {replayingId === seg.id ? (
                           <>
@@ -1222,11 +1290,11 @@ export function LiveInterpreterView({
                         )}
                       </button>
                     </div>
-                    <p className="text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
+                    <p className="break-words text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
                       {seg.translatedText}
                     </p>
                     {seg.phoneticGuide && (
-                      <p className="mt-2 text-sm text-[#524E46]">
+                      <p className="mt-2 break-words text-sm text-[#524E46]">
                         {seg.phoneticGuide}
                       </p>
                     )}
@@ -1248,19 +1316,19 @@ export function LiveInterpreterView({
 
               {(liveInputDraft || liveOutputDraft) && (
                 <div className="grid grid-cols-1 gap-5 bg-[#FAF8F4] p-6 md:grid-cols-2">
-                  <div>
-                    <div className="mb-1.5 text-sm font-medium text-[#787268]">
+                  <div className="min-w-0">
+                    <div className="mb-1.5 text-sm font-medium text-[#635D54]">
                       Listening ({sourceMeta.name})...
                     </div>
-                    <p className="text-lg leading-relaxed text-[#3A3731]">
+                    <p className="break-words text-lg leading-relaxed text-[#3A3731]">
                       {liveInputDraft || "..."}
                     </p>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <div className="mb-1.5 text-sm font-semibold text-[#0D5C4B]">
                       Translating ({targetMeta.name})...
                     </div>
-                    <p className="text-xl font-semibold leading-relaxed text-[#181613]">
+                    <p className="break-words text-xl font-semibold leading-relaxed text-[#181613]">
                       {liveOutputDraft || "..."}
                     </p>
                   </div>
