@@ -214,16 +214,17 @@ export default function App() {
             {/* Secondary Setup & Hosting Button */}
             <button
               type="button"
+              aria-label="Hosting & Cost"
               aria-current={activeTab === "architecture" ? "page" : undefined}
               onClick={() => setActiveTab("architecture")}
-              className={`flex min-h-[40px] items-center gap-1.5 rounded-full px-3 sm:px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+              className={`flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3 sm:px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
                 activeTab === "architecture"
                   ? "bg-[#181613] text-white"
                   : "border border-[#181613]/10 bg-white/80 text-[#524E46] hover:bg-white hover:text-[#181613]"
               }`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Hosting & Cost</span>
+              <span className="hidden min-[360px]:inline">Hosting & Cost</span>
             </button>
           </div>
         </header>

@@ -254,7 +254,7 @@ export function LiveInterpreterView({
 
   const syncCanvasBackingStore = (canvas: HTMLCanvasElement) => {
     const rect = canvas.getBoundingClientRect();
-    const cssWidth = Math.max(120, Math.round(rect.width) || 261);
+    const cssWidth = Math.max(60, Math.round(rect.width) || 261);
     const cssHeight = Math.max(20, Math.round(rect.height) || 28);
     const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
     const backingW = Math.round(cssWidth * dpr);
@@ -1159,7 +1159,7 @@ export function LiveInterpreterView({
         {/* Calm Audio Meter & Settings Toggle */}
         <div className="mt-6 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-5 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-1 flex-wrap items-center gap-4">
-            <div className="flex items-center gap-3 rounded-2xl bg-[#FAF8F4] px-4 py-2.5 border border-[#181613]/[0.06]">
+            <div className="flex max-w-full items-center gap-3 rounded-2xl bg-[#FAF8F4] px-4 py-2.5 border border-[#181613]/[0.06]">
               <Mic
                 className={`h-4 w-4 shrink-0 ${
                   isRunning && !viewIsMicPaused ? "text-[#0D5C4B]" : "text-[#635D54]"
@@ -1179,7 +1179,7 @@ export function LiveInterpreterView({
                 height={28}
                 data-testid="live-waveform"
                 aria-label="Microphone sound level"
-                className="h-7 w-[176px] sm:w-[261px]"
+                className="h-7 w-[100px] min-[380px]:w-[176px] sm:w-[261px]"
               />
             </div>
 
