@@ -127,7 +127,7 @@ export default function App() {
       <aside className="sticky top-0 hidden h-screen w-[252px] shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
         <div className="flex h-14 items-center border-b border-slate-200 px-5">
           <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
-            MekongBridge
+            MMQ Translator
           </span>
         </div>
 
@@ -190,7 +190,7 @@ export default function App() {
           <aside className="relative z-50 flex w-64 max-w-[80vw] flex-col bg-white shadow-xl">
             <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5">
               <span className="font-display text-base font-bold tracking-tight text-slate-900">
-                MekongBridge
+                MMQ Translator
               </span>
               <button
                 type="button"

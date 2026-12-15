@@ -468,7 +468,7 @@ async function startServer(): Promise<void> {
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
-      service: "MekongBridge Direct Translator",
+      service: "MMQ Translator",
       mode: IS_PROD ? "production" : "development",
       apiKeyConfigured: hasConfiguredApiKey(),
       supportedDirections: Array.from(ALLOWED_DIRECTIONS),
@@ -1281,7 +1281,7 @@ async function startServer(): Promise<void> {
   }
 
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`MekongBridge server listening on http://0.0.0.0:${PORT}`);
+    console.log(`MMQ Translator server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

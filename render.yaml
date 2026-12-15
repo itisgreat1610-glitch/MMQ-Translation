@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: mekongbridge-translator
+    name: mmq-translator
     runtime: node
     region: singapore
     plan: free
