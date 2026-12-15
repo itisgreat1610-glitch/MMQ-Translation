@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   Radio,
   Users,
@@ -18,7 +26,8 @@ import {
   ChevronDown,
   RefreshCw,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import {
   LANGUAGES,
   getDefaultPairForHostLang,
@@ -37,6 +46,11 @@ import {
   type NoiseReducedCapture,
 } from "../utils/audioCapture";
 import {
+  playBase64Audio,
+  unlockSharedAudioPlayback,
+  type ActiveAudioPlayback,
+} from "../utils/audioPlayback";
+import {
   ALL_ROOM_LANGUAGES,
   getAllowedTargetLanguages,
   getDialogueLanguages,
@@ -46,7 +60,9 @@ import {
   resolveRoomFieldDirection,
   type ParticipantRole,
   type RoomMessage,
+  type RoomMetaSnapshot,
   type RoomMode,
+  type RoomPublicInfo,
   type RoomSnapshot,
 } from "../utils/roomProtocol";
 import {
@@ -71,6 +87,207 @@ const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
 const SILENCE_FLUSH_MS = 1150;
 const MAX_TURN_MS = 14000;
 const MIN_TURN_SAMPLES = 16000 * 0.4;
+const ROOM_WAVEFORM_BAR_COUNT = 32;
+
+interface QueuedRoomAudio {
+  audioBase64: string;
+  mimeType?: string;
+}
+
+interface RoomQuickTextComposerProps {
+  disabled: boolean;
+  myLanguageName: string;
+  onSend: (text: string) => void;
+}
+
+const RoomQuickTextComposer = memo(function RoomQuickTextComposer({
+  disabled,
+  myLanguageName,
+  onSend,
+}: RoomQuickTextComposerProps) {
+  const [text, setText] = useState("");
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = text.trim();
+    if (!trimmed || disabled) return;
+    onSend(trimmed);
+    setText("");
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="mt-4 flex flex-col gap-2.5 border-t border-[#181613]/[0.07] pt-4 sm:flex-row sm:items-center"
+    >
+      <input
+        type="text"
+        disabled={disabled}
+        aria-label="Send typed message to room"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder={`Type a ${myLanguageName} message...`}
+        className="min-h-[48px] flex-1 rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2.5 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none disabled:opacity-50"
+      />
+      <button
+        type="submit"
+        disabled={!text.trim() || disabled}
+        className="min-h-[48px] rounded-2xl border border-[#181613]/12 bg-white px-6 py-2.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+      >
+        Send Text
+      </button>
+    </form>
+  );
+});
+
+interface RoomMessageItemProps {
+  message: RoomMessage;
+  selfId: string | null;
+  myRole: ParticipantRole;
+  myLanguage: LangCode;
+  roomMode: RoomMode;
+}
+
+const RoomMessageItem = memo(function RoomMessageItem({
+  message,
+  selfId,
+  myRole,
+  myLanguage,
+  roomMode,
+}: RoomMessageItemProps) {
+  const translationList = Object.values(message.translations);
+  const myTranslation = message.translations[myLanguage];
+  const fallbackTranslation = translationList[0];
+  const activeTranslation = myTranslation ?? fallbackTranslation;
+  const showAllTranslations =
+    (message.speakerId === selfId ||
+      (myRole === "speaker" && roomMode === "broadcast")) &&
+    translationList.length > 0;
+  const showTranslationCard =
+    message.sourceLang !== myLanguage && Boolean(activeTranslation);
+  const sourceTheme = LANGUAGE_THEME[message.sourceLang] ?? LANGUAGE_THEME.km;
+  const sourceLangName = LANGUAGES[message.sourceLang]?.name ?? "Speaker";
+
+  return (
+    <m.div
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2 }}
+      className="space-y-3 p-6"
+    >
+      <div className="flex flex-wrap items-center gap-2 text-sm text-[#635D54]">
+        <span className="font-mono tabular-nums">
+          {formatClock(message.offsetSeconds)}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span className="font-semibold text-[#181613]">
+          {message.speakerName}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span
+          className="inline-flex items-center gap-1.5 font-semibold"
+          style={{ color: sourceTheme.ink }}
+        >
+          <span
+            aria-hidden="true"
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{ backgroundColor: sourceTheme.field }}
+          />
+          <span>{sourceLangName}</span>
+        </span>
+      </div>
+      <p
+        lang={message.sourceLang}
+        className="break-words text-lg leading-[1.5] text-[#3A3731]"
+      >
+        {message.sourceText}
+      </p>
+      {showAllTranslations ? (
+        <div className="space-y-2.5 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] p-4">
+          {translationList.map((tr) => {
+            const trTheme = LANGUAGE_THEME[tr.targetLang] ?? LANGUAGE_THEME.km;
+            const trLangName = LANGUAGES[tr.targetLang]?.name ?? tr.targetLang;
+            return (
+              <div
+                key={tr.targetLang}
+                className="space-y-0.5 break-words"
+              >
+                <div
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: trTheme.ink }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: trTheme.field }}
+                  />
+                  <span>{trLangName}</span>
+                </div>
+                <p
+                  lang={tr.targetLang}
+                  className="break-words text-xl font-semibold leading-[1.5] text-[#181613]"
+                >
+                  {tr.translatedText}
+                </p>
+                {tr.phoneticGuide && (
+                  <p className="break-words text-sm text-[#524E46]">
+                    {tr.phoneticGuide}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : showTranslationCard && activeTranslation ? (
+        <div
+          className="rounded-2xl border border-[#181613]/[0.08] p-4"
+          style={{
+            backgroundColor:
+              "color-mix(in oklch, var(--lang-b) 7%, #FAF8F4)",
+          }}
+        >
+          <div
+            className="mb-1 inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+            style={{
+              color:
+                (
+                  LANGUAGE_THEME[activeTranslation.targetLang] ??
+                  LANGUAGE_THEME.km
+                ).ink,
+            }}
+          >
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{
+                backgroundColor:
+                  (
+                    LANGUAGE_THEME[activeTranslation.targetLang] ??
+                    LANGUAGE_THEME.km
+                  ).field,
+              }}
+            />
+            <span>
+              {LANGUAGES[activeTranslation.targetLang]?.name ??
+                activeTranslation.targetLang}
+            </span>
+          </div>
+          <p
+            lang={activeTranslation.targetLang}
+            className="break-words text-xl sm:text-2xl font-semibold leading-[1.5] text-[#181613]"
+          >
+            {activeTranslation.translatedText}
+          </p>
+          {activeTranslation.phoneticGuide && (
+            <p className="mt-1.5 break-words text-sm text-[#524E46]">
+              {activeTranslation.phoneticGuide}
+            </p>
+          )}
+        </div>
+      ) : null}
+    </m.div>
+  );
+});
 
 export function GroupRoomView({
   initialRoomCode = "",
@@ -110,17 +327,35 @@ export function GroupRoomView({
   const [isCapturingMic, setIsCapturingMic] = useState(false);
   const [isOutputMuted, setIsOutputMuted] = useState(false);
   const [hasBufferedSpeech, setHasBufferedSpeech] = useState(false);
-  const [quickText, setQuickText] = useState("");
   const [showRoomSettings, setShowRoomSettings] = useState(false);
+
+  const isMountedRef = useRef(true);
+  const captureAttemptIdRef = useRef(0);
+  const isStartingMicRef = useRef(false);
+  const claimedFloorRef = useRef(false);
+  const hostTokenRef = useRef<string>("");
+  const roomRequestAbortRef = useRef<AbortController | null>(null);
+  const copyTimeoutRef = useRef<number | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const captureRef = useRef<NoiseReducedCapture | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const canvasMetricsRef = useRef<{ width: number; height: number; dpr: number }>({
+    width: 180,
+    height: 26,
+    dpr: 1,
+  });
+  const freqDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const barLevelsRef = useRef<number[]>(
+    new Array<number>(ROOM_WAVEFORM_BAR_COUNT).fill(0.1)
+  );
   const rafRef = useRef<number | null>(null);
   const pingIntervalRef = useRef<number | null>(null);
-  const audioQueueRef = useRef<string[]>([]);
+  const audioQueueRef = useRef<QueuedRoomAudio[]>([]);
   const isPlayingAudioRef = useRef(false);
-  const activeRoomAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activePlaybackRef = useRef<ActiveAudioPlayback | null>(null);
+  const seenAudioKeysRef = useRef<Set<string>>(new Set());
   const intentionalLeaveRef = useRef(false);
   const lastRoomParamsRef = useRef<{
     roomCode: string;
@@ -128,6 +363,7 @@ export function GroupRoomView({
     role: ParticipantRole;
     lang: LangCode;
     isHost: boolean;
+    hostToken?: string;
   } | null>(null);
 
   // Synced refs for WebSocket & audio callbacks
@@ -143,9 +379,26 @@ export function GroupRoomView({
   const speechStartRef = useRef(0);
   const lastSpeechRef = useRef(0);
 
-  useEffect(() => {
-    void listAudioInputDevices().then(setAudioInputs);
+  const refreshAudioInputs = useCallback(() => {
+    void listAudioInputDevices().then((devices) => {
+      if (isMountedRef.current) {
+        setAudioInputs(devices);
+      }
+    });
   }, []);
+
+  useEffect(() => {
+    refreshAudioInputs();
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.addEventListener) return;
+    const handleDeviceChange = () => {
+      refreshAudioInputs();
+    };
+    mediaDevices.addEventListener("devicechange", handleDeviceChange);
+    return () => {
+      mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+    };
+  }, [refreshAudioInputs]);
 
   useEffect(() => {
     onRoomFieldChangeRef.current = onRoomFieldChange;
@@ -158,12 +411,6 @@ export function GroupRoomView({
     }
     onRoomFieldChange?.(resolveRoomFieldDirection({ room, selfId, myLanguage }));
   }, [room, selfId, myLanguage, onRoomFieldChange]);
-
-  useEffect(() => {
-    return () => {
-      onRoomFieldChangeRef.current?.(null);
-    };
-  }, []);
 
   useEffect(() => {
     if (
@@ -198,15 +445,43 @@ export function GroupRoomView({
     captureRef.current?.setNoiseReduction(noiseReduction);
   }, [noiseReduction]);
 
-  const drawIdleRoomWaveform = () => {
+  const syncRoomCanvasBackingStore = useCallback((canvas: HTMLCanvasElement) => {
+    const rect = canvas.getBoundingClientRect();
+    const cssWidth = Math.max(60, Math.round(rect.width) || 180);
+    const cssHeight = Math.max(18, Math.round(rect.height) || 26);
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const backingW = Math.round(cssWidth * dpr);
+    const backingH = Math.round(cssHeight * dpr);
+    if (canvas.width !== backingW) {
+      canvas.width = backingW;
+    }
+    if (canvas.height !== backingH) {
+      canvas.height = backingH;
+    }
+    canvasMetricsRef.current = { width: cssWidth, height: cssHeight, dpr };
+  }, []);
+
+  const getRoomCanvasContext = useCallback((): CanvasRenderingContext2D | null => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) {
+      canvasCtxRef.current = null;
+      return null;
+    }
+    if (canvasCtxRef.current && canvasCtxRef.current.canvas === canvas) {
+      return canvasCtxRef.current;
+    }
     const ctx = canvas.getContext("2d");
+    canvasCtxRef.current = ctx;
+    return ctx;
+  }, []);
+
+  const drawIdleRoomWaveform = useCallback(() => {
+    const ctx = getRoomCanvasContext();
     if (!ctx) return;
-    const width = canvas.width;
-    const height = canvas.height;
+    const { width, height, dpr } = canvasMetricsRef.current;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    const barCount = 32;
+    const barCount = ROOM_WAVEFORM_BAR_COUNT;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
     ctx.fillStyle = "#B8B0A2";
@@ -216,86 +491,42 @@ export function GroupRoomView({
       const y = (height - barH) / 2;
       ctx.fillRect(x, y, barWidth, barH);
     }
-  };
+  }, [getRoomCanvasContext]);
 
-  useEffect(() => {
-    if (!room || !showRoomSettings) return;
-    if (!isCapturingMic) {
-      drawIdleRoomWaveform();
-    } else if (rafRef.current === null) {
-      drawWaveform();
-    }
-  }, [room, isCapturingMic, showRoomSettings]);
+  const drawWaveformRef = useRef<() => void>(() => {});
 
-  const stopAllRoomAudio = () => {
-    audioQueueRef.current = [];
-    if (activeRoomAudioRef.current) {
-      try {
-        activeRoomAudioRef.current.pause();
-      } catch {
-        // Ignore pause errors
-      }
-      activeRoomAudioRef.current = null;
-    }
-    isPlayingAudioRef.current = false;
-  };
-
-  const playNextQueuedAudio = () => {
-    if (isPlayingAudioRef.current || isOutputMutedRef.current) return;
-    const nextBase64 = audioQueueRef.current.shift();
-    if (!nextBase64) return;
-    isPlayingAudioRef.current = true;
-    const audio = new Audio(`data:audio/wav;base64,${nextBase64}`);
-    activeRoomAudioRef.current = audio;
-    const finish = () => {
-      if (activeRoomAudioRef.current === audio) {
-        activeRoomAudioRef.current = null;
-      }
-      isPlayingAudioRef.current = false;
-      playNextQueuedAudio();
-    };
-    audio.onended = finish;
-    audio.onerror = finish;
-    audio.play().catch(finish);
-  };
-
-  const enqueueAudio = (base64Wav: string) => {
-    if (isOutputMutedRef.current) return;
-    audioQueueRef.current.push(base64Wav);
-    playNextQueuedAudio();
-  };
-
-  const drawWaveform = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) {
-      rafRef.current = null;
-      return;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
+  const drawWaveform = useCallback(() => {
+    const ctx = getRoomCanvasContext();
+    if (!ctx || !isCapturingMicRef.current) {
       rafRef.current = null;
       return;
     }
 
-    const width = canvas.width;
-    const height = canvas.height;
+    const { width, height, dpr } = canvasMetricsRef.current;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
     const analyser = captureRef.current?.analyser;
-    const barCount = 32;
+    const barCount = ROOM_WAVEFORM_BAR_COUNT;
     const gap = 3;
     const barWidth = Math.max(2, (width - gap * (barCount - 1)) / barCount);
+    const levels = barLevelsRef.current;
 
-    let levels: number[] = [];
     if (analyser) {
-      const data = new Uint8Array(analyser.frequencyBinCount);
+      const binCount = analyser.frequencyBinCount;
+      if (!freqDataRef.current || freqDataRef.current.length !== binCount) {
+        freqDataRef.current = new Uint8Array(binCount);
+      }
+      const data = freqDataRef.current;
       analyser.getByteFrequencyData(data);
       const step = Math.max(1, Math.floor(data.length / barCount));
       for (let i = 0; i < barCount; i++) {
-        levels.push(data[i * step] / 255);
+        levels[i] = data[i * step] / 255;
       }
     } else {
-      levels = Array.from({ length: barCount }, () => 0.1);
+      for (let i = 0; i < barCount; i++) {
+        levels[i] = 0.1;
+      }
     }
 
     for (let i = 0; i < barCount; i++) {
@@ -307,48 +538,159 @@ export function GroupRoomView({
       ctx.fillRect(x, y, barWidth, barH);
     }
 
-    rafRef.current = requestAnimationFrame(drawWaveform);
-  };
+    rafRef.current = requestAnimationFrame(drawWaveformRef.current);
+  }, [getRoomCanvasContext]);
 
-  const stopMicCapture = (sendRemaining = false) => {
-    let sentTurn = false;
-    if (sendRemaining && turnChunksRef.current.length > 0) {
-      sentTurn = sendTurnToRoom(true);
-    }
+  drawWaveformRef.current = drawWaveform;
+
+  const startWaveformLoop = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
-    if (captureRef.current) {
-      captureRef.current.stop();
-      captureRef.current = null;
+    const canvas = canvasRef.current;
+    if (canvas) {
+      syncRoomCanvasBackingStore(canvas);
+      drawWaveform();
     }
-    preRollRef.current = [];
-    turnChunksRef.current = [];
-    speechActiveRef.current = false;
-    setHasBufferedSpeech(false);
-    setIsCapturingMic(false);
-    drawIdleRoomWaveform();
+  }, [drawWaveform, syncRoomCanvasBackingStore]);
 
-    // Only release client-side if no turn is in flight (server releases floor after translating)
+  useEffect(() => {
+    if (!room || !showRoomSettings) {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    syncRoomCanvasBackingStore(canvas);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => {
+        syncRoomCanvasBackingStore(canvas);
+        if (!isCapturingMicRef.current) {
+          drawIdleRoomWaveform();
+        }
+      });
+      observer.observe(canvas);
+    }
+
+    if (!isCapturingMic) {
+      drawIdleRoomWaveform();
+    } else {
+      startWaveformLoop();
+    }
+
+    return () => {
+      observer?.disconnect();
+    };
+  }, [
+    room,
+    isCapturingMic,
+    showRoomSettings,
+    syncRoomCanvasBackingStore,
+    drawIdleRoomWaveform,
+    startWaveformLoop,
+  ]);
+
+  const clearPingInterval = useCallback(() => {
+    if (pingIntervalRef.current !== null) {
+      window.clearInterval(pingIntervalRef.current);
+      pingIntervalRef.current = null;
+    }
+  }, []);
+
+  const closeRoomSocket = useCallback(() => {
+    clearPingInterval();
+    if (wsRef.current) {
+      const oldWs = wsRef.current;
+      wsRef.current = null;
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
+      try {
+        oldWs.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }, [clearPingInterval]);
+
+  const stopAllRoomAudio = useCallback(() => {
+    audioQueueRef.current = [];
+    if (activePlaybackRef.current) {
+      activePlaybackRef.current.cancel();
+      activePlaybackRef.current = null;
+    }
+    isPlayingAudioRef.current = false;
+  }, []);
+
+  const drainAudioQueueRef = useRef<() => void>(() => {});
+
+  const drainAudioQueue = useCallback(() => {
     if (
-      !sentTurn &&
-      roomRef.current?.mode === "dialogue" &&
-      roomRef.current.floorHolderId === selfIdRef.current &&
-      wsRef.current?.readyState === WebSocket.OPEN
+      !isMountedRef.current ||
+      isPlayingAudioRef.current ||
+      isOutputMutedRef.current
     ) {
-      wsRef.current.send(JSON.stringify({ type: "floor:release" }));
+      return;
     }
-  };
+    const nextItem = audioQueueRef.current.shift();
+    if (!nextItem) return;
 
-  const sendTurnToRoom = (force = false): boolean => {
+    isPlayingAudioRef.current = true;
+    const playback = playBase64Audio({
+      audioBase64: nextItem.audioBase64,
+      mimeType: nextItem.mimeType ?? "audio/wav",
+      tailMs: 180,
+    });
+    activePlaybackRef.current = playback;
+
+    void playback.finished.finally(() => {
+      if (activePlaybackRef.current === playback) {
+        activePlaybackRef.current = null;
+        isPlayingAudioRef.current = false;
+        if (isMountedRef.current && !isOutputMutedRef.current) {
+          drainAudioQueueRef.current();
+        }
+      }
+    });
+  }, []);
+
+  drainAudioQueueRef.current = drainAudioQueue;
+
+  const enqueueAudio = useCallback(
+    (item: QueuedRoomAudio, dedupeKey?: string) => {
+      if (isOutputMutedRef.current || !isMountedRef.current) return;
+      if (dedupeKey) {
+        if (seenAudioKeysRef.current.has(dedupeKey)) return;
+        seenAudioKeysRef.current.add(dedupeKey);
+        if (seenAudioKeysRef.current.size > 60) {
+          const first = seenAudioKeysRef.current.values().next().value;
+          if (first) seenAudioKeysRef.current.delete(first);
+        }
+      }
+      audioQueueRef.current.push(item);
+      drainAudioQueue();
+    },
+    [drainAudioQueue]
+  );
+
+  const sendTurnToRoom = useCallback((force = false): boolean => {
     const chunks = turnChunksRef.current;
     if (chunks.length === 0) return false;
 
     const merged = concatFloat32Arrays(chunks);
     turnChunksRef.current = [];
     speechActiveRef.current = false;
-    setHasBufferedSpeech(false);
+    if (isMountedRef.current) {
+      setHasBufferedSpeech(false);
+    }
 
     if (!force && merged.length < MIN_TURN_SAMPLES) return false;
 
@@ -356,6 +698,8 @@ export function GroupRoomView({
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
 
     const audioBase64 = encodeFloat32ToWavBase64(merged, 16000);
+    if (audioBase64.length < 100) return false;
+
     ws.send(
       JSON.stringify({
         type: "room:speak_audio",
@@ -364,38 +708,113 @@ export function GroupRoomView({
         voiceName: "Kore",
       })
     );
+    claimedFloorRef.current = false;
     return true;
-  };
+  }, []);
+
+  const stopMicCapture = useCallback(
+    (
+      sendRemaining = false,
+      options?: { skipFloorRelease?: boolean; isUnmounting?: boolean }
+    ) => {
+      const isUnmounting = options?.isUnmounting ?? false;
+      captureAttemptIdRef.current += 1;
+
+      let sentTurn = false;
+      if (sendRemaining && turnChunksRef.current.length > 0) {
+        sentTurn = sendTurnToRoom(true);
+      }
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (captureRef.current) {
+        captureRef.current.stop();
+        captureRef.current = null;
+      }
+      preRollRef.current = [];
+      turnChunksRef.current = [];
+      speechActiveRef.current = false;
+      isCapturingMicRef.current = false;
+
+      if (!isUnmounting && isMountedRef.current) {
+        setHasBufferedSpeech(false);
+        setIsCapturingMic(false);
+        drawIdleRoomWaveform();
+      }
+
+      // Only release client-side if no turn is in flight (server releases floor after translating)
+      const hasFloorLocally =
+        roomRef.current?.mode === "dialogue" &&
+        (roomRef.current.floorHolderId === selfIdRef.current ||
+          claimedFloorRef.current);
+
+      if (
+        !sentTurn &&
+        !options?.skipFloorRelease &&
+        hasFloorLocally &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
+        claimedFloorRef.current = false;
+        wsRef.current.send(JSON.stringify({ type: "floor:release" }));
+      } else if (!sentTurn) {
+        claimedFloorRef.current = false;
+      }
+    },
+    [drawIdleRoomWaveform, sendTurnToRoom]
+  );
 
   const startMicCapture = async () => {
+    if (isStartingMicRef.current || isCapturingMicRef.current) return;
+    unlockSharedAudioPlayback();
     setErrorMsg(null);
+
     const currentRoom = roomRef.current;
     const ws = wsRef.current;
     if (!currentRoom || !ws || ws.readyState !== WebSocket.OPEN) return;
 
-    if (currentRoom.mode === "dialogue") {
-      if (
-        currentRoom.floorHolderId &&
-        currentRoom.floorHolderId !== selfIdRef.current
-      ) {
-        setErrorMsg(
-          `${currentRoom.floorHolderName ?? "Another person"} is speaking right now.`
-        );
-        return;
-      }
-      ws.send(JSON.stringify({ type: "floor:claim" }));
+    if (
+      currentRoom.mode === "dialogue" &&
+      currentRoom.floorHolderId &&
+      currentRoom.floorHolderId !== selfIdRef.current
+    ) {
+      setErrorMsg(
+        `${currentRoom.floorHolderName ?? "Another person"} is speaking right now.`
+      );
+      return;
     }
+
+    isStartingMicRef.current = true;
+    const attemptId = ++captureAttemptIdRef.current;
+    let captureCtx: AudioContext | undefined;
 
     try {
       preRollRef.current = [];
       turnChunksRef.current = [];
       speechActiveRef.current = false;
 
+      if (typeof AudioContext !== "undefined") {
+        captureCtx = new AudioContext();
+        void captureCtx.resume().catch(() => {});
+      }
+
       const capture = await startNoiseReducedCapture({
         deviceId: selectedDeviceId || undefined,
         noiseReduction,
+        context: captureCtx,
+        onFallbackToDefault: () => {
+          if (isMountedRef.current) {
+            setSelectedDeviceId("");
+          }
+        },
         onAudioFrame: (frame) => {
-          if (isPlayingAudioRef.current) return;
+          if (
+            attemptId !== captureAttemptIdRef.current ||
+            !isCapturingMicRef.current ||
+            isPlayingAudioRef.current
+          ) {
+            return;
+          }
 
           const now = Date.now();
           if (!speechActiveRef.current) {
@@ -421,43 +840,78 @@ export function GroupRoomView({
             if (silenceMs >= SILENCE_FLUSH_MS || totalMs >= MAX_TURN_MS) {
               const sent = sendTurnToRoom(false);
               if (roomRef.current?.mode === "dialogue") {
-                // Stop mic without prematurely releasing floor if a turn was sent to server
-                if (sent) {
-                  if (rafRef.current !== null) {
-                    cancelAnimationFrame(rafRef.current);
-                    rafRef.current = null;
-                  }
-                  captureRef.current?.stop();
-                  captureRef.current = null;
-                  preRollRef.current = [];
-                  turnChunksRef.current = [];
-                  speechActiveRef.current = false;
-                  setHasBufferedSpeech(false);
-                  setIsCapturingMic(false);
-                  drawIdleRoomWaveform();
-                } else {
-                  stopMicCapture(false);
-                }
+                stopMicCapture(false, { skipFloorRelease: sent });
               }
             }
           }
         },
       });
+
+      const latestRoom = roomRef.current;
+      const latestWs = wsRef.current;
+      if (
+        !isMountedRef.current ||
+        attemptId !== captureAttemptIdRef.current ||
+        !latestRoom ||
+        latestWs !== ws ||
+        !latestWs ||
+        latestWs.readyState !== WebSocket.OPEN
+      ) {
+        capture.stop();
+        if (captureCtx && captureCtx.state !== "closed") {
+          void captureCtx.close().catch(() => {});
+        }
+        return;
+      }
+
+      if (
+        latestRoom.mode === "dialogue" &&
+        latestRoom.floorHolderId &&
+        latestRoom.floorHolderId !== selfIdRef.current
+      ) {
+        capture.stop();
+        if (captureCtx && captureCtx.state !== "closed") {
+          void captureCtx.close().catch(() => {});
+        }
+        setErrorMsg(
+          `${latestRoom.floorHolderName ?? "Another person"} is speaking right now.`
+        );
+        return;
+      }
+
+      if (latestRoom.mode === "dialogue") {
+        latestWs.send(JSON.stringify({ type: "floor:claim" }));
+        claimedFloorRef.current = true;
+      }
+
       captureRef.current = capture;
+      isCapturingMicRef.current = true;
       setIsCapturingMic(true);
-      void listAudioInputDevices().then(setAudioInputs);
+      refreshAudioInputs();
       if (canvasRef.current) {
-        drawWaveform();
+        startWaveformLoop();
       }
     } catch (err) {
-      if (currentRoom.mode === "dialogue") {
+      if (captureCtx && captureCtx.state !== "closed") {
+        void captureCtx.close().catch(() => {});
+      }
+      if (
+        claimedFloorRef.current &&
+        wsRef.current === ws &&
+        ws.readyState === WebSocket.OPEN
+      ) {
+        claimedFloorRef.current = false;
         ws.send(JSON.stringify({ type: "floor:release" }));
       }
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Could not access microphone for group room."
-      );
+      if (isMountedRef.current && attemptId === captureAttemptIdRef.current) {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Could not access microphone for group room."
+        );
+      }
+    } finally {
+      isStartingMicRef.current = false;
     }
   };
 
@@ -467,16 +921,17 @@ export function GroupRoomView({
     role: ParticipantRole;
     lang: LangCode;
     isHost: boolean;
+    hostToken?: string;
   }) => {
     intentionalLeaveRef.current = false;
-    lastRoomParamsRef.current = params;
+    claimedFloorRef.current = false;
+    seenAudioKeysRef.current.clear();
+    const token = params.hostToken ?? (params.isHost ? hostTokenRef.current : "");
+    lastRoomParamsRef.current = { ...params, hostToken: token };
     setErrorMsg(null);
     setSavedNotice(false);
 
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
+    closeRoomSocket();
 
     const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const query = new URLSearchParams({
@@ -486,6 +941,9 @@ export function GroupRoomView({
       lang: params.lang,
       host: params.isHost ? "1" : "0",
     });
+    if (token) {
+      query.set("hostToken", token);
+    }
 
     const ws = new WebSocket(
       `${wsProtocol}//${window.location.host}/api/room-ws?${query.toString()}`
@@ -493,35 +951,43 @@ export function GroupRoomView({
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (wsRef.current !== ws || !isMountedRef.current) return;
       setWsConnected(true);
       setErrorMsg(null);
-      if (pingIntervalRef.current !== null) {
-        window.clearInterval(pingIntervalRef.current);
-      }
+      clearPingInterval();
       pingIntervalRef.current = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping" }));
         }
       }, 20000);
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws || !isMountedRef.current) return;
       try {
         const msg = JSON.parse(event.data as string) as {
           type?: string;
           selfId?: string;
-          room?: RoomSnapshot;
-          message?: RoomMessage;
+          room?: RoomMetaSnapshot;
+          message?: RoomMessage | string;
           audioByLang?: Record<string, string>;
+          messageId?: string;
+          targetLang?: LangCode;
+          audioBase64?: string;
+          mimeType?: string;
           speakerName?: string;
           sourceLang?: LangCode;
           error?: string;
         };
 
         if (msg.type === "room:init" && msg.room && msg.selfId) {
+          const fullRoom: RoomSnapshot = {
+            ...msg.room,
+            messages: msg.room.messages ?? [],
+          };
           setSelfId(msg.selfId);
-          setRoom(msg.room);
-          const me = msg.room.participants.find((p) => p.id === msg.selfId);
+          setRoom(fullRoom);
+          const me = fullRoom.participants.find((p) => p.id === msg.selfId);
           if (me) {
             setMyRole(me.role);
             setMyLanguage(me.language);
@@ -533,47 +999,93 @@ export function GroupRoomView({
             }
           }
         } else if (msg.type === "room:state" && msg.room) {
-          setRoom(msg.room);
+          const incomingRoom = msg.room;
+          if (incomingRoom.floorHolderId !== selfIdRef.current) {
+            claimedFloorRef.current = false;
+          }
+          setRoom((prev) => ({
+            ...incomingRoom,
+            messages: incomingRoom.messages ?? prev?.messages ?? [],
+          }));
           if (
-            msg.room.mode === "dialogue" &&
+            incomingRoom.mode === "dialogue" &&
             isCapturingMicRef.current &&
-            msg.room.floorHolderId &&
-            msg.room.floorHolderId !== selfIdRef.current
+            incomingRoom.floorHolderId &&
+            incomingRoom.floorHolderId !== selfIdRef.current
           ) {
-            stopMicCapture(false);
+            stopMicCapture(false, { skipFloorRelease: true });
           }
         } else if (msg.type === "room:translating") {
+          const langName = LANGUAGES[msg.sourceLang ?? "km"]?.name ?? "Speaker";
           setTranslatingNotice(
-            `Translating ${msg.speakerName ?? "speaker"} (${LANGUAGES[msg.sourceLang ?? "km"].name})...`
+            `Translating ${msg.speakerName ?? "speaker"} (${langName})...`
           );
         } else if (msg.type === "room:translating_done") {
           setTranslatingNotice(null);
-        } else if (msg.type === "room:message" && msg.message) {
+        } else if (
+          msg.type === "room:message" &&
+          msg.message &&
+          typeof msg.message === "object"
+        ) {
           setTranslatingNotice(null);
           const incoming = msg.message;
+          const metaRoom = msg.room;
           setRoom((prev) => {
-            if (msg.room) return msg.room;
-            if (!prev) return prev;
+            if (!prev && !metaRoom) return prev;
+            const baseMessages = metaRoom?.messages ?? prev?.messages ?? [];
+            const mergedMessages = mergeRoomMessages(baseMessages, incoming);
+            if (metaRoom) {
+              return {
+                ...metaRoom,
+                messages: mergedMessages,
+              };
+            }
             return {
-              ...prev,
-              messages: mergeRoomMessages(prev.messages, incoming),
+              ...prev!,
+              messages: mergedMessages,
             };
           });
 
           const myLang = myLanguageRef.current;
           if (
+            !isOutputMutedRef.current &&
             incoming.speakerId !== selfIdRef.current &&
             incoming.sourceLang !== myLang &&
             msg.audioByLang?.[myLang]
           ) {
-            enqueueAudio(msg.audioByLang[myLang]);
+            enqueueAudio(
+              { audioBase64: msg.audioByLang[myLang] },
+              `${incoming.id}:${myLang}`
+            );
+          }
+        } else if (msg.type === "room:audio") {
+          if (
+            !isOutputMutedRef.current &&
+            msg.targetLang === myLanguageRef.current &&
+            msg.audioBase64
+          ) {
+            enqueueAudio(
+              { audioBase64: msg.audioBase64, mimeType: msg.mimeType },
+              msg.messageId && msg.targetLang
+                ? `${msg.messageId}:${msg.targetLang}`
+                : undefined
+            );
           }
         } else if (msg.type === "room:error") {
-          setErrorMsg(
-            (msg as unknown as { message?: string }).message ??
-              "Room action failed."
-          );
+          const errText =
+            typeof msg.message === "string"
+              ? msg.message
+              : msg.error ?? "Room action failed.";
+          setErrorMsg(errText);
           setTranslatingNotice(null);
+          if (
+            roomRef.current?.mode === "dialogue" &&
+            isCapturingMicRef.current &&
+            roomRef.current.floorHolderId !== selfIdRef.current
+          ) {
+            claimedFloorRef.current = false;
+            stopMicCapture(false, { skipFloorRelease: true });
+          }
         }
       } catch {
         // Ignore malformed packets
@@ -581,33 +1093,39 @@ export function GroupRoomView({
     };
 
     ws.onerror = () => {
+      if (wsRef.current !== ws || !isMountedRef.current) return;
       setWsConnected(false);
       setErrorMsg("Room connection interrupted. Tap Reconnect below to rejoin.");
     };
 
     ws.onclose = () => {
+      if (wsRef.current !== ws || !isMountedRef.current) return;
+      clearPingInterval();
+      claimedFloorRef.current = false;
       setWsConnected(false);
-      if (pingIntervalRef.current !== null) {
-        window.clearInterval(pingIntervalRef.current);
-        pingIntervalRef.current = null;
-      }
       if (!intentionalLeaveRef.current) {
-        stopMicCapture(false);
+        stopMicCapture(false, { skipFloorRelease: true });
       }
     };
   };
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       intentionalLeaveRef.current = true;
-      stopAllRoomAudio();
-      stopMicCapture(false);
-      if (pingIntervalRef.current !== null) {
-        window.clearInterval(pingIntervalRef.current);
+      roomRequestAbortRef.current?.abort();
+      roomRequestAbortRef.current = null;
+      if (copyTimeoutRef.current !== null) {
+        window.clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = null;
       }
-      wsRef.current?.close();
+      stopAllRoomAudio();
+      stopMicCapture(false, { isUnmounting: true });
+      closeRoomSocket();
+      onRoomFieldChangeRef.current?.(null);
     };
-  }, []);
+  }, [closeRoomSocket, stopAllRoomAudio, stopMicCapture]);
 
   const handleToggleDialogueLang = (code: LangCode) => {
     const isSelected = createDialogueLangs.includes(code);
@@ -627,6 +1145,11 @@ export function GroupRoomView({
   };
 
   const handleCreateRoom = async () => {
+    unlockSharedAudioPlayback();
+    roomRequestAbortRef.current?.abort();
+    const controller = new AbortController();
+    roomRequestAbortRef.current = controller;
+
     setErrorMsg(null);
     setIsBusy(true);
     try {
@@ -644,6 +1167,7 @@ export function GroupRoomView({
       const res = await fetch("/api/rooms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           mode: createMode,
           pairId: effectivePairId,
@@ -654,24 +1178,40 @@ export function GroupRoomView({
       });
       const data = (await res.json()) as {
         roomCode?: string;
+        hostToken?: string;
         room?: RoomSnapshot;
         error?: string;
       };
+      if (controller.signal.aborted || !isMountedRef.current) return;
       if (!res.ok || !data.roomCode) {
         throw new Error(data.error ?? "Could not create room.");
       }
 
+      hostTokenRef.current = data.hostToken ?? "";
       connectToRoom({
         roomCode: data.roomCode,
         name: hostName.trim() || "Main Speaker",
         role: "speaker",
         lang: effectiveHostLang,
         isHost: true,
+        hostToken: hostTokenRef.current,
       });
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        !isMountedRef.current ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setErrorMsg(err instanceof Error ? err.message : "Failed to create room.");
     } finally {
-      setIsBusy(false);
+      if (roomRequestAbortRef.current === controller) {
+        roomRequestAbortRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsBusy(false);
+      }
     }
   };
 
@@ -681,14 +1221,23 @@ export function GroupRoomView({
       setErrorMsg("Enter a valid Room Code (for example, MK-48A2).");
       return;
     }
+
+    unlockSharedAudioPlayback();
+    roomRequestAbortRef.current?.abort();
+    const controller = new AbortController();
+    roomRequestAbortRef.current = controller;
+
     setErrorMsg(null);
     setIsBusy(true);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(cleanCode)}`);
+      const res = await fetch(`/api/rooms/${encodeURIComponent(cleanCode)}`, {
+        signal: controller.signal,
+      });
       const data = (await res.json()) as {
-        room?: RoomSnapshot;
+        room?: RoomPublicInfo;
         error?: string;
       };
+      if (controller.signal.aborted || !isMountedRef.current) return;
       if (!res.ok || !data.room) {
         throw new Error(data.error ?? `Room "${cleanCode}" was not found.`);
       }
@@ -712,27 +1261,45 @@ export function GroupRoomView({
         }
       }
 
+      hostTokenRef.current = "";
       connectToRoom({
         roomCode: targetRoom.roomCode,
         name: joinName.trim() || "Guest",
         role: targetRoom.mode === "broadcast" ? "listener" : "speaker",
         lang: chosenLang,
         isHost: false,
+        hostToken: "",
       });
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        !isMountedRef.current ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setErrorMsg(err instanceof Error ? err.message : "Failed to join room.");
     } finally {
-      setIsBusy(false);
+      if (roomRequestAbortRef.current === controller) {
+        roomRequestAbortRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsBusy(false);
+      }
     }
   };
 
   const handleLeaveRoom = () => {
     intentionalLeaveRef.current = true;
+    roomRequestAbortRef.current?.abort();
+    roomRequestAbortRef.current = null;
     lastRoomParamsRef.current = null;
+    hostTokenRef.current = "";
+    claimedFloorRef.current = false;
+    seenAudioKeysRef.current.clear();
     stopAllRoomAudio();
     stopMicCapture(false);
-    wsRef.current?.close();
-    wsRef.current = null;
+    closeRoomSocket();
     setRoom(null);
     setSelfId(null);
     setWsConnected(false);
@@ -741,6 +1308,7 @@ export function GroupRoomView({
 
   const handleReconnect = () => {
     if (lastRoomParamsRef.current) {
+      unlockSharedAudioPlayback();
       connectToRoom(lastRoomParamsRef.current);
     }
   };
@@ -757,8 +1325,7 @@ export function GroupRoomView({
     }
   };
 
-  const handleSendQuickText = () => {
-    const trimmed = quickText.trim();
+  const handleSendQuickText = useCallback((trimmed: string) => {
     if (!trimmed || wsRef.current?.readyState !== WebSocket.OPEN) return;
     wsRef.current.send(
       JSON.stringify({
@@ -767,17 +1334,17 @@ export function GroupRoomView({
         voiceName: "Kore",
       })
     );
-    setQuickText("");
-  };
+  }, []);
 
   const handleToggleMute = () => {
-    setIsOutputMuted((prev) => {
-      const next = !prev;
-      if (next) {
-        stopAllRoomAudio();
-      }
-      return next;
-    });
+    const next = !isOutputMutedRef.current;
+    isOutputMutedRef.current = next;
+    setIsOutputMuted(next);
+    if (next) {
+      stopAllRoomAudio();
+    } else {
+      unlockSharedAudioPlayback();
+    }
   };
 
   const handleCopyInviteLink = async () => {
@@ -785,8 +1352,17 @@ export function GroupRoomView({
     const shareUrl = `${window.location.origin}/?room=${room.roomCode}`;
     try {
       await navigator.clipboard.writeText(shareUrl);
+      if (!isMountedRef.current) return;
       setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
+      if (copyTimeoutRef.current !== null) {
+        window.clearTimeout(copyTimeoutRef.current);
+      }
+      copyTimeoutRef.current = window.setTimeout(() => {
+        copyTimeoutRef.current = null;
+        if (isMountedRef.current) {
+          setCopiedLink(false);
+        }
+      }, 2000);
     } catch {
       // Fallback ignored
     }
@@ -795,24 +1371,24 @@ export function GroupRoomView({
   const handleSaveRoomTranscript = () => {
     if (!room || room.messages.length === 0) return;
     const [a, b] = getDialogueLanguages(room.pairId);
-    const segments = room.messages.map((m) => {
-      const allTranslations = Object.values(m.translations);
+    const segments = room.messages.map((msgItem) => {
+      const allTranslations = Object.values(msgItem.translations);
       const primary =
-        m.translations[myLanguage] ??
+        msgItem.translations[myLanguage] ??
         allTranslations[0];
       const combinedText =
         allTranslations.length > 1
           ? allTranslations
               .map((tr) => `[${LANGUAGES[tr.targetLang].name}] ${tr.translatedText}`)
               .join(" | ")
-          : primary?.translatedText ?? m.sourceText;
+          : primary?.translatedText ?? msgItem.sourceText;
 
       return {
-        id: m.id,
-        offsetSeconds: m.offsetSeconds,
-        sourceLang: m.sourceLang,
-        targetLang: primary?.targetLang ?? (m.sourceLang === a ? b : a),
-        sourceText: `${m.speakerName}: ${m.sourceText}`,
+        id: msgItem.id,
+        offsetSeconds: msgItem.offsetSeconds,
+        sourceLang: msgItem.sourceLang,
+        targetLang: primary?.targetLang ?? (msgItem.sourceLang === a ? b : a),
+        sourceText: `${msgItem.speakerName}: ${msgItem.sourceText}`,
         translatedText: combinedText,
         phoneticGuide: primary?.phoneticGuide,
       };
@@ -975,7 +1551,7 @@ export function GroupRoomView({
             </div>
 
             <div className="mt-6 pt-2">
-              <motion.button
+              <m.button
                 type="button"
                 whileTap={{ scale: 0.98 }}
                 disabled={isBusy}
@@ -983,7 +1559,7 @@ export function GroupRoomView({
                 className="inline-flex min-h-[58px] w-full items-center justify-center gap-2 rounded-2xl bg-[#181613] px-6 py-3.5 text-lg font-semibold text-white shadow-sm transition-colors hover:bg-[#2F2B25] disabled:opacity-60"
               >
                 {isBusy ? "Joining..." : "Join Room"}
-              </motion.button>
+              </m.button>
             </div>
           </section>
 
@@ -1209,7 +1785,7 @@ export function GroupRoomView({
             </div>
 
             <div className="mt-6 pt-2">
-              <motion.button
+              <m.button
                 type="button"
                 whileTap={{ scale: 0.98 }}
                 disabled={isBusy}
@@ -1224,7 +1800,7 @@ export function GroupRoomView({
                 ) : (
                   "Start New Room"
                 )}
-              </motion.button>
+              </m.button>
             </div>
           </section>
         </div>
@@ -1400,7 +1976,7 @@ export function GroupRoomView({
                 {canSpeak && (
                   <>
                     {!isCapturingMic ? (
-                      <motion.button
+                      <m.button
                         type="button"
                         whileTap={{ scale: 0.98 }}
                         disabled={floorTakenByOther || !wsConnected}
@@ -1413,36 +1989,25 @@ export function GroupRoomView({
                             ? "Start Speaking"
                             : "Tap to Speak"}
                         </span>
-                      </motion.button>
+                      </m.button>
                     ) : (
                       <>
-                        <motion.button
+                        <m.button
                           type="button"
                           whileTap={{ scale: 0.98 }}
                           disabled={!hasBufferedSpeech}
                           onClick={() => {
                             const sent = sendTurnToRoom(true);
-                            if (sent && room.mode === "dialogue") {
-                              if (rafRef.current !== null) {
-                                cancelAnimationFrame(rafRef.current);
-                                rafRef.current = null;
-                              }
-                              captureRef.current?.stop();
-                              captureRef.current = null;
-                              preRollRef.current = [];
-                              turnChunksRef.current = [];
-                              speechActiveRef.current = false;
-                              setHasBufferedSpeech(false);
-                              setIsCapturingMic(false);
-                              drawIdleRoomWaveform();
+                            if (room.mode === "dialogue") {
+                              stopMicCapture(false, { skipFloorRelease: sent });
                             }
                           }}
                           className="inline-flex min-h-[56px] items-center gap-2 rounded-2xl bg-[#0D5C4B] px-5 py-3.5 text-base font-semibold text-white whitespace-nowrap hover:bg-[#094538] disabled:opacity-45"
                         >
                           <Send className="h-4 w-4" aria-hidden="true" />
                           <span>Send Now</span>
-                        </motion.button>
-                        <motion.button
+                        </m.button>
+                        <m.button
                           type="button"
                           whileTap={{ scale: 0.98 }}
                           onClick={() => stopMicCapture(true)}
@@ -1450,7 +2015,7 @@ export function GroupRoomView({
                         >
                           <Square className="h-4 w-4 fill-current" aria-hidden="true" />
                           <span>Stop Mic</span>
-                        </motion.button>
+                        </m.button>
                       </>
                     )}
                   </>
@@ -1548,7 +2113,7 @@ export function GroupRoomView({
             {canSpeak && (
               <AnimatePresence initial={false}>
                 {showRoomSettings && (
-                  <motion.div
+                  <m.div
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: "auto" }}
                     exit={{ opacity: 0, height: 0 }}
@@ -1634,36 +2199,17 @@ export function GroupRoomView({
                         </div>
                       </div>
                     </div>
-                  </motion.div>
+                  </m.div>
                 )}
               </AnimatePresence>
             )}
 
             {canSpeak && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSendQuickText();
-                }}
-                className="mt-4 flex flex-col gap-2.5 border-t border-[#181613]/[0.07] pt-4 sm:flex-row sm:items-center"
-              >
-                <input
-                  type="text"
-                  disabled={floorTakenByOther || !wsConnected}
-                  aria-label="Send typed message to room"
-                  value={quickText}
-                  onChange={(e) => setQuickText(e.target.value)}
-                  placeholder={`Type a ${LANGUAGES[myLanguage].name} message...`}
-                  className="min-h-[48px] flex-1 rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2.5 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none disabled:opacity-50"
-                />
-                <button
-                  type="submit"
-                  disabled={!quickText.trim() || !wsConnected || floorTakenByOther}
-                  className="min-h-[48px] rounded-2xl border border-[#181613]/12 bg-white px-6 py-2.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
-                >
-                  Send Text
-                </button>
-              </form>
+              <RoomQuickTextComposer
+                disabled={floorTakenByOther || !wsConnected}
+                myLanguageName={LANGUAGES[myLanguage].name}
+                onSend={handleSendQuickText}
+              />
             )}
           </section>
 
@@ -1698,134 +2244,16 @@ export function GroupRoomView({
                   </p>
                 </div>
               ) : (
-                room.messages.map((m) => {
-                  const translationList = Object.values(m.translations);
-                  const myTranslation = m.translations[myLanguage];
-                  const fallbackTranslation = translationList[0];
-                  const activeTranslation = myTranslation ?? fallbackTranslation;
-                  const showAllTranslations =
-                    (m.speakerId === selfId ||
-                      (myRole === "speaker" && room.mode === "broadcast")) &&
-                    translationList.length > 0;
-                  const showTranslationCard =
-                    m.sourceLang !== myLanguage && Boolean(activeTranslation);
-                  const sourceTheme = LANGUAGE_THEME[m.sourceLang];
-
-                  return (
-                    <motion.div
-                      key={m.id}
-                      initial={{ opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.2 }}
-                      className="space-y-3 p-6"
-                    >
-                      <div className="flex flex-wrap items-center gap-2 text-sm text-[#635D54]">
-                        <span className="font-mono tabular-nums">
-                          {formatClock(m.offsetSeconds)}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-semibold text-[#181613]">
-                          {m.speakerName}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className="inline-flex items-center gap-1.5 font-semibold"
-                          style={{ color: sourceTheme.ink }}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className="h-2 w-2 shrink-0 rounded-full"
-                            style={{ backgroundColor: sourceTheme.field }}
-                          />
-                          <span>{LANGUAGES[m.sourceLang].name}</span>
-                        </span>
-                      </div>
-                      <p
-                        lang={m.sourceLang}
-                        className="break-words text-lg leading-[1.5] text-[#3A3731]"
-                      >
-                        {m.sourceText}
-                      </p>
-                      {showAllTranslations ? (
-                        <div className="space-y-2.5 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] p-4">
-                          {translationList.map((tr) => {
-                            const trTheme = LANGUAGE_THEME[tr.targetLang];
-                            return (
-                              <div
-                                key={tr.targetLang}
-                                className="space-y-0.5 break-words"
-                              >
-                                <div
-                                  className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
-                                  style={{ color: trTheme.ink }}
-                                >
-                                  <span
-                                    aria-hidden="true"
-                                    className="h-2 w-2 shrink-0 rounded-full"
-                                    style={{ backgroundColor: trTheme.field }}
-                                  />
-                                  <span>{LANGUAGES[tr.targetLang].name}</span>
-                                </div>
-                                <p
-                                  lang={tr.targetLang}
-                                  className="break-words text-xl font-semibold leading-[1.5] text-[#181613]"
-                                >
-                                  {tr.translatedText}
-                                </p>
-                                {tr.phoneticGuide && (
-                                  <p className="break-words text-sm text-[#524E46]">
-                                    {tr.phoneticGuide}
-                                  </p>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : showTranslationCard && activeTranslation ? (
-                        <div
-                          className="rounded-2xl border border-[#181613]/[0.08] p-4"
-                          style={{
-                            backgroundColor:
-                              "color-mix(in oklch, var(--lang-b) 7%, #FAF8F4)",
-                          }}
-                        >
-                          <div
-                            className="mb-1 inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
-                            style={{
-                              color:
-                                LANGUAGE_THEME[activeTranslation.targetLang]
-                                  .ink,
-                            }}
-                          >
-                            <span
-                              aria-hidden="true"
-                              className="h-2 w-2 shrink-0 rounded-full"
-                              style={{
-                                backgroundColor:
-                                  LANGUAGE_THEME[activeTranslation.targetLang]
-                                    .field,
-                              }}
-                            />
-                            <span>
-                              {LANGUAGES[activeTranslation.targetLang].name}
-                            </span>
-                          </div>
-                          <p
-                            lang={activeTranslation.targetLang}
-                            className="break-words text-xl sm:text-2xl font-semibold leading-[1.5] text-[#181613]"
-                          >
-                            {activeTranslation.translatedText}
-                          </p>
-                          {activeTranslation.phoneticGuide && (
-                            <p className="mt-1.5 break-words text-sm text-[#524E46]">
-                              {activeTranslation.phoneticGuide}
-                            </p>
-                          )}
-                        </div>
-                      ) : null}
-                    </motion.div>
-                  );
-                })
+                room.messages.map((msgItem) => (
+                  <RoomMessageItem
+                    key={msgItem.id}
+                    message={msgItem}
+                    selfId={selfId}
+                    myRole={myRole}
+                    myLanguage={myLanguage}
+                    roomMode={room.mode}
+                  />
+                ))
               )}
             </div>
           </section>

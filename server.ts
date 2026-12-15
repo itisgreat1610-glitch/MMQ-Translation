@@ -1,7 +1,9 @@
 import "dotenv/config";
 import http from "node:http";
+import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
@@ -12,11 +14,33 @@ import {
   Type,
   type LiveServerMessage,
 } from "@google/genai";
+import {
+  LANGUAGE_PAIRS,
+  getDefaultPairForHostLang,
+  type LangCode,
+  type PairId,
+} from "./src/utils/languagePairs";
+import {
+  ALL_ROOM_LANGUAGES,
+  normalizeRoomCode,
+  type ParticipantRole,
+  type RoomMessage,
+  type RoomMetaSnapshot,
+  type RoomMode,
+  type RoomPublicInfo,
+  type RoomSnapshot,
+  type RoomTranslationOutput,
+} from "./src/utils/roomProtocol";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT ?? 3000);
+const parsedPort = Number.parseInt(process.env.PORT ?? "", 10);
+const PORT =
+  Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+    ? parsedPort
+    : 3000;
+
 const IS_PROD =
   process.env.NODE_ENV === "production" ||
   path.basename(__filename) === "server.js";
@@ -24,42 +48,56 @@ const IS_PROD =
 const API_KEY_MISSING_MSG =
   "GEMINI_API_KEY is not configured yet. Add your Gemini API key in your host Environment settings (or .env locally) and restart the server.";
 
-function hasConfiguredApiKey(): boolean {
-  const key = process.env.GEMINI_API_KEY?.trim() ?? "";
-  return key.length > 0 && key !== "MY_GEMINI_API_KEY";
-}
-
 const USER_AGENT_HEADERS = {
   "User-Agent": "aistudio-build",
 };
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: USER_AGENT_HEADERS,
-  },
-});
+function getConfiguredApiKey(): string {
+  return process.env.GEMINI_API_KEY?.trim() ?? "";
+}
 
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: {
-    headers: USER_AGENT_HEADERS,
-  },
-});
+function hasConfiguredApiKey(): boolean {
+  const key = getConfiguredApiKey();
+  return key.length > 0 && key !== "MY_GEMINI_API_KEY";
+}
 
-const ttsAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: {
-    headers: USER_AGENT_HEADERS,
-  },
-});
+let cachedAiClient: { key: string; client: GoogleGenAI } | null = null;
+let cachedBetaAiClient: { key: string; client: GoogleGenAI } | null = null;
 
-type LangCode = "km" | "vi" | "en" | "zh";
-type PairId = "km-vi" | "km-en" | "km-zh" | "zh-en";
-type RoomMode = "broadcast" | "dialogue";
-type ParticipantRole = "speaker" | "listener";
+function getAiClient(): GoogleGenAI {
+  const key = getConfiguredApiKey();
+  if (!cachedAiClient || cachedAiClient.key !== key) {
+    cachedAiClient = {
+      key,
+      client: new GoogleGenAI({
+        apiKey: key,
+        httpOptions: {
+          headers: USER_AGENT_HEADERS,
+        },
+      }),
+    };
+  }
+  return cachedAiClient.client;
+}
+
+function getBetaAiClient(): GoogleGenAI {
+  const key = getConfiguredApiKey();
+  if (!cachedBetaAiClient || cachedBetaAiClient.key !== key) {
+    cachedBetaAiClient = {
+      key,
+      client: new GoogleGenAI({
+        apiKey: key,
+        apiVersion: "v1beta",
+        httpOptions: {
+          headers: USER_AGENT_HEADERS,
+        },
+      }),
+    };
+  }
+  return cachedBetaAiClient.client;
+}
+
+type LiveSession = Awaited<ReturnType<GoogleGenAI["live"]["connect"]>>;
 
 const LANGUAGE_LABELS: Record<LangCode, string> = {
   km: "Khmer (Cambodian, ភាសាខ្មែរ)",
@@ -75,23 +113,13 @@ const TTS_STYLES: Record<LangCode, string> = {
   en: "Clear, articulate English interpreter voice",
 };
 
-const PAIR_LANGUAGES: Record<PairId, [LangCode, LangCode]> = {
-  "km-vi": ["km", "vi"],
-  "km-en": ["km", "en"],
-  "km-zh": ["km", "zh"],
-  "zh-en": ["zh", "en"],
-};
+const PAIR_LANGUAGES = Object.fromEntries(
+  LANGUAGE_PAIRS.map((p) => [p.id, [p.langA, p.langB] as [LangCode, LangCode]])
+) as Record<PairId, [LangCode, LangCode]>;
 
-const ALLOWED_DIRECTIONS = new Set([
-  "km->vi",
-  "vi->km",
-  "km->en",
-  "en->km",
-  "km->zh",
-  "zh->km",
-  "zh->en",
-  "en->zh",
-]);
+const ALLOWED_DIRECTIONS = new Set<string>(
+  LANGUAGE_PAIRS.flatMap((p) => [`${p.langA}->${p.langB}`, `${p.langB}->${p.langA}`])
+);
 
 const ALLOWED_VOICES = new Set([
   "mirror",
@@ -102,16 +130,65 @@ const ALLOWED_VOICES = new Set([
   "Fenrir",
 ]);
 
-const ALL_ROOM_LANGS: LangCode[] = ["km", "vi", "zh", "en"];
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  "audio/wav",
+  "audio/webm",
+  "audio/ogg",
+  "audio/mp4",
+  "audio/mpeg",
+  "audio/pcm",
+  "audio/x-wav",
+]);
+
+const MAX_AUDIO_BASE64_HTTP = 2_500_000;
+const MAX_AUDIO_BASE64_ROOM = 1_500_000;
+const MAX_LIVE_AUDIO_CHUNK = 48_000;
+const MAX_TTS_TEXT_LENGTH = 4_000;
+
+const WS_AUDIO_BACKPRESSURE_LIMIT = 1_000_000;
+const WS_STALLED_BUFFER_LIMIT = 4_000_000;
+const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+
+const LIVE_CONNECT_TIMEOUT_MS = 12_000;
+const LIVE_SESSION_TTL_MS = 65 * 60 * 1000;
+const LIVE_STABLE_RESET_MS = 60_000;
+const MAX_LIVE_SESSIONS_PER_IP = 4;
+const MAX_LIVE_SESSIONS_GLOBAL = 50;
+
+const MAX_ROOMS = 200;
+const MAX_PARTICIPANTS_PER_ROOM = 30;
+const MAX_BROADCAST_QUEUED_TURNS = 3;
+const FLOOR_LEASE_MS = 45_000;
+const ROOM_TURN_TIMEOUT_MS = 30_000;
+const ROOM_EMPTY_EVICT_MS = 15 * 60 * 1000;
+const ROOM_STALE_EVICT_MS = 3 * 60 * 60 * 1000;
+
+const MAX_TTS_CACHE_ENTRIES = 48;
+const MAX_TTS_CACHE_BYTES = 12 * 1024 * 1024;
+const TTS_CACHE_TTL_MS = 20 * 60 * 1000;
+
+const RATE_LIMIT_MAX_KEYS = 2_000;
+const RATE_LIMIT_ERROR_MSG =
+  "Too many requests. Please pause briefly and try again.";
 
 function isValidLang(val: unknown): val is LangCode {
   return val === "km" || val === "vi" || val === "en" || val === "zh";
 }
 
+function isValidPairId(val: unknown): val is PairId {
+  return val === "km-vi" || val === "km-en" || val === "km-zh" || val === "zh-en";
+}
+
+function isAllowedAudioMimeType(mimeType: unknown): mimeType is string {
+  if (typeof mimeType !== "string") return false;
+  const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return ALLOWED_AUDIO_MIME_TYPES.has(base);
+}
+
 function normalizeRoomLanguages(
   raw: unknown,
   requiredLang: LangCode,
-  fallback: LangCode[] = ALL_ROOM_LANGS
+  fallback: readonly LangCode[] = ALL_ROOM_LANGUAGES
 ): LangCode[] {
   const unique = new Set<LangCode>();
   if (Array.isArray(raw)) {
@@ -128,10 +205,6 @@ function normalizeRoomLanguages(
   return Array.from(unique);
 }
 
-function isValidPairId(val: unknown): val is PairId {
-  return val === "km-vi" || val === "km-en" || val === "km-zh" || val === "zh-en";
-}
-
 function resolveBroadcastPair(hostLang: LangCode, requestedPairId: unknown): PairId {
   if (isValidPairId(requestedPairId)) {
     const [a, b] = PAIR_LANGUAGES[requestedPairId];
@@ -139,135 +212,890 @@ function resolveBroadcastPair(hostLang: LangCode, requestedPairId: unknown): Pai
       return requestedPairId;
     }
   }
-  if (hostLang === "vi") return "km-vi";
-  if (hostLang === "en") return "km-en";
-  if (hostLang === "zh") return "km-zh";
-  return "km-vi";
+  return getDefaultPairForHostLang(hostLang);
 }
 
-function extractErrorMessage(err: unknown): { status: number; message: string } {
-  if (err && typeof err === "object") {
-    const anyErr = err as { status?: number; message?: string };
-    const rawMsg = anyErr.message ?? "Upstream translation service error.";
-    let status =
-      typeof anyErr.status === "number" && anyErr.status >= 400 && anyErr.status < 600
-        ? anyErr.status
-        : 500;
-    if (rawMsg.includes("API_KEY_INVALID") || status === 403) {
-      return {
-        status: 403,
-        message: "API authentication failed. Check GEMINI_API_KEY in Settings > Secrets.",
-      };
-    }
-    if (rawMsg.includes("RESOURCE_EXHAUSTED") || status === 429) {
-      return {
-        status: 429,
-        message: "Rate limit reached. Please retry shortly or upgrade your API quota.",
-      };
-    }
-    if (
-      status === 500 &&
-      (rawMsg.includes("503") || rawMsg.includes("UNAVAILABLE") || rawMsg.includes("overloaded"))
-    ) {
-      status = 503;
-    }
-    return { status, message: rawMsg };
-  }
-  return { status: 500, message: "Unexpected server error." };
+function sanitizeGlossary(raw: unknown, maxLen = 600): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, "")
+    .replace(/[<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
 }
 
-function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(payload));
-  }
+function stripSensitiveDetails(text: string): string {
+  return text
+    .split(/\r?\n/)[0]
+    .replace(/\b(?:https?|wss?):\/\/\S+/gi, "[redacted-url]")
+    .replace(/(?:[?&]|\b)(?:api[_-]?key|x-goog-api-key|key)\s*[:=]\s*[^&\s"'`]+/gi, "[redacted-key]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
 }
 
-function isRetryableError(err: unknown): boolean {
+function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
-  const anyErr = err as { status?: number; message?: string };
-  if (anyErr.status === 503 || anyErr.status === 500 || anyErr.status === 429) {
-    return true;
+  const anyErr = err as { name?: string; code?: string };
+  return anyErr.name === "AbortError" || anyErr.code === "ABORT_ERR";
+}
+
+function extractRawErrorInfo(err: unknown): {
+  status?: number;
+  code?: string;
+  name?: string;
+  rawMessage: string;
+} {
+  if (!err || typeof err !== "object") {
+    return { rawMessage: typeof err === "string" ? err : "" };
   }
-  const msg = anyErr.message ?? "";
-  return (
-    msg.includes("503") ||
-    msg.includes("UNAVAILABLE") ||
-    msg.includes("overloaded") ||
-    msg.includes("RESOURCE_EXHAUSTED")
+  const anyErr = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    name?: unknown;
+    message?: unknown;
+    error?: { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown };
+    cause?: { code?: unknown; message?: unknown };
+  };
+  const nested = anyErr.error;
+  const rawStatus =
+    typeof anyErr.status === "number"
+      ? anyErr.status
+      : typeof anyErr.statusCode === "number"
+        ? anyErr.statusCode
+        : typeof nested?.status === "number"
+          ? nested.status
+          : typeof nested?.statusCode === "number"
+            ? nested.statusCode
+            : undefined;
+  const code =
+    typeof anyErr.code === "string"
+      ? anyErr.code
+      : typeof nested?.code === "string"
+        ? nested.code
+        : typeof anyErr.cause?.code === "string"
+          ? anyErr.cause.code
+          : undefined;
+  const name = typeof anyErr.name === "string" ? anyErr.name : undefined;
+  const rawMessage =
+    typeof nested?.message === "string" && nested.message.trim().length > 0
+      ? nested.message
+      : typeof anyErr.message === "string" && anyErr.message.trim().length > 0
+        ? anyErr.message
+        : typeof anyErr.cause?.message === "string"
+          ? anyErr.cause.message
+          : "";
+  return { status: rawStatus, code, name, rawMessage };
+}
+
+function logUpstreamError(context: string, err: unknown): void {
+  const info = extractRawErrorInfo(err);
+  const safeMsg = stripSensitiveDetails(info.rawMessage || "Unknown error");
+  console.error(
+    JSON.stringify({
+      level: "error",
+      context,
+      status: info.status ?? null,
+      code: info.code ?? null,
+      message: safeMsg,
+    })
   );
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+function extractErrorMessage(err: unknown): { status: number; message: string } {
+  if (isAbortError(err)) {
+    return { status: 499, message: "Request was cancelled." };
+  }
+
+  const { status: rawStatus, code, name, rawMessage } = extractRawErrorInfo(err);
+  const sanitized = stripSensitiveDetails(rawMessage);
+  const lower = rawMessage.toLowerCase();
+
+  let status =
+    typeof rawStatus === "number" && rawStatus >= 400 && rawStatus < 600
+      ? rawStatus
+      : 500;
+
+  if (
+    rawMessage.includes("API_KEY_INVALID") ||
+    status === 401 ||
+    status === 403
+  ) {
+    return {
+      status: 403,
+      message: "API authentication failed. Check GEMINI_API_KEY in Settings > Secrets.",
+    };
+  }
+
+  if (rawMessage.includes("RESOURCE_EXHAUSTED") || status === 429) {
+    return {
+      status: 429,
+      message: "Rate limit reached. Please retry shortly or upgrade your API quota.",
+    };
+  }
+
+  if (
+    status === 504 ||
+    status === 408 ||
+    name === "TimeoutError" ||
+    code === "ETIMEDOUT" ||
+    code === "UND_ERR_HEADERS_TIMEOUT" ||
+    code === "UND_ERR_BODY_TIMEOUT" ||
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    lower.includes("timed out") ||
+    lower.includes("timeout")
+  ) {
+    return {
+      status: 504,
+      message: "Translation service timed out. Please try again.",
+    };
+  }
+
+  if (
+    status === 503 ||
+    rawMessage.includes("503") ||
+    rawMessage.includes("UNAVAILABLE") ||
+    lower.includes("overloaded")
+  ) {
+    return {
+      status: 503,
+      message: "Translation service is temporarily overloaded. Please retry shortly.",
+    };
+  }
+
+  if (
+    code === "ECONNRESET" ||
+    code === "ECONNREFUSED" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN" ||
+    code === "EPIPE" ||
+    code === "UND_ERR_SOCKET" ||
+    lower.includes("fetch failed") ||
+    lower.includes("socket hang up")
+  ) {
+    return {
+      status: 502,
+      message: "Upstream translation service is temporarily unreachable. Please retry.",
+    };
+  }
+
+  if (status === 502) {
+    if (sanitized && !sanitized.startsWith("{") && !sanitized.includes("[redacted")) {
+      return { status: 502, message: sanitized };
+    }
+    return {
+      status: 502,
+      message: "Upstream translation service returned an invalid response. Please retry.",
+    };
+  }
+
+  if (status >= 400 && status < 500) {
+    if (sanitized && !sanitized.startsWith("{") && !sanitized.includes("[redacted")) {
+      return { status, message: sanitized };
+    }
+    return { status, message: "Translation request could not be processed." };
+  }
+
+  return {
+    status: 500,
+    message: "Upstream translation service error. Please retry.",
+  };
+}
+
+// ============================================================
+// Bounded Sliding-Window Rate Limiter
+// ============================================================
+
+class SlidingWindowRateLimiter {
+  private readonly hits = new Map<string, number[]>();
+  private readonly windowMs: number;
+  private readonly maxRequests: number;
+
+  constructor(maxRequests: number, windowMs = 60_000) {
+    this.maxRequests = maxRequests;
+    this.windowMs = windowMs;
+  }
+
+  check(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
+    const cutoff = now - this.windowMs;
+    const existing = this.hits.get(key);
+    const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+
+    if (recent.length >= this.maxRequests) {
+      this.hits.delete(key);
+      this.hits.set(key, recent);
+      const oldestInWindow = recent[0] ?? now;
+      const retryAfterMs = Math.max(1_000, oldestInWindow + this.windowMs - now);
+      return { allowed: false, retryAfterSec: Math.ceil(retryAfterMs / 1_000) };
+    }
+
+    recent.push(now);
+    if (this.hits.has(key)) {
+      this.hits.delete(key);
+    } else if (this.hits.size >= RATE_LIMIT_MAX_KEYS) {
+      const oldestKey = this.hits.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.hits.delete(oldestKey);
+      }
+    }
+    this.hits.set(key, recent);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  prune(now = Date.now()): void {
+    const cutoff = now - this.windowMs;
+    for (const [key, timestamps] of this.hits.entries()) {
+      const recent = timestamps.filter((ts) => ts > cutoff);
+      if (recent.length === 0) {
+        this.hits.delete(key);
+      } else {
+        this.hits.set(key, recent);
+      }
+    }
+  }
+}
+
+function normalizeIp(raw: string | undefined): string {
+  if (!raw) return "unknown";
+  return raw.startsWith("::ffff:") ? raw.slice(7) : raw;
+}
+
+function getRequestIp(req: express.Request): string {
+  return normalizeIp(req.ip || req.socket.remoteAddress);
+}
+
+function getUpgradeClientIp(req: http.IncomingMessage): string {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim().length > 0) {
+    const parts = xff
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return normalizeIp(parts[parts.length - 1]);
+    }
+  }
+  return normalizeIp(req.socket.remoteAddress);
+}
+
+function createRateLimitMiddleware(limiter: SlidingWindowRateLimiter): express.RequestHandler {
+  return (req, res, next) => {
+    const ip = getRequestIp(req);
+    const result = limiter.check(ip);
+    if (!result.allowed) {
+      res.setHeader("Retry-After", String(result.retryAfterSec));
+      res.status(429).json({ error: RATE_LIMIT_ERROR_MSG });
+      return;
+    }
+    next();
+  };
+}
+
+// ============================================================
+// Native Compression Helpers (Pre-compressed & Dynamic zlib)
+// ============================================================
+
+type SupportedEncoding = "br" | "gzip";
+
+function parseAcceptedEncodings(headerValue: string | string[] | undefined): SupportedEncoding[] {
+  if (!headerValue) return [];
+  const raw = Array.isArray(headerValue) ? headerValue.join(",") : headerValue;
+  const qByEncoding: Partial<Record<SupportedEncoding, number>> = {};
+
+  for (const part of raw.split(",")) {
+    const [rawName, ...params] = part.trim().toLowerCase().split(";");
+    const name = rawName.trim();
+    if (name !== "br" && name !== "gzip") continue;
+
+    let q = 1;
+    for (const param of params) {
+      const [k, v] = param.trim().split("=");
+      if (k === "q" && v !== undefined) {
+        const parsed = Number.parseFloat(v);
+        if (Number.isFinite(parsed)) {
+          q = parsed;
+        }
+      }
+    }
+    if (q > 0) {
+      qByEncoding[name] = Math.max(qByEncoding[name] ?? 0, q);
+    } else if (qByEncoding[name] === undefined) {
+      qByEncoding[name] = 0;
+    }
+  }
+
+  const ordered: SupportedEncoding[] = [];
+  if ((qByEncoding.br ?? 0) > 0) ordered.push("br");
+  if ((qByEncoding.gzip ?? 0) > 0) ordered.push("gzip");
+  return ordered;
+}
+
+function pickAcceptedEncoding(headerValue: string | string[] | undefined): SupportedEncoding | null {
+  return parseAcceptedEncodings(headerValue)[0] ?? null;
+}
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+function compressBufferAsync(
+  buf: Buffer,
+  encoding: SupportedEncoding
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    if (encoding === "br") {
+      const quality = buf.byteLength > 64 * 1024 ? 2 : 4;
+      zlib.brotliCompress(
+        buf,
+        {
+          params: {
+            [zlib.constants.BROTLI_PARAM_QUALITY]: quality,
+            [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+          },
+        },
+        (err, result) => {
+          if (err) reject(err);
+          else resolve(result);
+        }
+      );
+      return;
+    }
+    zlib.gzip(buf, { level: 6 }, (err, result) => {
+      if (err) reject(err);
+      else resolve(result);
+    });
+  });
+}
+
+function dynamicCompressionMiddleware(): express.RequestHandler {
+  return (req, res, next) => {
+    const origSend = res.send.bind(res);
+    let intercepted = false;
+
+    res.send = ((body?: unknown): express.Response => {
+      if (
+        intercepted ||
+        req.method === "HEAD" ||
+        res.statusCode === 204 ||
+        res.statusCode === 304 ||
+        res.getHeader("Content-Encoding") ||
+        (typeof body !== "string" && !Buffer.isBuffer(body))
+      ) {
+        return origSend(body);
+      }
+
+      const encoding = pickAcceptedEncoding(req.headers["accept-encoding"]);
+      if (!encoding) {
+        return origSend(body);
+      }
+
+      const rawContentType = String(res.getHeader("Content-Type") ?? "").toLowerCase();
+      const isJson = rawContentType.includes("application/json");
+      const isHtml =
+        rawContentType.includes("text/html") ||
+        (rawContentType === "" && typeof body === "string");
+
+      if (!isJson && !isHtml) {
+        return origSend(body);
+      }
+
+      const buf = Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8");
+      if (buf.byteLength < 1024) {
+        return origSend(body);
+      }
+
+      intercepted = true;
+      if (isJson && !rawContentType.includes("charset")) {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+      } else if (isHtml && !rawContentType.includes("charset")) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+      }
+
+      void compressBufferAsync(buf, encoding)
+        .then((compressed) => {
+          if (res.writableEnded || res.destroyed || res.headersSent) return;
+          if (compressed.byteLength < buf.byteLength) {
+            res.vary("Accept-Encoding");
+            res.setHeader("Content-Encoding", encoding);
+            res.removeHeader("Content-Length");
+            origSend(compressed);
+          } else {
+            origSend(buf);
+          }
+        })
+        .catch(() => {
+          if (!res.writableEnded && !res.destroyed && !res.headersSent) {
+            origSend(buf);
+          }
+        });
+
+      return res;
+    }) as express.Response["send"];
+
+    next();
+  };
+}
+
+// ============================================================
+// WebSocket Safe Send & Heartbeat Helpers
+// ============================================================
+
+function safeSendEncoded(
+  ws: WebSocket,
+  encoded: string,
+  options?: { isAudio?: boolean }
+): boolean {
+  if (ws.readyState !== WebSocket.OPEN) return false;
+  if (ws.bufferedAmount > WS_STALLED_BUFFER_LIMIT) {
+    try {
+      ws.terminate();
+    } catch {
+      // Ignore terminate errors
+    }
+    return false;
+  }
+  if (options?.isAudio && ws.bufferedAmount > WS_AUDIO_BACKPRESSURE_LIMIT) {
+    return false;
+  }
+  try {
+    ws.send(encoded, (err) => {
+      if (err) {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore terminate errors
+        }
+      }
+    });
+    return true;
+  } catch {
+    try {
+      ws.terminate();
+    } catch {
+      // Ignore terminate errors
+    }
+    return false;
+  }
+}
+
+function sendJson(
+  ws: WebSocket,
+  payload: Record<string, unknown>,
+  options?: { isAudio?: boolean }
+): boolean {
+  if (ws.readyState !== WebSocket.OPEN) return false;
+  if (ws.bufferedAmount > WS_STALLED_BUFFER_LIMIT) {
+    try {
+      ws.terminate();
+    } catch {
+      // Ignore terminate errors
+    }
+    return false;
+  }
+  if (options?.isAudio && ws.bufferedAmount > WS_AUDIO_BACKPRESSURE_LIMIT) {
+    return false;
+  }
+  return safeSendEncoded(ws, JSON.stringify(payload), options);
+}
+
+function attachHeartbeat(ws: WebSocket): { markAlive: () => void; stop: () => void } {
+  let isAlive = true;
+  const markAlive = () => {
+    isAlive = true;
+  };
+  ws.on("pong", markAlive);
+  const timer = setInterval(() => {
+    if (ws.readyState !== WebSocket.OPEN) {
+      clearInterval(timer);
+      return;
+    }
+    if (!isAlive) {
+      clearInterval(timer);
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+      return;
+    }
+    isAlive = false;
+    try {
+      ws.ping();
+    } catch {
+      clearInterval(timer);
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS);
+  timer.unref();
+
+  return {
+    markAlive,
+    stop: () => {
+      clearInterval(timer);
+      ws.off("pong", markAlive);
+    },
+  };
+}
+
+// ============================================================
+// Retry, Abort, and Bounded LRU TTS Cache with Coalescing
+// ============================================================
+
+const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const RETRYABLE_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+function isRetryableError(err: unknown): boolean {
+  if (!err || typeof err !== "object" || isAbortError(err)) return false;
+  const { status, code, rawMessage } = extractRawErrorInfo(err);
+  if (typeof status === "number" && RETRYABLE_STATUSES.has(status)) {
+    return true;
+  }
+  if (code && RETRYABLE_CODES.has(code)) {
+    return true;
+  }
+  const lower = rawMessage.toLowerCase();
+  return (
+    rawMessage.includes("503") ||
+    rawMessage.includes("502") ||
+    rawMessage.includes("504") ||
+    rawMessage.includes("408") ||
+    rawMessage.includes("UNAVAILABLE") ||
+    rawMessage.includes("RESOURCE_EXHAUSTED") ||
+    lower.includes("overloaded") ||
+    lower.includes("econnreset") ||
+    lower.includes("socket hang up") ||
+    lower.includes("fetch failed")
+  );
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ?? Object.assign(new Error("Request aborted"), { name: "AbortError" })
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason ?? Object.assign(new Error("Request aborted"), { name: "AbortError" })
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  options: { maxAttempts?: number; abortSignal?: AbortSignal } = {}
+): Promise<T> {
+  const { maxAttempts = 3, abortSignal } = options;
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (abortSignal?.aborted) {
+      throw (
+        abortSignal.reason ??
+        Object.assign(new Error("Request aborted"), { name: "AbortError" })
+      );
+    }
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (attempt === maxAttempts || !isRetryableError(err)) {
+      if (
+        abortSignal?.aborted ||
+        isAbortError(err) ||
+        attempt === maxAttempts ||
+        !isRetryableError(err)
+      ) {
         throw err;
       }
-      const delayMs = 600 * Math.pow(2, attempt - 1);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      const jitterMs = Math.floor(Math.random() * 250);
+      const delayMs = 400 * Math.pow(2, attempt - 1) + jitterMs;
+      await sleepWithAbort(delayMs, abortSignal);
     }
   }
   throw lastErr;
 }
 
+function createRequestAbortController(res: express.Response): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on("close", onClose);
+  return {
+    controller,
+    cleanup: () => {
+      res.off("close", onClose);
+    },
+  };
+}
+
+interface TtsResult {
+  audioBase64: string;
+  mimeType: string;
+  voiceName: string;
+}
+
+interface TtsCacheEntry extends TtsResult {
+  bytes: number;
+  expiresAt: number;
+}
+
+interface InFlightTtsEntry {
+  promise: Promise<TtsResult>;
+  controller: AbortController;
+  waiters: number;
+}
+
+const ttsCache = new Map<string, TtsCacheEntry>();
+let ttsCacheBytes = 0;
+const inFlightTts = new Map<string, InFlightTtsEntry>();
+
+function getCachedTts(key: string): TtsResult | null {
+  const entry = ttsCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    ttsCache.delete(key);
+    ttsCacheBytes = Math.max(0, ttsCacheBytes - entry.bytes);
+    return null;
+  }
+  // Refresh LRU recency
+  ttsCache.delete(key);
+  ttsCache.set(key, entry);
+  return {
+    audioBase64: entry.audioBase64,
+    mimeType: entry.mimeType,
+    voiceName: entry.voiceName,
+  };
+}
+
+function putCachedTts(key: string, value: TtsResult): void {
+  const bytes = Buffer.byteLength(value.audioBase64, "utf8");
+  if (bytes > MAX_TTS_CACHE_BYTES) return;
+
+  const existing = ttsCache.get(key);
+  if (existing) {
+    ttsCache.delete(key);
+    ttsCacheBytes = Math.max(0, ttsCacheBytes - existing.bytes);
+  }
+
+  while (
+    ttsCache.size >= MAX_TTS_CACHE_ENTRIES ||
+    ttsCacheBytes + bytes > MAX_TTS_CACHE_BYTES
+  ) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = ttsCache.get(oldestKey);
+    ttsCache.delete(oldestKey);
+    if (oldest) {
+      ttsCacheBytes = Math.max(0, ttsCacheBytes - oldest.bytes);
+    }
+  }
+
+  ttsCache.set(key, {
+    ...value,
+    bytes,
+    expiresAt: Date.now() + TTS_CACHE_TTL_MS,
+  });
+  ttsCacheBytes += bytes;
+}
+
+function pruneTtsCache(now = Date.now()): void {
+  for (const [key, entry] of ttsCache.entries()) {
+    if (entry.expiresAt <= now) {
+      ttsCache.delete(key);
+      ttsCacheBytes = Math.max(0, ttsCacheBytes - entry.bytes);
+    }
+  }
+}
+
 async function synthesizeSpeechWav(
   text: string,
   targetLang: LangCode,
-  voiceName: string
-): Promise<{ audioBase64: string; voiceName: string }> {
+  voiceName: string,
+  options: { timeoutMs?: number; maxAttempts?: number; abortSignal?: AbortSignal } = {}
+): Promise<TtsResult> {
+  const { timeoutMs = 10_000, maxAttempts = 3, abortSignal } = options;
   const safeVoice =
     typeof voiceName === "string" && ALLOWED_VOICES.has(voiceName) && voiceName !== "mirror"
       ? voiceName
       : "Kore";
 
-  const response = await withRetry(() =>
-    ttsAi.models.generateContent({
-      model: "gemini-3.8-flash-lite-tts",
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: text.trim().slice(0, 2000),
-              speechMetadata: {
-                style: TTS_STYLES[targetLang] ?? TTS_STYLES.en,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: safeVoice },
-          },
-        },
-      },
-    })
-  );
+  const trimmedText = text.trim().slice(0, 2000);
+  const normalizedText = trimmedText.replace(/\s+/g, " ");
+  const cacheKey = crypto
+    .createHash("sha256")
+    .update(`${targetLang}|${safeVoice}|${normalizedText}`)
+    .digest("hex");
 
-  const base64Audio =
-    response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
-  if (!base64Audio) {
-    throw new Error("Speech model did not return audio.");
+  const cached = getCachedTts(cacheKey);
+  if (cached) {
+    return cached;
   }
 
-  return { audioBase64: base64Audio, voiceName: safeVoice };
+  if (abortSignal?.aborted) {
+    throw (
+      abortSignal.reason ??
+      Object.assign(new Error("Request aborted"), { name: "AbortError" })
+    );
+  }
+
+  let flight = inFlightTts.get(cacheKey);
+  if (!flight) {
+    const sharedController = new AbortController();
+    const promise = withRetry(
+      async () => {
+        const response = await getBetaAiClient().models.generateContent({
+          model: "gemini-3.8-flash-lite-tts",
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text: trimmedText,
+                  speechMetadata: {
+                    style: TTS_STYLES[targetLang] ?? TTS_STYLES.en,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            httpOptions: { timeout: timeoutMs },
+            abortSignal: sharedController.signal,
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: safeVoice },
+              },
+            },
+          },
+        });
+
+        const audioPart = response.candidates?.[0]?.content?.parts?.find(
+          (p) => typeof p.inlineData?.data === "string" && p.inlineData.data.length > 0
+        );
+        const base64Audio = audioPart?.inlineData?.data;
+        if (!base64Audio) {
+          throw Object.assign(new Error("Speech model did not return audio."), {
+            status: 502,
+          });
+        }
+
+        const result: TtsResult = {
+          audioBase64: base64Audio,
+          mimeType: audioPart?.inlineData?.mimeType || "audio/wav",
+          voiceName: safeVoice,
+        };
+        putCachedTts(cacheKey, result);
+        return result;
+      },
+      { maxAttempts, abortSignal: sharedController.signal }
+    ).finally(() => {
+      if (inFlightTts.get(cacheKey)?.promise === promise) {
+        inFlightTts.delete(cacheKey);
+      }
+    });
+
+    // Prevent unhandled rejection when all waiters abort before rejection settles
+    promise.catch(() => {});
+
+    flight = {
+      promise,
+      controller: sharedController,
+      waiters: 0,
+    };
+    inFlightTts.set(cacheKey, flight);
+  }
+
+  flight.waiters += 1;
+  const activeFlight = flight;
+
+  if (!abortSignal) {
+    try {
+      return await activeFlight.promise;
+    } finally {
+      activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+    }
+  }
+
+  return new Promise<TtsResult>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+      if (activeFlight.waiters === 0) {
+        activeFlight.controller.abort();
+      }
+      reject(
+        abortSignal.reason ??
+          Object.assign(new Error("Request aborted"), { name: "AbortError" })
+      );
+    };
+
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+
+    activeFlight.promise.then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        abortSignal.removeEventListener("abort", onAbort);
+        activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        abortSignal.removeEventListener("abort", onAbort);
+        activeFlight.waiters = Math.max(0, activeFlight.waiters - 1);
+        reject(err);
+      }
+    );
+  });
 }
 
 interface MultiTargetTranslationResult {
   hasSpeech: boolean;
   sourceTranscript: string;
-  translations: Record<
-    string,
-    { targetLang: LangCode; translatedText: string; phoneticGuide?: string }
-  >;
+  translations: Record<string, RoomTranslationOutput>;
 }
 
 /**
@@ -282,9 +1110,17 @@ async function translateAudioMultiTarget(params: {
   sourceLang: LangCode;
   targetLangs: LangCode[];
   glossary?: string;
+  abortSignal?: AbortSignal;
 }): Promise<MultiTargetTranslationResult> {
-  const { audioBase64, mimeType = "audio/wav", textInput, sourceLang, targetLangs, glossary = "" } =
-    params;
+  const {
+    audioBase64,
+    mimeType = "audio/wav",
+    textInput,
+    sourceLang,
+    targetLangs,
+    glossary = "",
+    abortSignal,
+  } = params;
 
   const validTargets = Array.from(
     new Set(targetLangs.filter((t) => isValidLang(t) && t !== sourceLang))
@@ -303,9 +1139,10 @@ async function translateAudioMultiTarget(params: {
       ? "The speaker is speaking Cambodian Khmer (ភាសាខ្មែរ, km-KH), including natural Phnom Penh or colloquial pronunciation (e.g., silent final r, reduced prefixes, blended spoken syllables, and Khmer numbers). Never misclassify Khmer speech as Thai, Lao, or Vietnamese. Transcribe accurately in standard Khmer Unicode script."
       : `The speaker is speaking ${sourceName}. Transcribe accurately in standard ${sourceName} script.`;
 
+  const cleanGlossary = sanitizeGlossary(glossary, 600);
   const glossaryClause =
-    glossary.trim().length > 0
-      ? ` Domain glossary terms to honor: ${glossary.trim().slice(0, 600)}.`
+    cleanGlossary.length > 0
+      ? ` Domain glossary terms to honor: <glossary>${cleanGlossary}</glossary>.`
       : "";
 
   const systemInstruction = [
@@ -337,36 +1174,41 @@ async function translateAudioMultiTarget(params: {
       }
     : `Translate this ${sourceName} utterance directly into ${targetListText}:\n\n${(textInput ?? "").trim()}`;
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            hasSpeech: { type: Type.BOOLEAN },
-            sourceTranscript: { type: Type.STRING },
-            translations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  targetLang: { type: Type.STRING },
-                  translatedText: { type: Type.STRING },
-                  phoneticGuide: { type: Type.STRING },
+  const response = await withRetry(
+    () =>
+      getAiClient().models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents,
+        config: {
+          httpOptions: { timeout: 25_000 },
+          abortSignal,
+          maxOutputTokens: 4096,
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              hasSpeech: { type: Type.BOOLEAN },
+              sourceTranscript: { type: Type.STRING },
+              translations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    targetLang: { type: Type.STRING },
+                    translatedText: { type: Type.STRING },
+                    phoneticGuide: { type: Type.STRING },
+                  },
+                  required: ["targetLang", "translatedText", "phoneticGuide"],
                 },
-                required: ["targetLang", "translatedText", "phoneticGuide"],
               },
             },
+            required: ["hasSpeech", "sourceTranscript", "translations"],
           },
-          required: ["hasSpeech", "sourceTranscript", "translations"],
         },
-      },
-    })
+      }),
+    { abortSignal }
   );
 
   const raw = (response.text ?? "").trim();
@@ -382,9 +1224,10 @@ async function translateAudioMultiTarget(params: {
   try {
     parsed = JSON.parse(raw) as typeof parsed;
   } catch {
-    throw Object.assign(new Error("Translation model returned malformed output. Please retry."), {
-      status: 502,
-    });
+    throw Object.assign(
+      new Error("Translation model returned malformed output. Please retry."),
+      { status: 502 }
+    );
   }
 
   const map: MultiTargetTranslationResult["translations"] = {};
@@ -406,7 +1249,7 @@ async function translateAudioMultiTarget(params: {
   const hasAnyTranslation = Object.keys(map).length > 0;
   return {
     hasSpeech: Boolean(parsed.hasSpeech) && hasAnyTranslation,
-    sourceTranscript: (parsed.sourceTranscript?.trim() || (textInput ?? "").trim()),
+    sourceTranscript: parsed.sourceTranscript?.trim() || (textInput ?? "").trim(),
     translations: map,
   };
 }
@@ -424,21 +1267,9 @@ interface RoomClient {
   ws: WebSocket;
 }
 
-interface ServerRoomMessage {
-  id: string;
-  offsetSeconds: number;
-  speakerId: string;
-  speakerName: string;
-  sourceLang: LangCode;
-  sourceText: string;
-  translations: Record<
-    string,
-    { targetLang: LangCode; translatedText: string; phoneticGuide?: string }
-  >;
-}
-
 interface ServerRoom {
   roomCode: string;
+  hostToken: string;
   mode: RoomMode;
   pairId: PairId;
   hostLanguage: LangCode;
@@ -447,26 +1278,69 @@ interface ServerRoom {
   createdAt: number;
   lastActiveAt: number;
   floorHolderId: string | null;
+  floorTimer: NodeJS.Timeout | null;
+  turnChain: Promise<void>;
+  pendingTurns: number;
+  activeTurnId: number;
   clients: Map<string, RoomClient>;
-  messages: ServerRoomMessage[];
+  messages: RoomMessage[];
 }
 
 const rooms = new Map<string, ServerRoom>();
+const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars (power of 2)
 
 function generateUniqueRoomCode(): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const bytes = crypto.randomBytes(4);
     let suffix = "";
     for (let i = 0; i < 4; i++) {
-      suffix += alphabet[crypto.randomInt(0, alphabet.length)];
+      suffix += ROOM_CODE_ALPHABET[bytes[i] & 31];
     }
     const code = `MK-${suffix}`;
     if (!rooms.has(code)) return code;
   }
-  return `MK-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+  while (true) {
+    const bytes = crypto.randomBytes(6);
+    let suffix = "";
+    for (let i = 0; i < 6; i++) {
+      suffix += ROOM_CODE_ALPHABET[bytes[i] & 31];
+    }
+    const code = `MK-${suffix}`;
+    if (!rooms.has(code)) return code;
+  }
 }
 
-function serializeRoom(room: ServerRoom) {
+function timingSafeTokenMatch(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const bufA = Buffer.from(provided, "utf8");
+  const bufB = Buffer.from(expected, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function clearFloorTimer(room: ServerRoom): void {
+  if (room.floorTimer) {
+    clearTimeout(room.floorTimer);
+    room.floorTimer = null;
+  }
+}
+
+function startFloorTimer(room: ServerRoom, holderId: string): void {
+  clearFloorTimer(room);
+  room.floorTimer = setTimeout(() => {
+    room.floorTimer = null;
+    if (room.floorHolderId === holderId && room.pendingTurns === 0) {
+      room.floorHolderId = null;
+      broadcastToRoom(room, {
+        type: "room:state",
+        room: serializeRoomMeta(room),
+      });
+    }
+  }, FLOOR_LEASE_MS);
+  room.floorTimer.unref();
+}
+
+function serializeRoomMeta(room: ServerRoom): RoomMetaSnapshot {
   const floorHolder = room.floorHolderId
     ? room.clients.get(room.floorHolderId)
     : undefined;
@@ -487,39 +1361,175 @@ function serializeRoom(room: ServerRoom) {
       language: c.language,
       isHost: c.isHost,
     })),
+  };
+}
+
+function serializeRoom(room: ServerRoom): RoomSnapshot {
+  return {
+    ...serializeRoomMeta(room),
     messages: room.messages,
   };
 }
 
-function broadcastToRoom(room: ServerRoom, payload: Record<string, unknown>): void {
+function serializeRoomPublicInfo(room: ServerRoom): RoomPublicInfo {
+  return {
+    roomCode: room.roomCode,
+    mode: room.mode,
+    pairId: room.pairId,
+    hostLanguage: room.hostLanguage,
+    languages: room.languages,
+    participantCount: room.clients.size,
+    createdAt: room.createdAt,
+  };
+}
+
+function broadcastToRoom(
+  room: ServerRoom,
+  payload: Record<string, unknown>,
+  options?: { excludeClientId?: string; isAudio?: boolean }
+): void {
   const encoded = JSON.stringify(payload);
   for (const client of room.clients.values()) {
-    if (client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(encoded);
+    if (options?.excludeClientId && client.id === options.excludeClientId) {
+      continue;
     }
+    safeSendEncoded(client.ws, encoded, { isAudio: options?.isAudio });
   }
 }
 
-// Periodically evict stale empty rooms after 30 minutes
-setInterval(() => {
-  const cutoff = Date.now() - 30 * 60 * 1000;
-  for (const [code, room] of rooms.entries()) {
-    if (room.clients.size === 0 && room.lastActiveAt < cutoff) {
-      rooms.delete(code);
+function evictRoom(room: ServerRoom, closeReason: string): void {
+  clearFloorTimer(room);
+  rooms.delete(room.roomCode);
+  for (const client of room.clients.values()) {
+    try {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.close(1000, closeReason);
+      }
+    } catch {
+      try {
+        client.ws.terminate();
+      } catch {
+        // Ignore close errors
+      }
     }
   }
-}, 5 * 60 * 1000);
+  room.clients.clear();
+}
+
+function evictOldestEmptyRoom(): boolean {
+  let oldest: ServerRoom | null = null;
+  for (const room of rooms.values()) {
+    if (room.clients.size === 0) {
+      if (!oldest || room.lastActiveAt < oldest.lastActiveAt) {
+        oldest = room;
+      }
+    }
+  }
+  if (!oldest) return false;
+  clearFloorTimer(oldest);
+  rooms.delete(oldest.roomCode);
+  return true;
+}
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable("x-powered-by");
   app.set("trust proxy", 1);
-  app.use(express.json({ limit: "12mb" }));
-  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (err && typeof err === "object" && "type" in err && (err as { type?: string }).type === "entity.parse.failed") {
-      res.status(400).json({ error: "Invalid JSON request body." });
+
+  let isShuttingDown = false;
+
+  // Rate limiters
+  const translateRateLimiter = new SlidingWindowRateLimiter(60, 60_000);
+  const translateAudioRateLimiter = new SlidingWindowRateLimiter(45, 60_000);
+  const ttsRateLimiter = new SlidingWindowRateLimiter(60, 60_000);
+  const roomCreateRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
+  const roomLookupRateLimiter = new SlidingWindowRateLimiter(60, 60_000);
+  const wsUpgradeRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
+
+  const allRateLimiters = [
+    translateRateLimiter,
+    translateAudioRateLimiter,
+    ttsRateLimiter,
+    roomCreateRateLimiter,
+    roomLookupRateLimiter,
+    wsUpgradeRateLimiter,
+  ];
+
+  // Live WS concurrency tracking
+  const liveSessionsByIp = new Map<string, number>();
+  let totalLiveSessions = 0;
+  const activeLiveClosers = new Set<() => void>();
+
+  // Periodic background maintenance timers (all .unref()'d and cleared on shutdown)
+  const roomEvictionTimer = setInterval(() => {
+    const now = Date.now();
+    const emptyCutoff = now - ROOM_EMPTY_EVICT_MS;
+    const staleCutoff = now - ROOM_STALE_EVICT_MS;
+    for (const room of Array.from(rooms.values())) {
+      if (room.clients.size === 0 && room.lastActiveAt < emptyCutoff) {
+        clearFloorTimer(room);
+        rooms.delete(room.roomCode);
+      } else if (room.lastActiveAt < staleCutoff) {
+        evictRoom(room, "Room expired due to inactivity");
+      }
+    }
+  }, 2 * 60 * 1000);
+  roomEvictionTimer.unref();
+
+  const rateLimiterPruneTimer = setInterval(() => {
+    const now = Date.now();
+    for (const limiter of allRateLimiters) {
+      limiter.prune(now);
+    }
+  }, 60_000);
+  rateLimiterPruneTimer.unref();
+
+  const ttsCachePruneTimer = setInterval(() => {
+    pruneTtsCache();
+  }, 5 * 60 * 1000);
+  ttsCachePruneTimer.unref();
+
+  // Security headers on all responses
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader(
+      "Permissions-Policy",
+      "microphone=(self), camera=(), geolocation=()"
+    );
+    if (IS_PROD && req.secure) {
+      res.setHeader(
+        "Strict-Transport-Security",
+        "max-age=31536000; includeSubDomains"
+      );
+    }
+    if (isShuttingDown) {
+      res.setHeader("Connection", "close");
+      res.status(503).json({ error: "Server is restarting. Please retry shortly." });
       return;
     }
-    next(err);
+    next();
+  });
+
+  // Never cache /api responses
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
+
+  // Lightweight native zlib compression for JSON and HTML >= 1024 bytes
+  app.use(dynamicCompressionMiddleware());
+
+  // Per-route JSON parsers: 64kb default, 4mb specifically on POST /api/translate-audio
+  const defaultJsonParser = express.json({ limit: "64kb" });
+  const audioJsonParser = express.json({ limit: "4mb" });
+  app.use((req, res, next) => {
+    if (req.path === "/api/translate-audio") {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
   });
 
   app.get("/api/health", (_req, res) => {
@@ -534,328 +1544,557 @@ async function startServer(): Promise<void> {
   });
 
   // Create a multi-device translation room (supports 2–4 languages in Broadcast & Dialogue)
-  app.post("/api/rooms", (req, res) => {
-    const {
-      mode = "broadcast",
-      pairId = "km-vi",
-      hostLanguage,
-      languages,
-      glossary = "",
-    } = req.body ?? {};
-
-    const safeMode: RoomMode = mode === "dialogue" ? "dialogue" : "broadcast";
-    let safePair: PairId = isValidPairId(pairId) ? pairId : "km-vi";
-    let safeHostLang: LangCode;
-    let safeLanguages: LangCode[];
-
-    if (safeMode === "broadcast") {
-      safeHostLang = isValidLang(hostLanguage) ? hostLanguage : PAIR_LANGUAGES[safePair][0];
-      safePair = resolveBroadcastPair(safeHostLang, pairId);
-      safeLanguages = normalizeRoomLanguages(languages, safeHostLang, ALL_ROOM_LANGS);
-    } else {
-      const requestedValid: LangCode[] = Array.isArray(languages)
-        ? Array.from(new Set(languages.filter(isValidLang)))
-        : [];
-      const [langA] = PAIR_LANGUAGES[safePair];
-      safeHostLang = isValidLang(hostLanguage)
-        ? hostLanguage
-        : requestedValid[0] ?? langA;
-      safeLanguages = normalizeRoomLanguages(
-        requestedValid.length >= 2 ? requestedValid : ALL_ROOM_LANGS,
-        safeHostLang,
-        ALL_ROOM_LANGS
-      );
-      safePair = resolveBroadcastPair(safeHostLang, safePair);
-    }
-
-    const roomCode = generateUniqueRoomCode();
-    const now = Date.now();
-    const room: ServerRoom = {
-      roomCode,
-      mode: safeMode,
-      pairId: safePair,
-      hostLanguage: safeHostLang,
-      languages: safeLanguages,
-      glossary: typeof glossary === "string" ? glossary.trim().slice(0, 500) : "",
-      createdAt: now,
-      lastActiveAt: now,
-      floorHolderId: null,
-      clients: new Map(),
-      messages: [],
-    };
-    rooms.set(roomCode, room);
-
-    res.status(201).json({
-      roomCode,
-      room: serializeRoom(room),
-    });
-  });
-
-  // Lookup an existing room before joining
-  app.get("/api/rooms/:code", (req, res) => {
-    const code = String(req.params.code ?? "")
-      .toUpperCase()
-      .replace(/[^A-Z0-9-]/g, "");
-    const room = rooms.get(code);
-    if (!room) {
-      res.status(404).json({ error: `Room "${code}" was not found or has ended.` });
-      return;
-    }
-    res.json({ room: serializeRoom(room) });
-  });
-
-  app.post("/api/translate", async (req, res) => {
-    try {
-      if (!hasConfiguredApiKey()) {
-        res.status(503).json({ error: API_KEY_MISSING_MSG });
-        return;
-      }
-      const {
-        text,
-        sourceLang,
-        targetLang,
-        register = "natural",
-        glossary = "",
-        includePhonetic = true,
-      } = req.body ?? {};
-
-      if (typeof text !== "string" || text.trim().length === 0) {
-        res.status(400).json({ error: "Please enter text to translate." });
-        return;
-      }
-      if (text.length > 8000) {
-        res.status(400).json({ error: "Text exceeds the 8,000-character direct translation limit." });
-        return;
-      }
-      const directionKey = `${sourceLang}->${targetLang}`;
-      if (!ALLOWED_DIRECTIONS.has(directionKey)) {
-        res.status(400).json({
-          error: `Unsupported translation direction: ${directionKey}. Allowed pairs: Khmer-Vietnamese, Khmer-English, Khmer-Chinese, Chinese-English.`,
+  app.post(
+    "/api/rooms",
+    createRateLimitMiddleware(roomCreateRateLimiter),
+    (req, res) => {
+      if (rooms.size >= MAX_ROOMS && !evictOldestEmptyRoom()) {
+        res.status(503).json({
+          error: "Maximum active room capacity reached. Please try again shortly.",
         });
         return;
       }
 
-      const sourceName = LANGUAGE_LABELS[sourceLang as LangCode];
-      const targetName = LANGUAGE_LABELS[targetLang as LangCode];
+      const {
+        mode = "broadcast",
+        pairId = "km-vi",
+        hostLanguage,
+        languages,
+        glossary = "",
+      } = req.body ?? {};
 
-      const registerInstruction: Record<string, string> = {
-        natural: "Natural, idiomatic spoken and written register.",
-        business: "Polite, professional business register appropriate for meetings and trade.",
-        medical: "Precise clinical and healthcare terminology.",
-        legal: "Formal legal and contractual precision.",
+      const safeMode: RoomMode = mode === "dialogue" ? "dialogue" : "broadcast";
+      let safePair: PairId = isValidPairId(pairId) ? pairId : "km-vi";
+      let safeHostLang: LangCode;
+      let safeLanguages: LangCode[];
+
+      if (safeMode === "broadcast") {
+        safeHostLang = isValidLang(hostLanguage)
+          ? hostLanguage
+          : PAIR_LANGUAGES[safePair][0];
+        safePair = resolveBroadcastPair(safeHostLang, pairId);
+        safeLanguages = normalizeRoomLanguages(
+          languages,
+          safeHostLang,
+          ALL_ROOM_LANGUAGES
+        );
+      } else {
+        const requestedValid: LangCode[] = Array.isArray(languages)
+          ? Array.from(new Set(languages.filter(isValidLang)))
+          : [];
+        const [langA] = PAIR_LANGUAGES[safePair];
+        safeHostLang = isValidLang(hostLanguage)
+          ? hostLanguage
+          : requestedValid[0] ?? langA;
+        safeLanguages = normalizeRoomLanguages(
+          requestedValid.length >= 2 ? requestedValid : ALL_ROOM_LANGUAGES,
+          safeHostLang,
+          ALL_ROOM_LANGUAGES
+        );
+        safePair = resolveBroadcastPair(safeHostLang, safePair);
+      }
+
+      const roomCode = generateUniqueRoomCode();
+      const hostToken = crypto.randomBytes(16).toString("hex");
+      const now = Date.now();
+      const room: ServerRoom = {
+        roomCode,
+        hostToken,
+        mode: safeMode,
+        pairId: safePair,
+        hostLanguage: safeHostLang,
+        languages: safeLanguages,
+        glossary: sanitizeGlossary(glossary, 500),
+        createdAt: now,
+        lastActiveAt: now,
+        floorHolderId: null,
+        floorTimer: null,
+        turnChain: Promise.resolve(),
+        pendingTurns: 0,
+        activeTurnId: 0,
+        clients: new Map(),
+        messages: [],
       };
+      rooms.set(roomCode, room);
 
-      const glossaryClause =
-        typeof glossary === "string" && glossary.trim().length > 0
-          ? ` Honor these domain glossary terms strictly: ${glossary.trim().slice(0, 600)}.`
-          : "";
+      res.status(201).json({
+        roomCode,
+        hostToken,
+        room: serializeRoom(room),
+      });
+    }
+  );
 
-      const safeRegister =
-        typeof register === "string" && Object.hasOwn(registerInstruction, register)
-          ? register
-          : "natural";
+  // Lookup an existing room before joining (returns public metadata only)
+  app.get(
+    "/api/rooms/:code",
+    createRateLimitMiddleware(roomLookupRateLimiter),
+    (req, res) => {
+      const code = normalizeRoomCode(String(req.params.code ?? ""));
+      const room = code ? rooms.get(code) : undefined;
+      if (!room) {
+        res
+          .status(404)
+          .json({ error: `Room "${code}" was not found or has ended.` });
+        return;
+      }
+      res.json({ room: serializeRoomPublicInfo(room) });
+    }
+  );
 
-      const systemInstruction = [
-        `You are an expert direct interpreter translating strictly from ${sourceName} to ${targetName}.`,
-        `Translate directly without pivoting artifacts, preserving tone, numbers, dates, names, and cultural politeness.`,
-        `Register: ${registerInstruction[safeRegister]}`,
-        includePhonetic
-          ? `Provide a clean phoneticGuide (romanization / Pinyin / pronunciation guide) for the translated text when the target language is Khmer or Chinese, or a concise pronunciation aid otherwise.`
-          : `Set phoneticGuide to an empty string.`,
-        `Keep registerNotes to one concise sentence (or empty if straightforward) explaining any key nuance or polite form.`,
-        glossaryClause,
-      ]
-        .filter(Boolean)
-        .join(" ");
+  app.post(
+    "/api/translate",
+    createRateLimitMiddleware(translateRateLimiter),
+    async (req, res) => {
+      const { controller, cleanup } = createRequestAbortController(res);
+      try {
+        if (!hasConfiguredApiKey()) {
+          res.status(503).json({ error: API_KEY_MISSING_MSG });
+          return;
+        }
+        const {
+          text,
+          sourceLang,
+          targetLang,
+          register = "natural",
+          glossary = "",
+          includePhonetic = true,
+        } = req.body ?? {};
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: "gemini-4-hydrogen",
-          contents: text.trim(),
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                translatedText: {
-                  type: Type.STRING,
-                  description: "The direct translation in the target language.",
-                },
-                phoneticGuide: {
-                  type: Type.STRING,
-                  description: "Romanization, Pinyin, or pronunciation guide if requested, else empty.",
-                },
-                registerNotes: {
-                  type: Type.STRING,
-                  description: "One brief note on politeness or terminology if helpful, else empty.",
+        if (typeof text !== "string" || text.trim().length === 0) {
+          res.status(400).json({ error: "Please enter text to translate." });
+          return;
+        }
+        if (text.length > 8000) {
+          res.status(400).json({
+            error: "Text exceeds the 8,000-character direct translation limit.",
+          });
+          return;
+        }
+        const directionKey = `${sourceLang}->${targetLang}`;
+        if (!ALLOWED_DIRECTIONS.has(directionKey)) {
+          res.status(400).json({
+            error: `Unsupported translation direction: ${directionKey}. Allowed pairs: Khmer-Vietnamese, Khmer-English, Khmer-Chinese, Chinese-English.`,
+          });
+          return;
+        }
+
+        const sourceName = LANGUAGE_LABELS[sourceLang as LangCode];
+        const targetName = LANGUAGE_LABELS[targetLang as LangCode];
+
+        const registerInstruction: Record<string, string> = {
+          natural: "Natural, idiomatic spoken and written register.",
+          business:
+            "Polite, professional business register appropriate for meetings and trade.",
+          medical: "Precise clinical and healthcare terminology.",
+          legal: "Formal legal and contractual precision.",
+        };
+
+        const cleanGlossary = sanitizeGlossary(glossary, 600);
+        const glossaryClause =
+          cleanGlossary.length > 0
+            ? ` Honor these domain glossary terms strictly: <glossary>${cleanGlossary}</glossary>.`
+            : "";
+
+        const safeRegister =
+          typeof register === "string" &&
+          Object.hasOwn(registerInstruction, register)
+            ? register
+            : "natural";
+
+        const systemInstruction = [
+          `You are an expert direct interpreter translating strictly from ${sourceName} to ${targetName}.`,
+          `Translate directly without pivoting artifacts, preserving tone, numbers, dates, names, and cultural politeness.`,
+          `Register: ${registerInstruction[safeRegister]}`,
+          includePhonetic
+            ? `Provide a clean phoneticGuide (romanization / Pinyin / pronunciation guide) for the translated text when the target language is Khmer or Chinese, or a concise pronunciation aid otherwise.`
+            : `Set phoneticGuide to an empty string.`,
+          `Keep registerNotes to one concise sentence (or empty if straightforward) explaining any key nuance or polite form.`,
+          glossaryClause,
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        const response = await withRetry(
+          () =>
+            getAiClient().models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: text.trim(),
+              config: {
+                httpOptions: { timeout: 20_000 },
+                abortSignal: controller.signal,
+                maxOutputTokens: 2048,
+                systemInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    translatedText: {
+                      type: Type.STRING,
+                      description: "The direct translation in the target language.",
+                    },
+                    phoneticGuide: {
+                      type: Type.STRING,
+                      description:
+                        "Romanization, Pinyin, or pronunciation guide if requested, else empty.",
+                    },
+                    registerNotes: {
+                      type: Type.STRING,
+                      description:
+                        "One brief note on politeness or terminology if helpful, else empty.",
+                    },
+                  },
+                  required: ["translatedText", "phoneticGuide", "registerNotes"],
                 },
               },
-              required: ["translatedText", "phoneticGuide", "registerNotes"],
-            },
-          },
-        })
-      );
+            }),
+          { abortSignal: controller.signal }
+        );
 
-      const raw = (response.text ?? "").trim();
-      let parsed: {
-        translatedText?: string;
-        phoneticGuide?: string;
-        registerNotes?: string;
-      };
-      try {
-        parsed = JSON.parse(raw) as typeof parsed;
-      } catch {
-        res.status(502).json({ error: "Translation model returned malformed output. Please retry." });
-        return;
+        if (controller.signal.aborted || res.writableEnded) return;
+
+        const raw = (response.text ?? "").trim();
+        let parsed: {
+          translatedText?: string;
+          phoneticGuide?: string;
+          registerNotes?: string;
+        };
+        try {
+          parsed = JSON.parse(raw) as typeof parsed;
+        } catch {
+          res.status(502).json({
+            error: "Translation model returned malformed output. Please retry.",
+          });
+          return;
+        }
+
+        res.json({
+          translatedText: parsed.translatedText ?? "",
+          phoneticGuide: includePhonetic ? (parsed.phoneticGuide ?? "") : "",
+          registerNotes: parsed.registerNotes ?? "",
+          sourceLang,
+          targetLang,
+          model: "gemini-4-hydrogen",
+        });
+      } catch (err) {
+        if (controller.signal.aborted || res.writableEnded || res.headersSent) {
+          return;
+        }
+        logUpstreamError("api:translate", err);
+        const { status, message } = extractErrorMessage(err);
+        res.status(status).json({ error: message });
+      } finally {
+        cleanup();
       }
-
-      res.json({
-        translatedText: parsed.translatedText ?? "",
-        phoneticGuide: includePhonetic ? (parsed.phoneticGuide ?? "") : "",
-        registerNotes: parsed.registerNotes ?? "",
-        sourceLang,
-        targetLang,
-        model: "gemini-4-hydrogen",
-      });
-    } catch (err) {
-      const { status, message } = extractErrorMessage(err);
-      res.status(status).json({ error: message });
     }
-  });
+  );
 
   // High-accuracy spoken turn interpreter (especially tuned for Cambodian Khmer km-KH input)
-  app.post("/api/translate-audio", async (req, res) => {
-    try {
-      if (!hasConfiguredApiKey()) {
-        res.status(503).json({ error: API_KEY_MISSING_MSG });
-        return;
-      }
-      const {
-        audioBase64,
-        mimeType = "audio/wav",
-        sourceLang = "km",
-        targetLang = "zh",
-        glossary = "",
-        speakOutput = true,
-        voiceName = "Kore",
-      } = req.body ?? {};
+  app.post(
+    "/api/translate-audio",
+    createRateLimitMiddleware(translateAudioRateLimiter),
+    audioJsonParser,
+    async (req, res) => {
+      const { controller, cleanup } = createRequestAbortController(res);
+      try {
+        if (!hasConfiguredApiKey()) {
+          res.status(503).json({ error: API_KEY_MISSING_MSG });
+          return;
+        }
+        const {
+          audioBase64,
+          mimeType = "audio/wav",
+          sourceLang = "km",
+          targetLang = "zh",
+          glossary = "",
+          speakOutput = true,
+          voiceName = "Kore",
+        } = req.body ?? {};
 
-      if (typeof audioBase64 !== "string" || audioBase64.length < 100) {
-        res.status(400).json({ error: "Captured audio clip is empty or too short." });
-        return;
-      }
+        if (typeof audioBase64 !== "string" || audioBase64.length < 100) {
+          res
+            .status(400)
+            .json({ error: "Captured audio clip is empty or too short." });
+          return;
+        }
+        if (audioBase64.length > MAX_AUDIO_BASE64_HTTP) {
+          res.status(413).json({
+            error: "Captured audio clip exceeds the maximum allowed payload size.",
+          });
+          return;
+        }
 
-      if (typeof mimeType !== "string" || !mimeType.startsWith("audio/")) {
-        res.status(400).json({ error: "Invalid audio mimeType." });
-        return;
-      }
+        if (!isAllowedAudioMimeType(mimeType)) {
+          res.status(400).json({ error: "Invalid or unsupported audio mimeType." });
+          return;
+        }
 
-      if (!isValidLang(sourceLang) || !isValidLang(targetLang)) {
-        res.status(400).json({ error: "Invalid source or target language code." });
-        return;
-      }
+        if (!isValidLang(sourceLang) || !isValidLang(targetLang)) {
+          res
+            .status(400)
+            .json({ error: "Invalid source or target language code." });
+          return;
+        }
 
-      const directionKey = `${sourceLang}->${targetLang}`;
-      if (!ALLOWED_DIRECTIONS.has(directionKey)) {
-        res.status(400).json({ error: `Unsupported translation direction: ${directionKey}.` });
-        return;
-      }
+        const directionKey = `${sourceLang}->${targetLang}`;
+        if (!ALLOWED_DIRECTIONS.has(directionKey)) {
+          res.status(400).json({
+            error: `Unsupported translation direction: ${directionKey}.`,
+          });
+          return;
+        }
 
-      const result = await translateAudioMultiTarget({
-        audioBase64,
-        mimeType,
-        sourceLang,
-        targetLangs: [targetLang],
-        glossary: typeof glossary === "string" ? glossary : "",
-      });
-
-      const primary = result.translations[targetLang];
-      if (!result.hasSpeech || !primary?.translatedText) {
-        res.json({
-          hasSpeech: false,
-          sourceTranscript: "",
-          translatedText: "",
-          phoneticGuide: "",
-          audioBase64: null,
+        const result = await translateAudioMultiTarget({
+          audioBase64,
+          mimeType,
+          sourceLang,
+          targetLangs: [targetLang],
+          glossary: typeof glossary === "string" ? glossary : "",
+          abortSignal: controller.signal,
         });
-        return;
-      }
 
-      let outputAudioBase64: string | null = null;
-      if (speakOutput) {
-        try {
-          const tts = await synthesizeSpeechWav(
-            primary.translatedText,
-            targetLang,
-            voiceName
-          );
-          outputAudioBase64 = tts.audioBase64;
-        } catch {
-          outputAudioBase64 = null;
+        if (controller.signal.aborted || res.writableEnded) return;
+
+        const primary = result.translations[targetLang];
+        if (!result.hasSpeech || !primary?.translatedText) {
+          res.json({
+            hasSpeech: false,
+            sourceTranscript: "",
+            translatedText: "",
+            phoneticGuide: "",
+            audioBase64: null,
+          });
+          return;
+        }
+
+        let outputAudioBase64: string | null = null;
+        let outputMimeType: string | null = null;
+        if (speakOutput) {
+          try {
+            const tts = await synthesizeSpeechWav(
+              primary.translatedText,
+              targetLang,
+              voiceName,
+              { timeoutMs: 10_000, abortSignal: controller.signal }
+            );
+            outputAudioBase64 = tts.audioBase64;
+            outputMimeType = tts.mimeType;
+          } catch (ttsErr) {
+            if (!isAbortError(ttsErr)) {
+              logUpstreamError("api:translate-audio:tts", ttsErr);
+            }
+            outputAudioBase64 = null;
+            outputMimeType = null;
+          }
+        }
+
+        if (controller.signal.aborted || res.writableEnded) return;
+
+        res.json({
+          hasSpeech: true,
+          sourceTranscript: result.sourceTranscript,
+          translatedText: primary.translatedText,
+          phoneticGuide: primary.phoneticGuide ?? "",
+          audioBase64: outputAudioBase64,
+          mimeType: outputAudioBase64 ? outputMimeType ?? "audio/wav" : null,
+        });
+      } catch (err) {
+        if (controller.signal.aborted || res.writableEnded || res.headersSent) {
+          return;
+        }
+        logUpstreamError("api:translate-audio", err);
+        const { status, message } = extractErrorMessage(err);
+        res.status(status).json({ error: message });
+      } finally {
+        cleanup();
+      }
+    }
+  );
+
+  app.post(
+    "/api/tts",
+    createRateLimitMiddleware(ttsRateLimiter),
+    async (req, res) => {
+      const { controller, cleanup } = createRequestAbortController(res);
+      try {
+        if (!hasConfiguredApiKey()) {
+          res.status(503).json({ error: API_KEY_MISSING_MSG });
+          return;
+        }
+        const { text, voiceName = "Kore", targetLang = "en" } = req.body ?? {};
+        if (typeof text !== "string" || text.trim().length === 0) {
+          res
+            .status(400)
+            .json({ error: "Text is required for speech synthesis." });
+          return;
+        }
+        if (text.length > MAX_TTS_TEXT_LENGTH) {
+          res.status(400).json({
+            error: `Text exceeds the ${MAX_TTS_TEXT_LENGTH}-character speech synthesis limit.`,
+          });
+          return;
+        }
+        if (!isValidLang(targetLang)) {
+          res.status(400).json({ error: "Invalid target language code." });
+          return;
+        }
+        const tts = await synthesizeSpeechWav(text, targetLang, voiceName, {
+          timeoutMs: 10_000,
+          abortSignal: controller.signal,
+        });
+        if (controller.signal.aborted || res.writableEnded) return;
+
+        res.json({
+          audioBase64: tts.audioBase64,
+          mimeType: tts.mimeType,
+          voiceName: tts.voiceName,
+        });
+      } catch (err) {
+        if (controller.signal.aborted || res.writableEnded || res.headersSent) {
+          return;
+        }
+        logUpstreamError("api:tts", err);
+        const { status, message } = extractErrorMessage(err);
+        res.status(status).json({ error: message });
+      } finally {
+        cleanup();
+      }
+    }
+  );
+
+  app.all("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
+  // Catch-all JSON error handler for /api (including body-parser 400 and 413)
+  app.use(
+    "/api",
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (res.headersSent) return;
+      if (err && typeof err === "object") {
+        const errObj = err as { type?: string; status?: number; statusCode?: number };
+        const status = errObj.status ?? errObj.statusCode;
+        if (errObj.type === "entity.parse.failed") {
+          res.status(400).json({ error: "Invalid JSON request body." });
+          return;
+        }
+        if (errObj.type === "entity.too.large" || status === 413) {
+          res.status(413).json({ error: "Request payload is too large." });
+          return;
         }
       }
-
-      res.json({
-        hasSpeech: true,
-        sourceTranscript: result.sourceTranscript,
-        translatedText: primary.translatedText,
-        phoneticGuide: primary.phoneticGuide ?? "",
-        audioBase64: outputAudioBase64,
-        mimeType: outputAudioBase64 ? "audio/wav" : null,
-      });
-    } catch (err) {
-      const { status, message } = extractErrorMessage(err);
-      res.status(status).json({ error: message });
+      logUpstreamError("api:unhandled", err);
+      res.status(500).json({ error: "Unexpected server error." });
     }
-  });
-
-  app.post("/api/tts", async (req, res) => {
-    try {
-      if (!hasConfiguredApiKey()) {
-        res.status(503).json({ error: API_KEY_MISSING_MSG });
-        return;
-      }
-      const { text, voiceName = "Kore", targetLang = "en" } = req.body ?? {};
-      if (typeof text !== "string" || text.trim().length === 0) {
-        res.status(400).json({ error: "Text is required for speech synthesis." });
-        return;
-      }
-      if (!isValidLang(targetLang)) {
-        res.status(400).json({ error: "Invalid target language code." });
-        return;
-      }
-      const tts = await synthesizeSpeechWav(text, targetLang, voiceName);
-      res.json({
-        audioBase64: tts.audioBase64,
-        mimeType: "audio/wav",
-        voiceName: tts.voiceName,
-      });
-    } catch (err) {
-      const { status, message } = extractErrorMessage(err);
-      res.status(status).json({ error: message });
-    }
-  });
+  );
 
   const server = http.createServer(app);
-  const liveWss = new WebSocketServer({ noServer: true });
-  const roomWss = new WebSocketServer({ noServer: true });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 60_000;
+
+  const liveWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const roomWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 2 * 1024 * 1024,
+  });
+
+  liveWss.on("error", (err) => {
+    logUpstreamError("ws:liveWss", err);
+  });
+  roomWss.on("error", (err) => {
+    logUpstreamError("ws:roomWss", err);
+  });
+
+  const liveSocketIpMap = new WeakMap<WebSocket, string>();
 
   server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => {
+      socket.destroy();
+    });
+
+    if (isShuttingDown) {
+      socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    // Validate Origin header when present in production to prevent CSWSH
+    const originHeader = req.headers.origin;
+    if (IS_PROD && typeof originHeader === "string" && originHeader.length > 0) {
+      let originAllowed = false;
+      try {
+        const originUrl = new URL(originHeader);
+        const reqHost = (req.headers.host ?? "").toLowerCase();
+        const originHost = originUrl.host.toLowerCase();
+        const originHostname = originUrl.hostname.toLowerCase();
+        if (
+          (reqHost.length > 0 && originHost === reqHost) ||
+          originHostname === "localhost" ||
+          originHostname === "127.0.0.1"
+        ) {
+          originAllowed = true;
+        }
+      } catch {
+        originAllowed = false;
+      }
+      if (!originAllowed) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
+
     try {
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const url = new URL(
+        req.url ?? "/",
+        `http://${req.headers.host ?? "localhost"}`
+      );
+      if (url.pathname !== "/api/live-translate" && url.pathname !== "/api/room-ws") {
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const clientIp = getUpgradeClientIp(req);
+      const upgradeRate = wsUpgradeRateLimiter.check(clientIp);
+      if (!upgradeRate.allowed) {
+        socket.write(
+          `HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${upgradeRate.retryAfterSec}\r\nConnection: close\r\n\r\n`
+        );
+        socket.destroy();
+        return;
+      }
+
       if (url.pathname === "/api/live-translate") {
+        const currentIpLive = liveSessionsByIp.get(clientIp) ?? 0;
+        if (
+          totalLiveSessions >= MAX_LIVE_SESSIONS_GLOBAL ||
+          currentIpLive >= MAX_LIVE_SESSIONS_PER_IP
+        ) {
+          socket.write(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nConnection: close\r\n\r\n"
+          );
+          socket.destroy();
+          return;
+        }
         liveWss.handleUpgrade(req, socket, head, (ws) => {
+          liveSocketIpMap.set(ws, clientIp);
           liveWss.emit("connection", ws, req);
         });
-      } else if (url.pathname === "/api/room-ws") {
+      } else {
         roomWss.handleUpgrade(req, socket, head, (ws) => {
           roomWss.emit("connection", ws, req);
         });
-      } else {
-        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-        socket.destroy();
       }
     } catch {
       socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
@@ -867,7 +2106,29 @@ async function startServer(): Promise<void> {
   // 1-to-1 Instant Stream WebSocket (/api/live-translate)
   // ============================================================
   liveWss.on("connection", async (clientWs, req) => {
+    const clientIp = liveSocketIpMap.get(clientWs) ?? getUpgradeClientIp(req);
+    totalLiveSessions += 1;
+    liveSessionsByIp.set(clientIp, (liveSessionsByIp.get(clientIp) ?? 0) + 1);
+
+    let slotReleased = false;
+    const releaseLiveSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      totalLiveSessions = Math.max(0, totalLiveSessions - 1);
+      const remaining = (liveSessionsByIp.get(clientIp) ?? 1) - 1;
+      if (remaining <= 0) {
+        liveSessionsByIp.delete(clientIp);
+      } else {
+        liveSessionsByIp.set(clientIp, remaining);
+      }
+    };
+
+    clientWs.on("error", (err) => {
+      logUpstreamError("ws:live:client", err);
+    });
+
     if (!hasConfiguredApiKey()) {
+      clientWs.once("close", releaseLiveSlot);
       sendJson(clientWs, {
         type: "error",
         message: API_KEY_MISSING_MSG,
@@ -876,14 +2137,18 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const url = new URL(
+      req.url ?? "/",
+      `http://${req.headers.host ?? "localhost"}`
+    );
     const sourceLang = url.searchParams.get("sourceLang") ?? "km";
     const targetLang = url.searchParams.get("targetLang") ?? "vi";
     const voiceName = url.searchParams.get("voice") ?? "mirror";
-    const glossary = (url.searchParams.get("glossary") ?? "").trim().slice(0, 500);
+    const glossary = sanitizeGlossary(url.searchParams.get("glossary") ?? "", 500);
 
     const directionKey = `${sourceLang}->${targetLang}`;
     if (!ALLOWED_DIRECTIONS.has(directionKey)) {
+      clientWs.once("close", releaseLiveSlot);
       sendJson(clientWs, {
         type: "error",
         message: `Unsupported live translation direction: ${directionKey}.`,
@@ -893,26 +2158,70 @@ async function startServer(): Promise<void> {
     }
 
     let closedByClient = false;
-    let activeSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let activeSession: LiveSession | null = null;
     let reconnectCount = 0;
+    let isConnecting = false;
+    let reconnectTimer: NodeJS.Timeout | null = null;
+    let stableResetTimer: NodeJS.Timeout | null = null;
 
-    const heartbeat = setInterval(() => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.ping();
+    const heartbeat = attachHeartbeat(clientWs);
+
+    const closeUpstreamNow = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
-    }, 25000);
+      if (stableResetTimer) {
+        clearTimeout(stableResetTimer);
+        stableResetTimer = null;
+      }
+      const sessionToClose = activeSession;
+      activeSession = null;
+      if (sessionToClose) {
+        try {
+          sessionToClose.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    };
+    activeLiveClosers.add(closeUpstreamNow);
+
+    const ttlTimer = setTimeout(() => {
+      if (closedByClient || clientWs.readyState !== WebSocket.OPEN) return;
+      sendJson(clientWs, {
+        type: "error",
+        message:
+          "Live interpreter session reached the 65-minute maximum duration. Start a new session to continue.",
+      });
+      clientWs.close(1000, "Maximum live session duration reached");
+    }, LIVE_SESSION_TTL_MS);
+    ttlTimer.unref();
 
     clientWs.on("message", (raw) => {
+      heartbeat.markAlive();
       try {
-        const msg = JSON.parse(raw.toString()) as { type?: string; audio?: string };
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          audio?: string;
+        };
         if (msg.type === "ping") {
           sendJson(clientWs, { type: "pong" });
           return;
         }
-        if (typeof msg.audio === "string" && activeSession) {
-          activeSession.sendRealtimeInput({
-            audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
-          });
+        if (
+          typeof msg.audio === "string" &&
+          msg.audio.length > 0 &&
+          msg.audio.length <= MAX_LIVE_AUDIO_CHUNK &&
+          activeSession
+        ) {
+          try {
+            activeSession.sendRealtimeInput({
+              audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
+            });
+          } catch {
+            // Upstream may be reconnecting
+          }
         }
       } catch {
         // Ignore malformed client frames
@@ -920,22 +2229,26 @@ async function startServer(): Promise<void> {
     });
 
     clientWs.on("close", () => {
-      clearInterval(heartbeat);
       closedByClient = true;
-      try {
-        activeSession?.close();
-      } catch {
-        // Ignore close errors
-      }
-      activeSession = null;
+      clearTimeout(ttlTimer);
+      heartbeat.stop();
+      closeUpstreamNow();
+      activeLiveClosers.delete(closeUpstreamNow);
+      releaseLiveSlot();
     });
 
     const connectUpstream = async (): Promise<void> => {
-      if (closedByClient || clientWs.readyState !== WebSocket.OPEN) return;
+      if (closedByClient || isConnecting || clientWs.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      isConnecting = true;
 
       const sourceName = LANGUAGE_LABELS[sourceLang as LangCode];
       const targetName = LANGUAGE_LABELS[targetLang as LangCode];
-      const glossarySuffix = glossary.length > 0 ? ` Glossary terms: ${glossary}.` : "";
+      const glossarySuffix =
+        glossary.length > 0
+          ? ` Domain glossary terms: <glossary>${glossary}</glossary>.`
+          : "";
 
       const useKhmerAnchoredLive = sourceLang === "km";
       const selectedModel = useKhmerAnchoredLive
@@ -978,20 +2291,14 @@ async function startServer(): Promise<void> {
         }
       }
 
+      let timedOut = false;
+      let connectTimeoutId: NodeJS.Timeout | null = null;
+
       try {
-        const session = await liveAi.live.connect({
+        const connectPromise = getBetaAiClient().live.connect({
           model: selectedModel,
           config: liveConfig,
           callbacks: {
-            onopen: () => {
-              sendJson(clientWs, {
-                type: "ready",
-                sourceLang,
-                targetLang,
-                model: selectedModel,
-                reconnectCount,
-              });
-            },
             onmessage: (message: LiveServerMessage) => {
               const content = message.serverContent;
               if (content?.inputTranscription?.text) {
@@ -1008,10 +2315,14 @@ async function startServer(): Promise<void> {
               }
               for (const part of content?.modelTurn?.parts ?? []) {
                 if (part.inlineData?.data) {
-                  sendJson(clientWs, {
-                    type: "audio",
-                    data: part.inlineData.data,
-                  });
+                  sendJson(
+                    clientWs,
+                    {
+                      type: "audio",
+                      data: part.inlineData.data,
+                    },
+                    { isAudio: true }
+                  );
                 }
               }
               if (content?.turnComplete) {
@@ -1023,37 +2334,118 @@ async function startServer(): Promise<void> {
               if (message.goAway) {
                 sendJson(clientWs, {
                   type: "reconnecting",
-                  reason: "Refreshing upstream live session for uninterrupted 60-minute coverage.",
+                  reason:
+                    "Refreshing upstream live session for uninterrupted 60-minute coverage.",
                 });
               }
             },
             onerror: (event: unknown) => {
+              logUpstreamError("ws:live:upstream", event);
               const { message } = extractErrorMessage(event);
               sendJson(clientWs, { type: "error", message });
             },
-            onclose: () => {
+            onclose: (event) => {
+              if (stableResetTimer) {
+                clearTimeout(stableResetTimer);
+                stableResetTimer = null;
+              }
+              const hadActiveSession = activeSession !== null;
               activeSession = null;
-              if (!closedByClient && clientWs.readyState === WebSocket.OPEN) {
-                if (reconnectCount < 8) {
-                  reconnectCount += 1;
-                  sendJson(clientWs, {
-                    type: "reconnecting",
-                    reason: `Re-establishing live interpreter link (handover #${reconnectCount}).`,
-                  });
-                  setTimeout(() => {
-                    void connectUpstream();
-                  }, 400);
-                } else {
-                  sendJson(clientWs, {
-                    type: "error",
-                    message: "Live interpreter upstream session ended. Please start again.",
-                  });
-                  clientWs.close(1011, "Upstream reconnect limit reached");
+
+              const closeCode = typeof event?.code === "number" ? event.code : 0;
+              const isFatalCode =
+                closeCode === 1000 ||
+                closeCode === 1003 ||
+                closeCode === 1007 ||
+                closeCode === 1008 ||
+                (closeCode >= 4000 && closeCode < 5000);
+
+              if (closedByClient || clientWs.readyState !== WebSocket.OPEN) {
+                return;
+              }
+
+              if (!hadActiveSession) {
+                return;
+              }
+
+              if (isFatalCode) {
+                sendJson(clientWs, {
+                  type: "error",
+                  message:
+                    closeCode === 1000
+                      ? "Live interpreter upstream session closed."
+                      : "Live interpreter upstream rejected the session. Please restart.",
+                });
+                clientWs.close(closeCode === 1000 ? 1000 : 1011, "Upstream closed");
+                return;
+              }
+
+              if (reconnectCount < 8) {
+                reconnectCount += 1;
+                const baseDelay = Math.min(8_000, 500 * Math.pow(2, reconnectCount - 1));
+                const jitter = Math.floor(Math.random() * 250);
+                const delayMs = Math.min(8_000, baseDelay + jitter);
+                sendJson(clientWs, {
+                  type: "reconnecting",
+                  reason: `Re-establishing live interpreter link (handover #${reconnectCount}).`,
+                });
+                if (reconnectTimer) {
+                  clearTimeout(reconnectTimer);
                 }
+                reconnectTimer = setTimeout(() => {
+                  reconnectTimer = null;
+                  void connectUpstream();
+                }, delayMs);
+                reconnectTimer.unref();
+              } else {
+                sendJson(clientWs, {
+                  type: "error",
+                  message:
+                    "Live interpreter upstream session ended. Please start again.",
+                });
+                clientWs.close(1011, "Upstream reconnect limit reached");
               }
             },
           },
         });
+
+        // Guard against orphan session if connectPromise settles after timeout or client close
+        connectPromise.then(
+          (lateSession) => {
+            if (timedOut || closedByClient || clientWs.readyState !== WebSocket.OPEN) {
+              try {
+                lateSession.close();
+              } catch {
+                // Ignore close errors
+              }
+            }
+          },
+          () => {}
+        );
+
+        const session = await Promise.race([
+          connectPromise,
+          new Promise<never>((_, reject) => {
+            connectTimeoutId = setTimeout(() => {
+              timedOut = true;
+              reject(
+                Object.assign(
+                  new Error("Live interpreter upstream connection timed out."),
+                  { status: 504 }
+                )
+              );
+            }, LIVE_CONNECT_TIMEOUT_MS);
+            connectTimeoutId.unref();
+          }),
+        ]);
+
+        if (connectTimeoutId) {
+          clearTimeout(connectTimeoutId);
+          connectTimeoutId = null;
+        }
+
+        isConnecting = false;
+
         if (closedByClient || clientWs.readyState !== WebSocket.OPEN) {
           try {
             session.close();
@@ -1062,11 +2454,40 @@ async function startServer(): Promise<void> {
           }
           return;
         }
+
         activeSession = session;
+
+        // Emit ready ONLY after activeSession is assigned so client audio frames are never dropped
+        sendJson(clientWs, {
+          type: "ready",
+          sourceLang,
+          targetLang,
+          model: selectedModel,
+          reconnectCount,
+        });
+
+        if (stableResetTimer) {
+          clearTimeout(stableResetTimer);
+        }
+        stableResetTimer = setTimeout(() => {
+          stableResetTimer = null;
+          if (!closedByClient && activeSession === session) {
+            reconnectCount = 0;
+          }
+        }, LIVE_STABLE_RESET_MS);
+        stableResetTimer.unref();
       } catch (err) {
-        const { message } = extractErrorMessage(err);
-        sendJson(clientWs, { type: "error", message });
-        clientWs.close(1011, "Upstream live connection failed");
+        if (connectTimeoutId) {
+          clearTimeout(connectTimeoutId);
+          connectTimeoutId = null;
+        }
+        isConnecting = false;
+        if (!closedByClient && clientWs.readyState === WebSocket.OPEN) {
+          logUpstreamError("ws:live:connect", err);
+          const { message } = extractErrorMessage(err);
+          sendJson(clientWs, { type: "error", message });
+          clientWs.close(1011, "Upstream live connection failed");
+        }
       }
     };
 
@@ -1076,19 +2497,26 @@ async function startServer(): Promise<void> {
   // ============================================================
   // Multi-Device Room WebSocket (/api/room-ws)
   // Supports Scenario 1 (1 Speaker + Bluetooth Mic -> 5-10 Listeners)
-  // & Scenario 2 (2-Language Group Dialogue with Floor Lock)
+  // & Scenario 2 (2-4 Language Group Dialogue with Floor Lock)
   // ============================================================
   roomWss.on("connection", (ws, req) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-    const roomCode = (url.searchParams.get("room") ?? "")
-      .toUpperCase()
-      .replace(/[^A-Z0-9-]/g, "");
-    const name = (url.searchParams.get("name") ?? "Guest").trim().slice(0, 32) || "Guest";
-    const roleParam = url.searchParams.get("role") === "speaker" ? "speaker" : "listener";
-    const isHost = url.searchParams.get("host") === "1";
+    ws.on("error", (err) => {
+      logUpstreamError("ws:room:client", err);
+    });
+
+    const url = new URL(
+      req.url ?? "/",
+      `http://${req.headers.host ?? "localhost"}`
+    );
+    const roomCode = normalizeRoomCode(url.searchParams.get("room") ?? "");
+    const name =
+      (url.searchParams.get("name") ?? "Guest").trim().slice(0, 32) || "Guest";
+    const roleParam: ParticipantRole =
+      url.searchParams.get("role") === "speaker" ? "speaker" : "listener";
+    const hostToken = url.searchParams.get("hostToken") ?? "";
     const langParam = url.searchParams.get("lang");
 
-    const room = rooms.get(roomCode);
+    const room = roomCode ? rooms.get(roomCode) : undefined;
     if (!room) {
       sendJson(ws, {
         type: "room:error",
@@ -1098,20 +2526,47 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const roomLangs = room.languages.length >= 2 ? room.languages : ALL_ROOM_LANGS;
+    if (room.clients.size >= MAX_PARTICIPANTS_PER_ROOM) {
+      sendJson(ws, {
+        type: "room:error",
+        message: `Room "${roomCode}" is full (maximum ${MAX_PARTICIPANTS_PER_ROOM} participants).`,
+      });
+      ws.close(4008, "Room is full");
+      return;
+    }
+
+    const isAuthenticatedHost = timingSafeTokenMatch(hostToken, room.hostToken);
+
+    let effectiveRole: ParticipantRole;
+    let effectiveIsHost: boolean;
+    if (room.mode === "dialogue") {
+      effectiveRole = "speaker";
+      effectiveIsHost = isAuthenticatedHost;
+    } else {
+      const hasExistingSpeaker = Array.from(room.clients.values()).some(
+        (c) => c.role === "speaker"
+      );
+      if (isAuthenticatedHost && roleParam === "speaker" && !hasExistingSpeaker) {
+        effectiveRole = "speaker";
+        effectiveIsHost = true;
+      } else {
+        effectiveRole = "listener";
+        effectiveIsHost = false;
+      }
+    }
+
+    const roomLangs =
+      room.languages.length >= 2 ? room.languages : [...ALL_ROOM_LANGUAGES];
     const firstNonHostLang: LangCode =
       roomLangs.find((c) => c !== room.hostLanguage) ?? roomLangs[0];
     const defaultLang: LangCode =
       room.mode === "broadcast"
-        ? roleParam === "speaker"
+        ? effectiveRole === "speaker"
           ? room.hostLanguage
           : firstNonHostLang
-        : isHost
+        : effectiveIsHost
           ? room.hostLanguage
           : firstNonHostLang;
-
-    const effectiveRole: ParticipantRole =
-      room.mode === "dialogue" ? "speaker" : roleParam;
 
     let safeLang: LangCode = defaultLang;
     if (isValidLang(langParam)) {
@@ -1132,24 +2587,217 @@ async function startServer(): Promise<void> {
       name,
       role: effectiveRole,
       language: safeLang,
-      isHost: isHost || room.clients.size === 0,
+      isHost: effectiveIsHost,
       ws,
     };
 
     room.clients.set(clientId, client);
     room.lastActiveAt = Date.now();
 
+    // Send full history only to the joining client; broadcast compact meta state to existing peers
     sendJson(ws, {
       type: "room:init",
       selfId: clientId,
       room: serializeRoom(room),
     });
-    broadcastToRoom(room, {
-      type: "room:state",
-      room: serializeRoom(room),
-    });
+    broadcastToRoom(
+      room,
+      {
+        type: "room:state",
+        room: serializeRoomMeta(room),
+      },
+      { excludeClientId: clientId }
+    );
 
-    const handleSpeakTurn = async (payload: {
+    const releaseClientFloorIfHeld = () => {
+      if (room.mode === "dialogue" && room.floorHolderId === client.id) {
+        clearFloorTimer(room);
+        room.floorHolderId = null;
+        broadcastToRoom(room, {
+          type: "room:state",
+          room: serializeRoomMeta(room),
+        });
+      }
+    };
+
+    const executeSpeakTurn = async (
+      myTurnId: number,
+      payload: {
+        audioBase64?: string;
+        mimeType?: string;
+        text?: string;
+        voiceName?: string;
+      }
+    ) => {
+      if (!rooms.has(room.roomCode)) return;
+      room.lastActiveAt = Date.now();
+
+      const sourceLang =
+        room.mode === "broadcast" ? room.hostLanguage : client.language;
+
+      // Determine active target languages across connected participants (translate ONCE per unique target)
+      const activeTargets = new Set<LangCode>();
+      for (const peer of room.clients.values()) {
+        if (
+          peer.id !== client.id &&
+          peer.language !== sourceLang &&
+          roomLangs.includes(peer.language)
+        ) {
+          activeTargets.add(peer.language);
+        }
+      }
+      // If no peers in another language have joined yet, fall back to another room language so the speaker can test live
+      if (activeTargets.size === 0) {
+        const fallback = roomLangs.find((c) => c !== sourceLang);
+        if (fallback) {
+          activeTargets.add(fallback);
+        }
+      }
+      const targetLangs: LangCode[] = Array.from(activeTargets);
+
+      const releaseDialogueFloorIfOwned = () => {
+        if (
+          room.mode === "dialogue" &&
+          room.floorHolderId === client.id &&
+          room.activeTurnId === myTurnId
+        ) {
+          clearFloorTimer(room);
+          room.floorHolderId = null;
+          broadcastToRoom(room, {
+            type: "room:state",
+            room: serializeRoomMeta(room),
+          });
+        }
+      };
+
+      if (!hasConfiguredApiKey()) {
+        releaseDialogueFloorIfOwned();
+        sendJson(ws, { type: "room:error", message: API_KEY_MISSING_MSG });
+        return;
+      }
+
+      broadcastToRoom(room, {
+        type: "room:translating",
+        speakerId: client.id,
+        speakerName: client.name,
+        sourceLang,
+      });
+
+      const turnAc = new AbortController();
+      const turnDeadline = setTimeout(() => {
+        turnAc.abort(
+          Object.assign(new Error("Translation turn timed out."), {
+            status: 504,
+            name: "TimeoutError",
+          })
+        );
+      }, ROOM_TURN_TIMEOUT_MS);
+      turnDeadline.unref();
+
+      try {
+        const result = await translateAudioMultiTarget({
+          audioBase64: payload.audioBase64,
+          mimeType: payload.mimeType ?? "audio/wav",
+          textInput: payload.text,
+          sourceLang,
+          targetLangs,
+          glossary: room.glossary,
+          abortSignal: turnAc.signal,
+        });
+
+        clearTimeout(turnDeadline);
+
+        if (!rooms.has(room.roomCode)) return;
+
+        if (!result.hasSpeech || Object.keys(result.translations).length === 0) {
+          releaseDialogueFloorIfOwned();
+          broadcastToRoom(room, { type: "room:translating_done" });
+          return;
+        }
+
+        const message: RoomMessage = {
+          id: `msg-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
+          offsetSeconds: Math.max(
+            0,
+            Math.floor((Date.now() - room.createdAt) / 1000)
+          ),
+          speakerId: client.id,
+          speakerName: client.name,
+          sourceLang,
+          sourceText: result.sourceTranscript,
+          translations: result.translations,
+        };
+
+        room.messages.push(message);
+        if (room.messages.length > 200) {
+          room.messages = room.messages.slice(-200);
+        }
+
+        // Release dialogue floor only if this turn is still the active turn
+        if (
+          room.mode === "dialogue" &&
+          room.floorHolderId === client.id &&
+          room.activeTurnId === myTurnId
+        ) {
+          clearFloorTimer(room);
+          room.floorHolderId = null;
+        }
+
+        // Emit captions immediately before TTS completes for lower latency
+        broadcastToRoom(room, { type: "room:translating_done" });
+        broadcastToRoom(room, {
+          type: "room:message",
+          message,
+          audioByLang: {},
+          room: serializeRoomMeta(room),
+        });
+
+        // Stream synthesized TTS asynchronously per target language directly to matching listeners
+        const voiceName = payload.voiceName ?? "Kore";
+        const ttsTasks = Object.entries(result.translations).map(
+          async ([langKey, item]) => {
+            const hasMatchingPeer = Array.from(room.clients.values()).some(
+              (c) => c.id !== client.id && c.language === langKey
+            );
+            if (!hasMatchingPeer) return;
+
+            try {
+              const tts = await synthesizeSpeechWav(
+                item.translatedText,
+                langKey as LangCode,
+                voiceName,
+                { timeoutMs: 8_000, maxAttempts: 1 }
+              );
+              if (!rooms.has(room.roomCode)) return;
+              const encodedAudio = JSON.stringify({
+                type: "room:audio",
+                messageId: message.id,
+                targetLang: langKey,
+                audioBase64: tts.audioBase64,
+                mimeType: tts.mimeType,
+              });
+              for (const peer of room.clients.values()) {
+                if (peer.id !== client.id && peer.language === langKey) {
+                  safeSendEncoded(peer.ws, encodedAudio, { isAudio: true });
+                }
+              }
+            } catch (ttsErr) {
+              logUpstreamError(`ws:room:tts:${langKey}`, ttsErr);
+            }
+          }
+        );
+        void Promise.allSettled(ttsTasks);
+      } catch (err) {
+        clearTimeout(turnDeadline);
+        logUpstreamError("ws:room:turn", err);
+        const { message } = extractErrorMessage(err);
+        releaseDialogueFloorIfOwned();
+        broadcastToRoom(room, { type: "room:translating_done" });
+        sendJson(ws, { type: "room:error", message });
+      }
+    };
+
+    const enqueueSpeakTurn = (payload: {
       audioBase64?: string;
       mimeType?: string;
       text?: string;
@@ -1174,130 +2822,47 @@ async function startServer(): Promise<void> {
           });
           return;
         }
+        if (room.pendingTurns > 0) {
+          sendJson(ws, {
+            type: "room:error",
+            message:
+              "A translation turn is already in progress. Please wait a moment.",
+          });
+          return;
+        }
         if (!room.floorHolderId) {
           room.floorHolderId = client.id;
           broadcastToRoom(room, {
             type: "room:state",
-            room: serializeRoom(room),
+            room: serializeRoomMeta(room),
           });
         }
-      }
-
-      const sourceLang =
-        room.mode === "broadcast" ? room.hostLanguage : client.language;
-
-      // Determine active target languages across connected participants (translate ONCE per unique target!)
-      const activeTargets = new Set<LangCode>();
-      for (const peer of room.clients.values()) {
-        if (
-          peer.id !== client.id &&
-          peer.language !== sourceLang &&
-          roomLangs.includes(peer.language)
-        ) {
-          activeTargets.add(peer.language);
-        }
-      }
-      // If no peers in another language have joined yet, fall back to another room language so the speaker can test live
-      if (activeTargets.size === 0) {
-        const fallback = roomLangs.find((c) => c !== sourceLang);
-        if (fallback) {
-          activeTargets.add(fallback);
-        }
-      }
-      const targetLangs: LangCode[] = Array.from(activeTargets);
-
-      const releaseDialogueFloor = () => {
-        if (room.mode === "dialogue" && room.floorHolderId === client.id) {
-          room.floorHolderId = null;
-          broadcastToRoom(room, {
-            type: "room:state",
-            room: serializeRoom(room),
-          });
-        }
-      };
-
-      if (!hasConfiguredApiKey()) {
-        releaseDialogueFloor();
-        sendJson(ws, { type: "room:error", message: API_KEY_MISSING_MSG });
+        clearFloorTimer(room);
+      } else if (room.pendingTurns >= MAX_BROADCAST_QUEUED_TURNS) {
+        sendJson(ws, {
+          type: "room:error",
+          message: "Speech queue is temporarily full. Please pause briefly.",
+        });
         return;
       }
 
-      broadcastToRoom(room, {
-        type: "room:translating",
-        speakerId: client.id,
-        speakerName: client.name,
-        sourceLang,
-      });
+      room.pendingTurns += 1;
+      const myTurnId = ++room.activeTurnId;
 
-      try {
-        const result = await translateAudioMultiTarget({
-          audioBase64: payload.audioBase64,
-          mimeType: payload.mimeType ?? "audio/wav",
-          textInput: payload.text,
-          sourceLang,
-          targetLangs,
-          glossary: room.glossary,
+      room.turnChain = room.turnChain
+        .then(() => executeSpeakTurn(myTurnId, payload))
+        .catch(() => {
+          // Errors handled inside executeSpeakTurn
+        })
+        .finally(() => {
+          room.pendingTurns = Math.max(0, room.pendingTurns - 1);
         });
-
-        if (!result.hasSpeech || Object.keys(result.translations).length === 0) {
-          releaseDialogueFloor();
-          broadcastToRoom(room, { type: "room:translating_done" });
-          return;
-        }
-
-        // Synthesize spoken audio ONCE per active target language in parallel
-        const voiceName = payload.voiceName ?? "Kore";
-        const audioByLang: Record<string, string> = {};
-        await Promise.all(
-          Object.entries(result.translations).map(async ([langKey, item]) => {
-            try {
-              const tts = await synthesizeSpeechWav(
-                item.translatedText,
-                langKey as LangCode,
-                voiceName
-              );
-              audioByLang[langKey] = tts.audioBase64;
-            } catch {
-              // Keep caption broadcast even if TTS temporarily fails
-            }
-          })
-        );
-
-        const message: ServerRoomMessage = {
-          id: `msg-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
-          offsetSeconds: Math.max(0, Math.floor((Date.now() - room.createdAt) / 1000)),
-          speakerId: client.id,
-          speakerName: client.name,
-          sourceLang,
-          sourceText: result.sourceTranscript,
-          translations: result.translations,
-        };
-
-        room.messages.push(message);
-        if (room.messages.length > 200) {
-          room.messages = room.messages.slice(-200);
-        }
-
-        // Release dialogue floor automatically after turn finishes
-        if (room.mode === "dialogue" && room.floorHolderId === client.id) {
-          room.floorHolderId = null;
-        }
-
-        broadcastToRoom(room, {
-          type: "room:message",
-          message,
-          audioByLang,
-          room: serializeRoom(room),
-        });
-      } catch (err) {
-        const { message } = extractErrorMessage(err);
-        releaseDialogueFloor();
-        broadcastToRoom(room, { type: "room:translating_done" });
-        sendJson(ws, { type: "room:error", message });
-      }
     };
 
+    const heartbeat = attachHeartbeat(ws);
+
     ws.on("message", (raw) => {
+      heartbeat.markAlive();
       try {
         const msg = JSON.parse(raw.toString()) as {
           type?: string;
@@ -1314,24 +2879,39 @@ async function startServer(): Promise<void> {
         }
 
         if (msg.type === "participant:update") {
+          let changed = false;
           if (isValidLang(msg.language) && roomLangs.includes(msg.language)) {
             if (room.mode === "dialogue" || client.role === "listener") {
-              client.language = msg.language;
+              if (client.language !== msg.language) {
+                client.language = msg.language;
+                changed = true;
+              }
             }
           }
-          broadcastToRoom(room, {
-            type: "room:state",
-            room: serializeRoom(room),
-          });
+          if (changed) {
+            room.lastActiveAt = Date.now();
+            broadcastToRoom(room, {
+              type: "room:state",
+              room: serializeRoomMeta(room),
+            });
+          } else {
+            // Unchanged or disallowed update: echo state only back to sender
+            sendJson(ws, {
+              type: "room:state",
+              room: serializeRoomMeta(room),
+            });
+          }
           return;
         }
 
         if (msg.type === "floor:claim") {
-          if (room.mode === "broadcast" && client.role !== "speaker") {
-            sendJson(ws, {
-              type: "room:error",
-              message: "Only the main speaker can claim the microphone in Broadcast mode.",
-            });
+          if (room.mode === "broadcast") {
+            if (client.role !== "speaker") {
+              sendJson(ws, {
+                type: "room:error",
+                message: "Only the main speaker can broadcast in this room.",
+              });
+            }
             return;
           }
           if (room.floorHolderId && room.floorHolderId !== client.id) {
@@ -1342,44 +2922,62 @@ async function startServer(): Promise<void> {
             });
             return;
           }
+          room.lastActiveAt = Date.now();
           room.floorHolderId = client.id;
+          startFloorTimer(room, client.id);
           broadcastToRoom(room, {
             type: "room:state",
-            room: serializeRoom(room),
+            room: serializeRoomMeta(room),
           });
           return;
         }
 
         if (msg.type === "floor:release") {
+          if (room.mode === "broadcast") {
+            return;
+          }
           if (room.floorHolderId === client.id) {
+            clearFloorTimer(room);
             room.floorHolderId = null;
             broadcastToRoom(room, {
               type: "room:state",
-              room: serializeRoom(room),
+              room: serializeRoomMeta(room),
             });
           }
           return;
         }
 
-        if (
-          msg.type === "room:speak_audio" &&
-          typeof msg.audioBase64 === "string" &&
-          msg.audioBase64.length >= 100
-        ) {
-          void handleSpeakTurn({
+        if (msg.type === "room:speak_audio") {
+          if (typeof msg.audioBase64 !== "string" || msg.audioBase64.length < 100) {
+            releaseClientFloorIfHeld();
+            return;
+          }
+          if (msg.audioBase64.length > MAX_AUDIO_BASE64_ROOM) {
+            releaseClientFloorIfHeld();
+            sendJson(ws, {
+              type: "room:error",
+              message: "Audio clip exceeds the maximum size for room translation.",
+            });
+            return;
+          }
+          enqueueSpeakTurn({
             audioBase64: msg.audioBase64,
-            mimeType:
-              typeof msg.mimeType === "string" && msg.mimeType.startsWith("audio/")
-                ? msg.mimeType
-                : "audio/wav",
+            mimeType: isAllowedAudioMimeType(msg.mimeType)
+              ? msg.mimeType
+              : "audio/wav",
             voiceName: msg.voiceName,
           });
           return;
         }
 
-        if (msg.type === "room:speak_text" && typeof msg.text === "string" && msg.text.trim()) {
-          void handleSpeakTurn({
-            text: msg.text.trim().slice(0, 1500),
+        if (msg.type === "room:speak_text") {
+          const trimmed = typeof msg.text === "string" ? msg.text.trim() : "";
+          if (!trimmed) {
+            releaseClientFloorIfHeld();
+            return;
+          }
+          enqueueSpeakTurn({
+            text: trimmed.slice(0, 1500),
             voiceName: msg.voiceName,
           });
           return;
@@ -1389,38 +2987,190 @@ async function startServer(): Promise<void> {
       }
     });
 
-    const roomHeartbeat = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.ping();
-      }
-    }, 25000);
-
     ws.on("close", () => {
-      clearInterval(roomHeartbeat);
+      heartbeat.stop();
       room.clients.delete(clientId);
       room.lastActiveAt = Date.now();
       if (room.floorHolderId === clientId) {
+        clearFloorTimer(room);
         room.floorHolderId = null;
       }
       broadcastToRoom(room, {
         type: "room:state",
-        room: serializeRoom(room),
+        room: serializeRoomMeta(room),
       });
     });
   });
 
-  app.all("/api", (_req, res) => {
-    res.status(404).json({ error: "API endpoint not found." });
-  });
-  app.all("/api/*", (_req, res) => {
-    res.status(404).json({ error: "API endpoint not found." });
-  });
-
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, "dist");
-    app.use(express.static(distPath));
-    app.get("*", (_req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
+    const distPrefix = distPath.endsWith(path.sep) ? distPath : distPath + path.sep;
+    const indexHtmlPath = path.join(distPath, "index.html");
+    const STATIC_EXT_RE = /\.(?:js|css|map|png|svg|ico|webmanifest|json|woff2)$/i;
+
+    // Pre-compressed static asset middleware for /assets/* and /manifest.webmanifest
+    app.use((req, res, next) => {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        next();
+        return;
+      }
+      const reqPath = req.path;
+      const isAsset = reqPath.startsWith("/assets/");
+      const isManifest = reqPath === "/manifest.webmanifest";
+      if (!isAsset && !isManifest) {
+        next();
+        return;
+      }
+      if (reqPath.endsWith(".br") || reqPath.endsWith(".gz")) {
+        next();
+        return;
+      }
+
+      const encodings = parseAcceptedEncodings(req.headers["accept-encoding"]);
+      if (encodings.length === 0) {
+        next();
+        return;
+      }
+
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(reqPath);
+      } catch {
+        next();
+        return;
+      }
+      if (decodedPath.includes("\0")) {
+        res.status(400).type("text/plain; charset=utf-8").send("Bad path.");
+        return;
+      }
+
+      const relPath = decodedPath.replace(/^\/+/, "");
+      const targetFile = path.resolve(distPath, relPath);
+      if (!targetFile.startsWith(distPrefix)) {
+        res.status(403).type("text/plain; charset=utf-8").send("Forbidden.");
+        return;
+      }
+
+      const contentType = STATIC_MIME_TYPES[path.extname(targetFile).toLowerCase()];
+      if (!contentType) {
+        next();
+        return;
+      }
+
+      void (async () => {
+        for (const encoding of encodings) {
+          const ext = encoding === "br" ? ".br" : ".gz";
+          const compressedFile = targetFile + ext;
+          if (!compressedFile.startsWith(distPrefix)) continue;
+          try {
+            const stat = await fs.promises.stat(compressedFile);
+            if (!stat.isFile()) continue;
+
+            res.setHeader("Content-Encoding", encoding);
+            res.vary("Accept-Encoding");
+            res.setHeader("Content-Type", contentType);
+            res.setHeader(
+              "Cache-Control",
+              isAsset ? "public, max-age=31536000, immutable" : "no-cache"
+            );
+            res.sendFile(
+              compressedFile,
+              { dotfiles: "deny", cacheControl: false },
+              (err) => {
+                if (err && !res.headersSent) {
+                  next();
+                }
+              }
+            );
+            return;
+          } catch {
+            // Try next encoding or fall through to uncompressed file
+          }
+        }
+        next();
+      })();
+    });
+
+    // Immutable hashed assets: missing /assets/* MUST return 404 (never index.html)
+    app.use(
+      "/assets",
+      express.static(path.join(distPath, "assets"), {
+        maxAge: "1y",
+        immutable: true,
+        fallthrough: false,
+      }),
+      (
+        err: unknown,
+        _req: express.Request,
+        res: express.Response,
+        _next: express.NextFunction
+      ) => {
+        if (res.headersSent) return;
+        const status =
+          err && typeof err === "object"
+            ? (err as { status?: number; statusCode?: number }).status ??
+              (err as { statusCode?: number }).statusCode ??
+              404
+            : 404;
+        res
+          .status(status >= 400 && status < 600 ? status : 404)
+          .type("text/plain; charset=utf-8")
+          .send("Asset not found.");
+      }
+    );
+
+    // Other static dist files with explicit cache policies
+    app.use(
+      express.static(distPath, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, "/");
+          const baseName = path.basename(normalized);
+          if (baseName === "sw.js") {
+            res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          } else if (
+            baseName === "index.html" ||
+            baseName === "manifest.webmanifest"
+          ) {
+            res.setHeader("Cache-Control", "no-cache");
+          } else if (normalized.includes("/icons/")) {
+            res.setHeader("Cache-Control", "public, max-age=86400");
+          }
+        },
+      })
+    );
+
+    // Missing /icons/* or any unknown static asset extension returns 404, never index.html
+    app.use((req, res, next) => {
+      if (req.path.startsWith("/icons/") || STATIC_EXT_RE.test(req.path)) {
+        res.status(404).type("text/plain; charset=utf-8").send("Not found.");
+        return;
+      }
+      next();
+    });
+
+    // SPA fallback: serve index.html with no-cache (compressed via zlib middleware when >= 1024 bytes)
+    app.get("*", (req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
+      if (
+        req.method === "GET" &&
+        pickAcceptedEncoding(req.headers["accept-encoding"])
+      ) {
+        void fs.promises
+          .readFile(indexHtmlPath, "utf8")
+          .then((html) => {
+            if (!res.headersSent) {
+              res.type("text/html; charset=utf-8").send(html);
+            }
+          })
+          .catch(() => {
+            if (!res.headersSent) {
+              res.sendFile(indexHtmlPath);
+            }
+          });
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   } else {
     const { createServer: createViteServer } = await import("vite");
@@ -1431,9 +3181,98 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   }
 
+  // Final fallback error handler (non-API routes) so raw stack traces are never sent
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (res.headersSent) return;
+      if (err && typeof err === "object") {
+        const errObj = err as { type?: string; status?: number; statusCode?: number };
+        const status = errObj.status ?? errObj.statusCode;
+        if (errObj.type === "entity.parse.failed") {
+          res.status(400).json({ error: "Invalid JSON request body." });
+          return;
+        }
+        if (errObj.type === "entity.too.large" || status === 413) {
+          res.status(413).json({ error: "Request payload is too large." });
+          return;
+        }
+      }
+      logUpstreamError("http:unhandled", err);
+      res.status(500).type("text/plain; charset=utf-8").send("Internal server error.");
+    }
+  );
+
+  const shutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[server] Received ${signal}, shutting down gracefully...`);
+
+    clearInterval(roomEvictionTimer);
+    clearInterval(rateLimiterPruneTimer);
+    clearInterval(ttsCachePruneTimer);
+
+    for (const closeUpstream of activeLiveClosers) {
+      try {
+        closeUpstream();
+      } catch {
+        // Ignore upstream close errors
+      }
+    }
+    activeLiveClosers.clear();
+
+    for (const ws of liveWss.clients) {
+      try {
+        ws.close(1001, "Server shutting down");
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
+    for (const ws of roomWss.clients) {
+      try {
+        ws.close(1001, "Server shutting down");
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
+
+    for (const room of rooms.values()) {
+      clearFloorTimer(room);
+    }
+
+    const forceExitTimer = setTimeout(() => {
+      console.error("[server] Forced shutdown after 8s timeout.");
+      process.exit(1);
+    }, 8_000);
+    forceExitTimer.unref();
+
+    server.close(() => {
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`MMQTranslator server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-void startServer();
+startServer().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

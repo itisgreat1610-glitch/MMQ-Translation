@@ -10,14 +10,20 @@ import {
   SlidersHorizontal,
   ChevronDown,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import {
   LANGUAGES,
-  SAMPLE_PHRASES,
   getDirectionKey,
   type PairId,
   type TranslationDirection,
 } from "../utils/languagePairs";
+import { SAMPLE_PHRASES } from "../utils/samplePhrases";
+import {
+  playBase64Audio,
+  unlockSharedAudioPlayback,
+  type ActiveAudioPlayback,
+} from "../utils/audioPlayback";
 import type { TranslationSession } from "../utils/transcriptExport";
 import { LanguagePairBar } from "./LanguagePairBar";
 
@@ -61,23 +67,38 @@ export function DirectTextView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
 
-  const activeTtsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activePlaybackRef = useRef<ActiveAudioPlayback | null>(null);
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const abortTranslation = () => {
+    if (translateAbortRef.current) {
+      translateAbortRef.current.abort();
+      translateAbortRef.current = null;
+    }
+  };
 
   const stopSpeakingAudio = () => {
-    if (activeTtsAudioRef.current) {
-      try {
-        activeTtsAudioRef.current.pause();
-      } catch {
-        // Ignore pause errors
-      }
-      activeTtsAudioRef.current = null;
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+    if (activePlaybackRef.current) {
+      activePlaybackRef.current.cancel();
+      activePlaybackRef.current = null;
     }
     setIsSpeaking(false);
   };
 
   useEffect(() => {
     return () => {
+      abortTranslation();
       stopSpeakingAudio();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -93,7 +114,11 @@ export function DirectTextView({
       return;
     }
 
+    abortTranslation();
     stopSpeakingAudio();
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+
     setErrorMsg(null);
     setSavedNotice(false);
     setIsTranslating(true);
@@ -102,6 +127,7 @@ export function DirectTextView({
       const response = await fetch("/api/translate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           text: textToTranslate,
           sourceLang: direction.source,
@@ -119,6 +145,8 @@ export function DirectTextView({
         error?: string;
       };
 
+      if (controller.signal.aborted) return;
+
       if (!response.ok) {
         throw new Error(data.error ?? `Translation failed (${response.status})`);
       }
@@ -129,22 +157,38 @@ export function DirectTextView({
         registerNotes: data.registerNotes ?? "",
       });
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setErrorMsg(
         err instanceof Error ? err.message : "Translation request failed."
       );
     } finally {
-      setIsTranslating(false);
+      if (translateAbortRef.current === controller) {
+        translateAbortRef.current = null;
+        setIsTranslating(false);
+      }
     }
   };
 
   const handleSpeak = async () => {
     if (!result?.translatedText || isSpeaking) return;
+    unlockSharedAudioPlayback();
+    stopSpeakingAudio();
+
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
+
     setErrorMsg(null);
     setIsSpeaking(true);
     try {
       const response = await fetch("/api/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           text: result.translatedText,
           targetLang: direction.target,
@@ -155,25 +199,36 @@ export function DirectTextView({
         audioBase64?: string;
         error?: string;
       };
+      if (controller.signal.aborted) return;
+
       if (!response.ok || !data.audioBase64) {
         throw new Error(data.error ?? "Speech synthesis failed.");
       }
-      const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
-      activeTtsAudioRef.current = audio;
-      const done = () => {
-        if (activeTtsAudioRef.current === audio) {
-          activeTtsAudioRef.current = null;
-        }
+
+      const playback = playBase64Audio({ audioBase64: data.audioBase64 });
+      activePlaybackRef.current = playback;
+      await playback.finished;
+      if (activePlaybackRef.current === playback) {
+        activePlaybackRef.current = null;
+      }
+      if (!controller.signal.aborted) {
         setIsSpeaking(false);
-      };
-      audio.onended = done;
-      audio.onerror = done;
-      await audio.play();
+      }
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       stopSpeakingAudio();
       setErrorMsg(
         err instanceof Error ? err.message : "Could not synthesize speech."
       );
+    } finally {
+      if (ttsAbortRef.current === controller) {
+        ttsAbortRef.current = null;
+      }
     }
   };
 
@@ -182,7 +237,13 @@ export function DirectTextView({
     try {
       await navigator.clipboard.writeText(result.translatedText);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       // Clipboard blocked
     }
@@ -218,6 +279,8 @@ export function DirectTextView({
   };
 
   const handleSwapWithCarry = () => {
+    abortTranslation();
+    setIsTranslating(false);
     stopSpeakingAudio();
     if (result?.translatedText) {
       setSourceText(result.translatedText);
@@ -233,6 +296,8 @@ export function DirectTextView({
         direction={direction}
         disabled={isTranslating}
         onSelectPair={(id) => {
+          abortTranslation();
+          setIsTranslating(false);
           stopSpeakingAudio();
           setResult(null);
           setErrorMsg(null);
@@ -287,7 +352,7 @@ export function DirectTextView({
 
         <AnimatePresence initial={false}>
           {showOptions && (
-            <motion.div
+            <m.div
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: "auto" }}
               exit={{ opacity: 0, height: 0 }}
@@ -319,7 +384,7 @@ export function DirectTextView({
                   />
                 </div>
               </div>
-            </motion.div>
+            </m.div>
           )}
         </AnimatePresence>
       </div>
@@ -380,7 +445,7 @@ export function DirectTextView({
                 ))}
               </div>
 
-              <motion.button
+              <m.button
                 type="button"
                 whileTap={{ scale: 0.98 }}
                 disabled={isTranslating}
@@ -398,7 +463,7 @@ export function DirectTextView({
                     <span>Translate</span>
                   </>
                 )}
-              </motion.button>
+              </m.button>
             </div>
           </div>
         </div>

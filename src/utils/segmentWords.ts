@@ -60,12 +60,29 @@ export function fallbackSplit(text: string, lang: LangCode): WordPiece[] {
   }));
 }
 
+const segmenterCache = new Map<LangCode, Intl.Segmenter>();
+
+function getSegmenter(lang: LangCode): Intl.Segmenter | null {
+  if (typeof Intl === "undefined" || typeof Intl.Segmenter !== "function") {
+    return null;
+  }
+  const cached = segmenterCache.get(lang);
+  if (cached) return cached;
+  try {
+    const segmenter = new Intl.Segmenter(BCP47[lang], { granularity: "word" });
+    segmenterCache.set(lang, segmenter);
+    return segmenter;
+  } catch {
+    return null;
+  }
+}
+
 /** Splits a sentence into word pieces; the pieces always re-join to `text`. */
 export function splitWords(text: string, lang: LangCode): WordPiece[] {
   if (!text) return [];
-  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+  const segmenter = getSegmenter(lang);
+  if (segmenter) {
     try {
-      const segmenter = new Intl.Segmenter(BCP47[lang], { granularity: "word" });
       const pieces: WordPiece[] = [];
       for (const seg of segmenter.segment(text)) {
         pieces.push({ text: seg.segment, wordLike: Boolean(seg.isWordLike) });

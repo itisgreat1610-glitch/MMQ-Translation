@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { Mic, MicOff } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 import { LANGUAGES, type LangCode, type TranslationDirection } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
 import { registerEnergyTarget } from "../utils/voiceEnergy";
@@ -69,7 +70,11 @@ export function headlineText(
  * The visible, animated copy is aria-hidden; one polite live region announces
  * the change once (no duplicate announcement while the old line exits).
  */
-export function StateHeadline({ text }: { text: string }) {
+export const StateHeadline = memo(function StateHeadline({
+  text,
+}: {
+  text: string;
+}) {
   const reduce = useReducedMotion();
   return (
     <h1 className="font-editorial text-3xl text-[#181613] sm:text-4xl">
@@ -81,7 +86,7 @@ export function StateHeadline({ text }: { text: string }) {
         className="relative block overflow-hidden py-[0.14em] -my-[0.14em]"
       >
         <AnimatePresence mode="popLayout" initial={false}>
-          <motion.span
+          <m.span
             key={text}
             className="block"
             initial={reduce ? false : { y: "110%" }}
@@ -90,12 +95,12 @@ export function StateHeadline({ text }: { text: string }) {
             transition={reduce ? { duration: 0 } : { duration: 0.5, ease: EASE_OUT_QUINT }}
           >
             {text}
-          </motion.span>
+          </m.span>
         </AnimatePresence>
       </span>
     </h1>
   );
-}
+});
 
 /**
  * Huge faint decorative greeting watermark in the hearing language, clipped by
@@ -103,7 +108,11 @@ export function StateHeadline({ text }: { text: string }) {
  * wash never triggers body-text contrast alerts or hijacks LCP.
  * Opacity-only cross-fade on direction change; never animates continuously.
  */
-export function GhostGreeting({ target }: { target: LangCode }) {
+export const GhostGreeting = memo(function GhostGreeting({
+  target,
+}: {
+  target: LangCode;
+}) {
   const reduce = useReducedMotion();
   const isKhmer = target === "km";
   return (
@@ -112,7 +121,7 @@ export function GhostGreeting({ target }: { target: LangCode }) {
       className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[inherit]"
     >
       <AnimatePresence initial={false}>
-        <motion.svg
+        <m.svg
           key={target}
           role="presentation"
           focusable="false"
@@ -139,35 +148,37 @@ export function GhostGreeting({ target }: { target: LangCode }) {
           >
             {GHOST_GREETINGS[target]}
           </text>
-        </motion.svg>
+        </m.svg>
       </AnimatePresence>
     </div>
   );
-}
+});
 
 /**
  * The live orb: a conic ring (source colour into target colour) that rotates
- * only while the session is live and the mic is open. It registers itself on
- * the energy bus so its scale and glow follow the voice without React renders.
+ * on the GPU compositor only while the session is live and the mic is open.
+ * An outer ring wrapper registers on the energy bus so scale & opacity pulse
+ * follow the voice without React renders or clashing with the rotation transform.
  */
-export function LiveOrb({ paused }: { paused: boolean }) {
-  const ref = useRef<HTMLSpanElement>(null);
+export const LiveOrb = memo(function LiveOrb({ paused }: { paused: boolean }) {
+  const ringWrapRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
-    const el = ref.current;
+    const el = ringWrapRef.current;
     if (!el) return;
     return registerEnergyTarget(el);
   }, []);
 
   return (
     <span
-      ref={ref}
       aria-hidden="true"
       data-testid="live-orb"
       data-paused={paused ? "true" : "false"}
       className="live-orb"
     >
-      <span className="live-orb__ring" />
+      <span ref={ringWrapRef} className="live-orb__ring-wrap">
+        <span className="live-orb__ring" />
+      </span>
       <span className="live-orb__core">
         {paused ? (
           <MicOff className="h-5 w-5 text-[#B45309]" />
@@ -177,4 +188,4 @@ export function LiveOrb({ paused }: { paused: boolean }) {
       </span>
     </span>
   );
-}
+});

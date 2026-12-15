@@ -1,4 +1,4 @@
-const CACHE_NAME = "mmqtranslator-shell-v1";
+const CACHE_NAME = "mmqtranslator-shell-__MMQ_SW_VERSION__";
 const PRECACHE_URLS = [
   "/",
   "/manifest.webmanifest",
@@ -6,12 +6,26 @@ const PRECACHE_URLS = [
   "/icons/icon-512.png",
 ];
 
-function isStaticAsset(pathname) {
+function isHashedAsset(pathname) {
+  return pathname.startsWith("/assets/");
+}
+
+function isMutableStaticAsset(pathname) {
   return (
-    pathname.startsWith("/assets/") ||
     pathname.startsWith("/icons/") ||
     pathname === "/manifest.webmanifest"
   );
+}
+
+function isCacheableStaticResponse(response) {
+  if (!response || !response.ok || response.type !== "basic") {
+    return false;
+  }
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("text/html")) {
+    return false;
+  }
+  return true;
 }
 
 self.addEventListener("install", (event) => {
@@ -61,7 +75,7 @@ self.addEventListener("fetch", (event) => {
 
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: "no-cache" })
         .then((response) => {
           if (response && response.ok && response.type === "basic") {
             const copy = response.clone();
@@ -79,13 +93,35 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (isStaticAsset(url.pathname)) {
+  if (isHashedAsset(url.pathname)) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) {
+          return cached;
+        }
+        try {
+          const response = await fetch(request);
+          if (isCacheableStaticResponse(response)) {
+            const copy = response.clone();
+            event.waitUntil(cache.put(request, copy));
+          }
+          return response;
+        } catch {
+          return Response.error();
+        }
+      })
+    );
+    return;
+  }
+
+  if (isMutableStaticAsset(url.pathname)) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(request);
         const networkPromise = fetch(request)
           .then((response) => {
-            if (response && response.ok && response.type === "basic") {
+            if (isCacheableStaticResponse(response)) {
               const copy = response.clone();
               return cache.put(request, copy).then(() => response);
             }

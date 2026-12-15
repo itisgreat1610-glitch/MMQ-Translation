@@ -134,11 +134,20 @@ export function pcm16ToFloat32(input: Int16Array): Float32Array<ArrayBuffer> {
   return output;
 }
 
+interface Uint8ArrayWithToBase64 extends Uint8Array {
+  toBase64?: () => string;
+}
+
 export function bytesToBase64(bytes: Uint8Array): string {
+  const native = bytes as Uint8ArrayWithToBase64;
+  if (typeof native.toBase64 === "function") {
+    return native.toBase64();
+  }
   let binary = "";
-  const chunkSize = 0x8000;
+  const chunkSize = 0x2000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
   }
   return btoa(binary);
 }

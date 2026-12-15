@@ -1,6 +1,7 @@
-import { useRef } from "react";
+import { memo, useRef } from "react";
 import { Play } from "lucide-react";
-import { motion, useReducedMotion } from "motion/react";
+import { useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 import {
   LANGUAGES,
   type TranslationDirection,
@@ -46,7 +47,7 @@ function MicroLabel({
   );
 }
 
-function SegmentBlock({
+const SegmentBlock = memo(function SegmentBlock({
   segment,
   isNew,
   isPlaying,
@@ -55,14 +56,14 @@ function SegmentBlock({
   segment: TranscriptSegment;
   isNew: boolean;
   isPlaying: boolean;
-  onReplay: () => void;
+  onReplay: (segment: TranscriptSegment) => void;
 }) {
   const reduce = useReducedMotion();
   const animate = isNew && !reduce;
   return (
-    <motion.article
-      initial={animate ? { opacity: 0, y: 12, filter: "blur(6px)" } : false}
-      animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+    <m.article
+      initial={animate ? { opacity: 0, y: 12 } : false}
+      animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.7, ease: EASE_OUT_QUINT }}
       className="px-6 py-7 sm:px-10"
       data-testid="caption-segment"
@@ -91,7 +92,7 @@ function SegmentBlock({
           <button
             type="button"
             disabled={isPlaying}
-            onClick={onReplay}
+            onClick={() => onReplay(segment)}
             className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-[#0D5C4B]/20 bg-white px-4 py-1.5 text-sm font-semibold text-[#0D5C4B] whitespace-nowrap shrink-0 transition-colors hover:bg-[#E8F3EF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
           >
             {isPlaying ? (
@@ -123,9 +124,9 @@ function SegmentBlock({
           </p>
         )}
       </div>
-    </motion.article>
+    </m.article>
   );
-}
+});
 
 function DraftBlock({
   direction,
@@ -274,7 +275,7 @@ export function CaptionList({
           segment={segment}
           isNew={!initialIds.current.has(segment.id)}
           isPlaying={replayingId === segment.id}
-          onReplay={() => onReplay(segment)}
+          onReplay={onReplay}
         />
       ))}
 

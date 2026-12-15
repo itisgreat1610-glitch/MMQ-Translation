@@ -6,6 +6,12 @@ server.js
 .env.*
 !.env.example
 .aistudio
+.redesign-shots
+docs
+bun.lock
+README.md
+**/*.test.ts
+mmq-translator.zip
 *.zip
 *.log
 coverage

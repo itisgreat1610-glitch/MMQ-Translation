@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { useReducedMotion } from "motion/react";
 import { LANGUAGES, type LangCode } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
@@ -19,7 +19,7 @@ const GLYPH_POOLS: Record<LangCode, string> = {
  * that keeps re-shuffling. Frames are written through a ref (`textContent`),
  * never React state. Under reduced motion it is plain static text.
  */
-export function GlyphDecode({
+export const GlyphDecode = memo(function GlyphDecode({
   source,
   target,
 }: {
@@ -81,4 +81,4 @@ export function GlyphDecode({
       </span>
     </div>
   );
-}
+});

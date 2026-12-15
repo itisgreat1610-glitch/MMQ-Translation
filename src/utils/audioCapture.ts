@@ -45,6 +45,8 @@ export async function startNoiseReducedCapture(options: {
   deviceId?: string;
   noiseReduction: NoiseReductionLevel;
   onAudioFrame: (frame: NoiseGateResult) => void;
+  context?: AudioContext;
+  onFallbackToDefault?: () => void;
 }): Promise<NoiseReducedCapture> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error(
@@ -55,26 +57,50 @@ export async function startNoiseReducedCapture(options: {
   let currentLevel: NoiseReductionLevel = options.noiseReduction;
   const gateState = createNoiseGateState();
 
-  const audioConstraints: MediaTrackConstraints = {
+  const baseConstraints: MediaTrackConstraints = {
     channelCount: 1,
     echoCancellation: true,
     noiseSuppression: currentLevel !== "off",
     autoGainControl: true,
-    ...(options.deviceId ? { deviceId: { exact: options.deviceId } } : {}),
   };
 
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: audioConstraints,
-  });
-
-  const context = new AudioContext();
+  let stream: MediaStream;
   try {
-    await context.resume();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: options.deviceId
+        ? { ...baseConstraints, deviceId: { exact: options.deviceId } }
+        : baseConstraints,
+    });
+  } catch (err) {
+    const errName =
+      err && typeof err === "object" && "name" in err
+        ? String((err as { name?: unknown }).name)
+        : "";
+    if (
+      options.deviceId &&
+      (errName === "OverconstrainedError" || errName === "NotFoundError")
+    ) {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: baseConstraints,
+      });
+      options.onFallbackToDefault?.();
+    } else {
+      throw err;
+    }
+  }
+
+  const context = options.context ?? new AudioContext();
+  try {
+    if (context.state !== "running") {
+      await context.resume();
+    }
   } catch (err) {
     for (const track of stream.getTracks()) {
       track.stop();
     }
-    void context.close();
+    if (context.state !== "closed") {
+      void context.close().catch(() => {});
+    }
     throw err;
   }
 
@@ -99,17 +125,18 @@ export async function startNoiseReducedCapture(options: {
   compressor.release.value = 0.18;
 
   const applyFilterTuning = (level: NoiseReductionLevel) => {
+    const nyquistSafeMax = context.sampleRate / 2 - 100;
     if (level === "off") {
       highPass.frequency.value = 20;
-      lowPass.frequency.value = Math.min(20000, context.sampleRate / 2 - 100);
+      lowPass.frequency.value = Math.min(7600, nyquistSafeMax);
       compressor.ratio.value = 1;
     } else if (level === "balanced") {
       highPass.frequency.value = 95;
-      lowPass.frequency.value = 7400;
+      lowPass.frequency.value = Math.min(7400, nyquistSafeMax);
       compressor.ratio.value = 3.0;
     } else {
       highPass.frequency.value = 135;
-      lowPass.frequency.value = 6800;
+      lowPass.frequency.value = Math.min(6800, nyquistSafeMax);
       compressor.ratio.value = 4.0;
     }
   };
@@ -134,10 +161,10 @@ export async function startNoiseReducedCapture(options: {
 
   processor.onaudioprocess = (event) => {
     const rawChannel = event.inputBuffer.getChannelData(0);
-    const samples16k = resampleTo16k(
-      new Float32Array(rawChannel),
-      context.sampleRate
-    );
+    const samples16k =
+      context.sampleRate === 16000
+        ? new Float32Array(rawChannel)
+        : resampleTo16k(rawChannel, context.sampleRate);
     const gated = applyNoiseGate(samples16k, currentLevel, gateState);
     options.onAudioFrame(gated);
   };
@@ -151,6 +178,7 @@ export async function startNoiseReducedCapture(options: {
       applyFilterTuning(level);
     },
     stop() {
+      processor.onaudioprocess = null;
       try {
         processor.disconnect();
         zeroGain.disconnect();
@@ -165,7 +193,9 @@ export async function startNoiseReducedCapture(options: {
       for (const track of stream.getTracks()) {
         track.stop();
       }
-      void context.close();
+      if (context.state !== "closed") {
+        void context.close().catch(() => {});
+      }
     },
   };
 }

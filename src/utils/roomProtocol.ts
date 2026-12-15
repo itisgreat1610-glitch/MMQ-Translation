@@ -19,6 +19,8 @@ export interface RoomTranslationOutput {
   phoneticGuide?: string;
 }
 
+export type RoomTranslation = RoomTranslationOutput;
+
 export interface RoomMessage {
   id: string;
   offsetSeconds: number;
@@ -41,6 +43,20 @@ export interface RoomSnapshot {
   floorHolderName: string | null;
   participants: RoomParticipant[];
   messages: RoomMessage[];
+}
+
+export type RoomMetaSnapshot = Omit<RoomSnapshot, "messages"> & {
+  messages?: RoomMessage[];
+};
+
+export interface RoomPublicInfo {
+  roomCode: string;
+  mode: RoomMode;
+  pairId: PairId;
+  hostLanguage: LangCode;
+  languages: LangCode[];
+  participantCount: number;
+  createdAt: number;
 }
 
 export function normalizeRoomCode(raw: string): string {

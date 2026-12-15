@@ -15,9 +15,8 @@
      app root wrapper in App.tsx whenever `direction` changes.
    - --lang-b: Hearing (target) language `field` colour. Set inline alongside
      --lang-a so CSS gradients and rings can cross-blend smoothly in OKLCH.
-   - --ring-angle: Conic-gradient rotation angle for the live Start orb ring.
-   - --energy: Live voice amplitude (0..1), written imperatively by JS via
-     documentElement.style.setProperty without triggering React re-renders.
+   - --energy: Live voice amplitude (0..1), written imperatively by JS onto
+     registered target elements without triggering React re-renders.
    - --ease-out-quint / --ease-out-expo: Shared restrained motion curves.
 
    Typed @property registrations allow browsers to interpolate custom
@@ -38,12 +37,6 @@
   syntax: "<color>";
   inherits: true;
   initial-value: #E0637A;
-}
-
-@property --ring-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
 }
 
 @property --energy {
@@ -81,9 +74,12 @@
   z-index: 0;
   pointer-events: none;
   contain: strict;
-  will-change: opacity, transform;
   opacity: calc(0.56 + var(--energy) * 0.44);
   transform-origin: center center;
+}
+
+.language-field[data-active="true"] {
+  will-change: opacity, transform;
 }
 
 .language-field__glow {
@@ -256,7 +252,6 @@
 }
 
 .live-orb {
-  --energy: 0;
   position: relative;
   display: inline-block;
   flex: none;
@@ -265,13 +260,26 @@
   border-radius: 9999px;
 }
 
+.live-orb__ring-wrap {
+  --energy: 0;
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  opacity: calc(0.75 + var(--energy) * 0.25);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .live-orb__ring-wrap {
+    transform: scale(calc(1 + var(--energy) * 0.1));
+  }
+}
+
 .live-orb__ring {
   position: absolute;
   inset: 0;
   border-radius: 9999px;
   padding: 3px;
   background: conic-gradient(
-    from var(--ring-angle),
     var(--lang-a),
     var(--lang-b),
     var(--lang-a)
@@ -283,11 +291,9 @@
   mask:
     linear-gradient(#000 0 0) content-box exclude,
     linear-gradient(#000 0 0);
-  opacity: calc(0.75 + var(--energy) * 0.25);
-  transform: scale(calc(1 + var(--energy) * 0.1));
 }
 
-.live-orb[data-paused="true"] .live-orb__ring {
+.live-orb[data-paused="true"] .live-orb__ring-wrap {
   opacity: 0.35;
   transform: none;
 }
@@ -329,14 +335,18 @@
 }
 
 @keyframes ring-spin {
+  from {
+    transform: rotate(0deg);
+  }
   to {
-    --ring-angle: 360deg;
+    transform: rotate(360deg);
   }
 }
 
 /* Motion only while live and unpaused; reduced motion keeps the ring still. */
 @media (prefers-reduced-motion: no-preference) {
   .live-orb[data-paused="false"] .live-orb__ring {
+    will-change: transform;
     animation: ring-spin 6s linear infinite;
   }
 }

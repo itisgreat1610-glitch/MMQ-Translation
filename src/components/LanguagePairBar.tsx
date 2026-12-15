@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { ArrowLeftRight } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, useReducedMotion } from "motion/react";
+import * as m from "motion/react-m";
 import {
   LANGUAGE_PAIRS,
   LANGUAGES,
@@ -18,7 +19,7 @@ interface LanguagePairBarProps {
 
 const EASE_OUT_QUINT = [0.22, 1, 0.36, 1] as const;
 
-export function LanguagePairBar({
+export const LanguagePairBar = memo(function LanguagePairBar({
   direction,
   onSelectPair,
   onSwap,
@@ -59,7 +60,7 @@ export function LanguagePairBar({
             const dotB = LANGUAGE_THEME[pair.langB].field;
 
             return (
-              <motion.button
+              <m.button
                 key={pair.id}
                 type="button"
                 disabled={disabled}
@@ -90,7 +91,7 @@ export function LanguagePairBar({
                   />
                 </span>
                 <span>{pair.label}</span>
-              </motion.button>
+              </m.button>
             );
           })}
         </div>
@@ -107,7 +108,7 @@ export function LanguagePairBar({
             </span>
             <div className="relative overflow-hidden py-1 -my-1">
               <AnimatePresence mode="popLayout" initial={false}>
-                <motion.div
+                <m.div
                   key={direction.source}
                   data-testid="speaking-language"
                   initial={
@@ -130,13 +131,13 @@ export function LanguagePairBar({
                   <span className="block font-mono text-[10px] min-[360px]:text-[11px] uppercase tracking-[0.08em] min-[360px]:tracking-[0.15em] text-[#181613]/65">
                     {sourceMeta.name}
                   </span>
-                </motion.div>
+                </m.div>
               </AnimatePresence>
             </div>
           </div>
 
           {/* Switch pill button */}
-          <motion.button
+          <m.button
             type="button"
             whileTap={prefersReducedMotion || disabled ? undefined : { scale: 0.97 }}
             disabled={disabled}
@@ -144,7 +145,7 @@ export function LanguagePairBar({
             aria-label={`Switch languages between ${sourceMeta.name} and ${targetMeta.name}`}
             className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border border-[#181613]/12 bg-white px-2.5 min-[360px]:px-3.5 sm:px-4 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-50"
           >
-            <motion.span
+            <m.span
               aria-hidden="true"
               data-testid="switch-icon"
               animate={{ rotate: swapCount * 180 }}
@@ -152,9 +153,9 @@ export function LanguagePairBar({
               className="inline-flex items-center justify-center"
             >
               <ArrowLeftRight className="h-4 w-4 text-[#0D5C4B]" />
-            </motion.span>
+            </m.span>
             <span className="hidden min-[360px]:inline">Switch</span>
-          </motion.button>
+          </m.button>
 
           {/* Hearing side */}
           <div className="min-w-0 text-right">
@@ -166,7 +167,7 @@ export function LanguagePairBar({
             </span>
             <div className="relative overflow-hidden py-1 -my-1">
               <AnimatePresence mode="popLayout" initial={false}>
-                <motion.div
+                <m.div
                   key={direction.target}
                   data-testid="hearing-language"
                   initial={
@@ -192,7 +193,7 @@ export function LanguagePairBar({
                   <span className="block font-mono text-[10px] min-[360px]:text-[11px] uppercase tracking-[0.08em] min-[360px]:tracking-[0.15em] text-[#181613]/65">
                     {targetMeta.name}
                   </span>
-                </motion.div>
+                </m.div>
               </AnimatePresence>
             </div>
           </div>
@@ -200,4 +201,4 @@ export function LanguagePairBar({
       </div>
     </section>
   );
-}
+});

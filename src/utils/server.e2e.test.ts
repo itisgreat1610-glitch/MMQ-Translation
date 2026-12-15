@@ -170,18 +170,53 @@ test("Broadcast rooms align pairId for vi/en/zh hosts, support 4 languages, enfo
   assert.equal(createRes.status, 201);
   const created = (await createRes.json()) as {
     roomCode: string;
+    hostToken: string;
     room: { pairId: string; hostLanguage: string; languages: string[] };
   };
   assert.equal(created.room.hostLanguage, "vi");
   assert.equal(created.room.pairId, "km-vi");
   assert.deepEqual(created.room.languages, ["km", "vi", "zh", "en"]);
+  assert.ok(typeof created.hostToken === "string" && created.hostToken.length >= 16);
 
-  // Host joins
+  // Public lookup returns join metadata only (no messages, participants, or glossary leaked)
+  const lookupRes = await fetch(`${baseUrl}/api/rooms/${created.roomCode}`);
+  assert.equal(lookupRes.status, 200);
+  const lookupBody = (await lookupRes.json()) as { room: Record<string, unknown> };
+  assert.equal(lookupBody.room.roomCode, created.roomCode);
+  assert.equal(lookupBody.room.mode, "broadcast");
+  assert.deepEqual(lookupBody.room.languages, ["km", "vi", "zh", "en"]);
+  assert.equal("messages" in lookupBody.room, false);
+  assert.equal("participants" in lookupBody.room, false);
+  assert.equal("glossary" in lookupBody.room, false);
+
+  // Legitimate host joins with hostToken -> granted speaker & isHost
   const hostWs = new WebSocket(
-    `${wsBaseUrl}/api/room-ws?room=${created.roomCode}&name=Host&role=speaker&host=1&lang=vi`
+    `${wsBaseUrl}/api/room-ws?room=${created.roomCode}&name=Host&role=speaker&host=1&hostToken=${encodeURIComponent(created.hostToken)}&lang=vi`
   );
   const hostInit = await nextWsMessage(hostWs, (m) => m.type === "room:init");
   assert.equal((hostInit.room as { roomCode: string }).roomCode, created.roomCode);
+  const hostId = hostInit.selfId as string;
+  const hostEntry = (
+    hostInit.room as { participants: Array<{ id: string; role: string; isHost: boolean }> }
+  ).participants.find((p) => p.id === hostId);
+  assert.equal(hostEntry?.role, "speaker");
+  assert.equal(hostEntry?.isHost, true);
+
+  // Spoofed speaker without hostToken -> downgraded to listener and cannot broadcast
+  const spoofWs = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${created.roomCode}&name=Spoofer&role=speaker&host=1&lang=vi`
+  );
+  const spoofInit = await nextWsMessage(spoofWs, (m) => m.type === "room:init");
+  const spoofId = spoofInit.selfId as string;
+  const spoofEntry = (
+    spoofInit.room as { participants: Array<{ id: string; role: string; isHost: boolean }> }
+  ).participants.find((p) => p.id === spoofId);
+  assert.equal(spoofEntry?.role, "listener");
+  assert.equal(spoofEntry?.isHost, false);
+  spoofWs.send(JSON.stringify({ type: "room:speak_text", text: "Hijack attempt" }));
+  const spoofErr = await nextWsMessage(spoofWs, (m) => m.type === "room:error");
+  assert.match(String(spoofErr.message ?? ""), /Listeners cannot broadcast/i);
+  spoofWs.close();
 
   // Chinese listener joins (?lang=zh) -> accepted as "zh"
   const listenerZhWs = new WebSocket(
@@ -523,4 +558,133 @@ test("Live Translate WebSocket rejects missing API key and unknown WS upgrade pa
         badWs.on("error", reject);
       })
   );
+});
+
+test("Production HTTP security headers, Brotli pre-compression, immutable assets, 404 missing assets, and JSON 413", async () => {
+  const rootRes = await fetch(`${baseUrl}/`, { headers: { "Accept-Encoding": "br, gzip" } });
+  assert.equal(rootRes.status, 200);
+  assert.equal(rootRes.headers.get("x-powered-by"), null);
+  assert.equal(rootRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(rootRes.headers.get("x-frame-options"), "DENY");
+  assert.equal(rootRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+  assert.equal(rootRes.headers.get("cache-control"), "no-cache");
+
+  const html = await rootRes.text();
+  const jsMatch = html.match(/\/assets\/[^"']+\.js/);
+  assert.ok(jsMatch, "Expected hashed JS asset link in index.html");
+
+  const assetRes = await fetch(`${baseUrl}${jsMatch[0]}`, {
+    headers: { "Accept-Encoding": "br, gzip" },
+  });
+  assert.equal(assetRes.status, 200);
+  assert.equal(assetRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  assert.equal(assetRes.headers.get("content-encoding"), "br");
+
+  // Missing asset returns 404 (never 200 text/html SPA fallback)
+  const missingRes = await fetch(`${baseUrl}/assets/nonexistent-old-hash.js`);
+  assert.equal(missingRes.status, 404);
+  assert.doesNotMatch(missingRes.headers.get("content-type") ?? "", /text\/html/i);
+
+  // Service worker has no-store headers and build-stamped version
+  const swRes = await fetch(`${baseUrl}/sw.js`);
+  assert.equal(swRes.status, 200);
+  assert.equal(swRes.headers.get("cache-control"), "no-cache, no-store, must-revalidate");
+  const swCode = await swRes.text();
+  assert.equal(swCode.includes("__MMQ_SW_VERSION__"), false);
+
+  // /api/health has Cache-Control: no-store
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  assert.equal(healthRes.headers.get("cache-control"), "no-store");
+
+  // Oversized JSON payload to /api/translate (>64KB) returns JSON 413 (not HTML)
+  const hugeBody = JSON.stringify({ text: "a".repeat(80_000), sourceLang: "km", targetLang: "vi" });
+  const bigRes = await fetch(`${baseUrl}/api/translate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: hugeBody,
+  });
+  assert.equal(bigRes.status, 413);
+  assert.match(bigRes.headers.get("content-type") ?? "", /application\/json/i);
+  const bigJson = (await bigRes.json()) as { error?: string };
+  assert.ok(bigJson.error);
+});
+
+test("WebSocket hardening: cross-origin rejected, short-audio releases Dialogue floor, compact room:state, and oversized frames do not crash server", async () => {
+  // 1. Cross-origin WS upgrade rejected with 403
+  await assert.rejects(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const crossWs = new WebSocket(`${wsBaseUrl}/api/live-translate?sourceLang=km&targetLang=vi`, {
+          headers: { Origin: "https://evil.example" },
+        });
+        crossWs.on("open", () => {
+          crossWs.close();
+          resolve();
+        });
+        crossWs.on("error", reject);
+      })
+  );
+
+  // 2. Short-audio / empty-text turns release Dialogue floor cleanly (no deadlock) + compact room:state
+  const createRes = await fetch(`${baseUrl}/api/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "dialogue", languages: ["km", "vi", "en"], hostLanguage: "km" }),
+  });
+  assert.equal(createRes.status, 201);
+  const { roomCode, hostToken } = (await createRes.json()) as { roomCode: string; hostToken: string };
+
+  const wsA = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${roomCode}&name=Alice&role=speaker&host=1&hostToken=${encodeURIComponent(hostToken)}&lang=km`
+  );
+  const initA = await nextWsMessage(wsA, (m) => m.type === "room:init");
+  const idA = initA.selfId as string;
+
+  const wsB = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${roomCode}&name=Bob&role=speaker&host=0&lang=en`
+  );
+  await nextWsMessage(wsB, (m) => m.type === "room:init");
+
+  // Claim floor -> state broadcast should omit heavy `messages` array
+  const claimedP = nextWsMessage(
+    wsB,
+    (m) => m.type === "room:state" && (m.room as { floorHolderId: string | null }).floorHolderId === idA
+  );
+  wsA.send(JSON.stringify({ type: "floor:claim" }));
+  const claimedMsg = await claimedP;
+  assert.equal("messages" in (claimedMsg.room as Record<string, unknown>), false);
+
+  // Send too-short audio (< 100 base64 chars) -> floor MUST release cleanly!
+  const releasedP = nextWsMessage(
+    wsB,
+    (m) => m.type === "room:state" && (m.room as { floorHolderId: string | null }).floorHolderId === null
+  );
+  wsA.send(JSON.stringify({ type: "room:speak_audio", audioBase64: "AAAA", mimeType: "audio/wav" }));
+  const releasedMsg = await releasedP;
+  assert.equal((releasedMsg.room as { floorHolderId: string | null }).floorHolderId, null);
+
+  // Malformed JSON frame does not crash room socket or server
+  wsA.send("{not-json");
+
+  // 3. Oversized payload (>64KB) on /api/live-translate closes socket cleanly without crashing server
+  const liveWs = new WebSocket(`${wsBaseUrl}/api/live-translate?sourceLang=km&targetLang=vi`);
+  await new Promise<void>((resolve) => {
+    liveWs.on("open", () => {
+      try {
+        liveWs.send("x".repeat(90_000));
+      } catch {
+        // Ignore client write error
+      }
+    });
+    liveWs.on("close", () => resolve());
+    liveWs.on("error", () => resolve());
+    setTimeout(resolve, 1500);
+  });
+
+  // Server must still be completely healthy
+  const healthAfter = await fetch(`${baseUrl}/api/health`);
+  assert.equal(healthAfter.status, 200);
+
+  wsA.close();
+  wsB.close();
 });

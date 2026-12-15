@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { memo, useEffect, useMemo, useRef } from "react";
 import { useReducedMotion } from "motion/react";
 import type { LangCode } from "../utils/languagePairs";
 import { splitWords } from "../utils/segmentWords";
@@ -15,7 +15,7 @@ const STAGGER_MS = 40;
  * unchanged: copy/paste and screen readers still see one continuous sentence.
  * Spans stay `inline` so Khmer/Chinese shaping and line breaking are untouched.
  */
-export function TranslatedText({
+export const TranslatedText = memo(function TranslatedText({
   text,
   lang,
   reveal = false,
@@ -99,4 +99,4 @@ export function TranslatedText({
       })}
     </p>
   );
-}
+});

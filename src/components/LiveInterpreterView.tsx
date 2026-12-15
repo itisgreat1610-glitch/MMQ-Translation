@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   Mic,
   MicOff,
@@ -14,7 +14,8 @@ import {
   SlidersHorizontal,
   ChevronDown,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import {
   LANGUAGES,
   type PairId,
@@ -41,12 +42,17 @@ import {
   type NoiseReducedCapture,
 } from "../utils/audioCapture";
 import {
+  playBase64Audio,
+  unlockSharedAudioPlayback,
+  type ActiveAudioPlayback,
+} from "../utils/audioPlayback";
+import {
   computeVoiceBandEnergy,
   mapSpectrumToWaveformBars,
   publishVoiceEnergy,
   smoothVoiceEnergy,
 } from "../utils/voiceEnergy";
-import { directionColors } from "../utils/languageTheme";
+import { directionColors, LANGUAGE_THEME } from "../utils/languageTheme";
 import {
   buildBridgeWaveformColors,
   mapWaveformLevel,
@@ -60,8 +66,7 @@ import {
   headlineText,
   resolveHeadlineState,
 } from "./LiveHeader";
-import { LANGUAGE_THEME } from "../utils/languageTheme";
-import { trackAudioPlayback } from "../utils/playbackProgress";
+import { publishPlayback } from "../utils/playbackProgress";
 import type { DemoOverrideState } from "../dev/demoState";
 
 interface LiveInterpreterViewProps {
@@ -102,6 +107,75 @@ const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
   { id: "strong", label: "Strong" },
 ];
 
+interface SessionTimerBarProps {
+  startTimeMs: number | null;
+  isActive: boolean;
+  maxSeconds: number;
+  onLimitReached: () => void;
+  demoElapsedSeconds: number | null;
+}
+
+const SessionTimerBar = memo(function SessionTimerBar({
+  startTimeMs,
+  isActive,
+  maxSeconds,
+  onLimitReached,
+  demoElapsedSeconds,
+}: SessionTimerBarProps) {
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const onLimitReachedRef = useRef(onLimitReached);
+
+  useEffect(() => {
+    onLimitReachedRef.current = onLimitReached;
+  }, [onLimitReached]);
+
+  useEffect(() => {
+    if (!isActive || startTimeMs === null || demoElapsedSeconds !== null) {
+      return;
+    }
+
+    const computeElapsed = () =>
+      Math.max(0, Math.floor((Date.now() - startTimeMs) / 1000));
+
+    const initial = computeElapsed();
+    setElapsedSeconds(Math.min(maxSeconds, initial));
+
+    const intervalId = window.setInterval(() => {
+      const next = computeElapsed();
+      if (next >= maxSeconds) {
+        setElapsedSeconds(maxSeconds);
+        window.clearInterval(intervalId);
+        onLimitReachedRef.current();
+      } else {
+        setElapsedSeconds(next);
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [isActive, startTimeMs, maxSeconds, demoElapsedSeconds]);
+
+  const displaySeconds =
+    demoElapsedSeconds !== null ? demoElapsedSeconds : elapsedSeconds;
+  const progressPct = Math.min(100, (displaySeconds / maxSeconds) * 100);
+
+  return (
+    <div className="flex items-center gap-3 text-sm text-[#524E46]">
+      <span className="font-mono font-medium tabular-nums text-[#181613]">
+        {formatClock(displaySeconds)}
+      </span>
+      <div className="h-2 w-24 sm:w-28 overflow-hidden rounded-full bg-[#EFECE4]">
+        <div
+          className="h-full rounded-full bg-[#0D5C4B] transition-all duration-300"
+          style={{ width: `${progressPct}%` }}
+        />
+      </div>
+      <span className="text-xs font-medium text-[#635D54]">60m max</span>
+    </div>
+  );
+});
+
 export function LiveInterpreterView({
   direction,
   onSelectPair,
@@ -121,7 +195,8 @@ export function LiveInterpreterView({
   const [isOutputMuted, setIsOutputMuted] = useState(false);
   const [voice, setVoice] = useState("Kore");
   const [glossary, setGlossary] = useState("");
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [sessionStartMs, setSessionStartMs] = useState<number | null>(null);
+  const [isTimerActive, setIsTimerActive] = useState(false);
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [liveInputDraft, setLiveInputDraft] = useState("");
   const [liveOutputDraft, setLiveOutputDraft] = useState("");
@@ -132,15 +207,22 @@ export function LiveInterpreterView({
   const [replayingId, setReplayingId] = useState<string | null>(null);
   const [demoOverride, setDemoOverride] = useState<DemoOverrideState | null>(null);
 
+  const isMountedRef = useRef(true);
+  const isStartingRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const wsPingIntervalRef = useRef<number | null>(null);
   const captureRef = useRef<NoiseReducedCapture | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const scheduledSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const streamSpeakingTailTimerRef = useRef<number | null>(null);
   const nextStartTimeRef = useRef<number>(0);
-  const activeHtmlAudioRef = useRef<HTMLAudioElement | null>(null);
-  const timerRef = useRef<number | null>(null);
+  const activePlaybackRef = useRef<ActiveAudioPlayback | null>(null);
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const replayAbortRef = useRef<AbortController | null>(null);
   const rafRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const paintedIdleRef = useRef(false);
   const energyRef = useRef<number>(0);
   const lastWrittenEnergyRef = useRef<number>(0);
   const waveformColorsRef = useRef<string[]>(
@@ -164,12 +246,11 @@ export function LiveInterpreterView({
   const isMicPausedRef = useRef(false);
   const isOutputMutedRef = useRef(false);
   const isSpeakingBackRef = useRef(false);
+  const replayingIdRef = useRef<string | null>(null);
   // State mirror of isSpeakingBackRef so the headline can react (the ref alone never re-renders).
   const [isSpeakingBack, setIsSpeakingBackState] = useState(false);
-  const setSpeakingBack = (value: boolean) => {
-    isSpeakingBackRef.current = value;
-    setIsSpeakingBackState(value);
-  };
+
+  const sessionStartMsRef = useRef<number | null>(null);
   const elapsedRef = useRef(0);
   const inputDraftRef = useRef("");
   const outputDraftRef = useRef("");
@@ -188,28 +269,40 @@ export function LiveInterpreterView({
   const pendingQueueRef = useRef<Promise<void>>(Promise.resolve());
   const sessionActiveRef = useRef(false);
 
-  useEffect(() => {
-    void listAudioInputDevices().then(setAudioInputs);
+  const getElapsedSeconds = useCallback(() => {
+    if (sessionStartMsRef.current !== null) {
+      elapsedRef.current = Math.max(
+        0,
+        Math.floor((Date.now() - sessionStartMsRef.current) / 1000)
+      );
+    }
+    return elapsedRef.current;
+  }, []);
+
+  const refreshAudioInputs = useCallback(() => {
+    void listAudioInputDevices().then((devices) => {
+      if (isMountedRef.current) {
+        setAudioInputs(devices);
+      }
+    });
   }, []);
 
   useEffect(() => {
-    isMicPausedRef.current = isMicPaused;
-  }, [isMicPaused]);
+    refreshAudioInputs();
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.addEventListener) return;
+    const handleDeviceChange = () => {
+      refreshAudioInputs();
+    };
+    mediaDevices.addEventListener("devicechange", handleDeviceChange);
+    return () => {
+      mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+    };
+  }, [refreshAudioInputs]);
 
   useEffect(() => {
     isOutputMutedRef.current = isOutputMuted;
   }, [isOutputMuted]);
-
-  useEffect(() => {
-    directionRef.current = direction;
-    if (direction.source === "km") {
-      setEngineMode("precision");
-    }
-    refreshWaveformPalette(true);
-    if (!sessionActiveRef.current) {
-      drawIdleWaveform();
-    }
-  }, [direction]);
 
   useEffect(() => {
     voiceRef.current = voice;
@@ -227,32 +320,30 @@ export function LiveInterpreterView({
     captureRef.current?.setNoiseReduction(noiseReduction);
   }, [noiseReduction]);
 
-  const refreshWaveformPalette = (preferTargetInline = false) => {
-    const fallback = directionColors(directionRef.current);
-    let colorA = "";
-    let colorB = "";
-    if (typeof document !== "undefined") {
-      const root =
-        document.querySelector<HTMLElement>(".language-field-root") ??
-        document.documentElement;
-      if (preferTargetInline) {
-        colorA = root.style.getPropertyValue("--lang-a").trim();
-        colorB = root.style.getPropertyValue("--lang-b").trim();
-      }
-      if (!colorA || !colorB) {
-        const computed = getComputedStyle(root);
-        colorA = colorA || computed.getPropertyValue("--lang-a").trim();
-        colorB = colorB || computed.getPropertyValue("--lang-b").trim();
-      }
-    }
+  const refreshWaveformPalette = useCallback(() => {
+    const palette = directionColors(directionRef.current);
     waveformColorsRef.current = buildBridgeWaveformColors(
-      colorA || fallback.a,
-      colorB || fallback.b,
+      palette.a,
+      palette.b,
       WAVEFORM_BAR_COUNT
     );
-  };
+  }, []);
 
-  const syncCanvasBackingStore = (canvas: HTMLCanvasElement) => {
+  const getCanvasContext = useCallback((): CanvasRenderingContext2D | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      canvasCtxRef.current = null;
+      return null;
+    }
+    if (canvasCtxRef.current && canvasCtxRef.current.canvas === canvas) {
+      return canvasCtxRef.current;
+    }
+    const ctx = canvas.getContext("2d");
+    canvasCtxRef.current = ctx;
+    return ctx;
+  }, []);
+
+  const syncCanvasBackingStore = useCallback((canvas: HTMLCanvasElement) => {
     const rect = canvas.getBoundingClientRect();
     const cssWidth = Math.max(60, Math.round(rect.width) || 261);
     const cssHeight = Math.max(20, Math.round(rect.height) || 28);
@@ -267,65 +358,191 @@ export function LiveInterpreterView({
       canvas.height = backingH;
     }
     canvasMetricsRef.current = { width: cssWidth, height: cssHeight, dpr };
-  };
+  }, []);
 
-  const drawWaveformBars = (levels: readonly number[], isIdle = false) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+  const drawWaveformBars = useCallback(
+    (levels: readonly number[], isIdle = false) => {
+      const ctx = getCanvasContext();
+      if (!ctx) return;
 
-    const { width, height, dpr } = canvasMetricsRef.current;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+      const { width, height, dpr } = canvasMetricsRef.current;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
 
-    const barCount = WAVEFORM_BAR_COUNT;
-    const exactWidth = barCount * 3 + (barCount - 1) * 3; // 261px (3px bar + 3px gap)
-    let barWidth = 3;
-    let gap = 3;
-    let startX = 0;
+      const barCount = WAVEFORM_BAR_COUNT;
+      const exactWidth = barCount * 3 + (barCount - 1) * 3; // 261px (3px bar + 3px gap)
+      let barWidth = 3;
+      let gap = 3;
+      let startX = 0;
 
-    if (width >= exactWidth) {
-      startX = (width - exactWidth) / 2;
-    } else {
-      const unit = width / (barCount * 2 - 1);
-      barWidth = unit;
-      gap = unit;
-    }
-
-    const radius = barWidth / 2;
-    const minH = 4.5;
-    const maxH = Math.max(minH, height - 4);
-    const colors = waveformColorsRef.current;
-    const hasRoundRect = typeof ctx.roundRect === "function";
-
-    lastWaveformLevelsRef.current = isIdle ? null : levels;
-
-    for (let i = 0; i < barCount; i++) {
-      const { normalized, alpha } = mapWaveformLevel(levels[i] ?? 0);
-      const barH = minH + normalized * (maxH - minH);
-      const x = startX + i * (barWidth + gap);
-      const y = (height - barH) / 2;
-
-      ctx.fillStyle = colors[i] ?? "#0D5C4B";
-      ctx.globalAlpha = alpha;
-      if (hasRoundRect) {
-        ctx.beginPath();
-        ctx.roundRect(x, y, barWidth, barH, radius);
-        ctx.fill();
+      if (width >= exactWidth) {
+        startX = (width - exactWidth) / 2;
       } else {
-        ctx.fillRect(x, y, barWidth, barH);
+        const unit = width / (barCount * 2 - 1);
+        barWidth = unit;
+        gap = unit;
       }
-    }
-    ctx.globalAlpha = 1;
-  };
 
-  const drawIdleWaveform = () => {
+      const radius = barWidth / 2;
+      const minH = 4.5;
+      const maxH = Math.max(minH, height - 4);
+      const colors = waveformColorsRef.current;
+      const hasRoundRect = typeof ctx.roundRect === "function";
+
+      lastWaveformLevelsRef.current = isIdle ? null : levels;
+      paintedIdleRef.current = isIdle;
+
+      for (let i = 0; i < barCount; i++) {
+        const { normalized, alpha } = mapWaveformLevel(levels[i] ?? 0);
+        const barH = minH + normalized * (maxH - minH);
+        const x = startX + i * (barWidth + gap);
+        const y = (height - barH) / 2;
+
+        ctx.fillStyle = colors[i] ?? "#0D5C4B";
+        ctx.globalAlpha = alpha;
+        if (hasRoundRect) {
+          ctx.beginPath();
+          ctx.roundRect(x, y, barWidth, barH, radius);
+          ctx.fill();
+        } else {
+          ctx.fillRect(x, y, barWidth, barH);
+        }
+      }
+      ctx.globalAlpha = 1;
+    },
+    [getCanvasContext]
+  );
+
+  const drawIdleWaveform = useCallback(() => {
     drawWaveformBars(IDLE_WAVEFORM_LEVELS, true);
-  };
+  }, [drawWaveformBars]);
 
-  const stopScheduledAudio = () => {
+  const drawWaveformRef = useRef<() => void>(() => {});
+
+  const drawWaveform = useCallback(() => {
+    const analyser = captureRef.current?.analyser;
+    const isLiveListening =
+      Boolean(analyser) &&
+      sessionActiveRef.current &&
+      !isMicPausedRef.current &&
+      !isSpeakingBackRef.current;
+
+    if (!isLiveListening) {
+      const nextEnergy = smoothVoiceEnergy(energyRef.current, 0);
+      energyRef.current = nextEnergy;
+
+      if (Math.abs(nextEnergy - lastWrittenEnergyRef.current) > 0.01) {
+        publishVoiceEnergy(nextEnergy);
+        lastWrittenEnergyRef.current = nextEnergy;
+      }
+
+      if (!paintedIdleRef.current) {
+        drawIdleWaveform();
+      }
+
+      if (nextEnergy === 0) {
+        if (lastWrittenEnergyRef.current !== 0) {
+          publishVoiceEnergy(0);
+          lastWrittenEnergyRef.current = 0;
+        }
+        rafRef.current = null;
+        return;
+      }
+
+      rafRef.current = requestAnimationFrame(drawWaveformRef.current);
+      return;
+    }
+
+    const binCount = analyser!.frequencyBinCount;
+    if (
+      !freqDataBufferRef.current ||
+      freqDataBufferRef.current.length !== binCount
+    ) {
+      freqDataBufferRef.current = new Uint8Array(binCount);
+    }
+    const data = freqDataBufferRef.current;
+    analyser!.getByteFrequencyData(data);
+
+    const buf = waveformLevelsBufferRef.current;
+    mapSpectrumToWaveformBars(data, WAVEFORM_BAR_COUNT, buf);
+    const rawEnergy = computeVoiceBandEnergy(data);
+
+    // Exponential smoothing (attack 0.35, release 0.08) written directly to --energy
+    const nextEnergy = smoothVoiceEnergy(energyRef.current, rawEnergy);
+    energyRef.current = nextEnergy;
+
+    if (Math.abs(nextEnergy - lastWrittenEnergyRef.current) > 0.01) {
+      publishVoiceEnergy(nextEnergy);
+      lastWrittenEnergyRef.current = nextEnergy;
+    }
+
+    drawWaveformBars(buf, false);
+    rafRef.current = requestAnimationFrame(drawWaveformRef.current);
+  }, [drawIdleWaveform, drawWaveformBars]);
+
+  drawWaveformRef.current = drawWaveform;
+
+  const ensureWaveformLoop = useCallback(() => {
+    if (
+      rafRef.current === null &&
+      sessionActiveRef.current &&
+      captureRef.current?.analyser &&
+      !isMicPausedRef.current &&
+      !isSpeakingBackRef.current
+    ) {
+      rafRef.current = requestAnimationFrame(drawWaveformRef.current);
+    }
+  }, []);
+
+  const setSpeakingBack = useCallback(
+    (value: boolean) => {
+      isSpeakingBackRef.current = value;
+      if (isMountedRef.current) {
+        setIsSpeakingBackState(value);
+      }
+      if (!value) {
+        ensureWaveformLoop();
+      }
+    },
+    [ensureWaveformLoop]
+  );
+
+  useEffect(() => {
+    isMicPausedRef.current = isMicPaused;
+    if (!isMicPaused) {
+      ensureWaveformLoop();
+    }
+  }, [isMicPaused, ensureWaveformLoop]);
+
+  useEffect(() => {
+    directionRef.current = direction;
+    if (direction.source === "km") {
+      setEngineMode("precision");
+    }
+    refreshWaveformPalette();
+    if (!sessionActiveRef.current || paintedIdleRef.current) {
+      drawIdleWaveform();
+    }
+  }, [direction, refreshWaveformPalette, drawIdleWaveform]);
+
+  const clearStreamSpeakingTailTimer = useCallback(() => {
+    if (streamSpeakingTailTimerRef.current !== null) {
+      window.clearTimeout(streamSpeakingTailTimerRef.current);
+      streamSpeakingTailTimerRef.current = null;
+    }
+  }, []);
+
+  const clearWsPing = useCallback(() => {
+    if (wsPingIntervalRef.current !== null) {
+      window.clearInterval(wsPingIntervalRef.current);
+      wsPingIntervalRef.current = null;
+    }
+  }, []);
+
+  const stopScheduledAudio = useCallback(() => {
+    clearStreamSpeakingTailTimer();
     for (const src of scheduledSourcesRef.current) {
+      src.onended = null;
       try {
         src.stop();
       } catch {
@@ -338,16 +555,12 @@ export function LiveInterpreterView({
     } else {
       nextStartTimeRef.current = 0;
     }
-    if (activeHtmlAudioRef.current) {
-      try {
-        activeHtmlAudioRef.current.pause();
-      } catch {
-        // Ignore pause errors
-      }
-      activeHtmlAudioRef.current = null;
+    if (activePlaybackRef.current) {
+      activePlaybackRef.current.cancel();
+      activePlaybackRef.current = null;
     }
     setSpeakingBack(false);
-  };
+  }, [clearStreamSpeakingTailTimer, setSpeakingBack]);
 
   const playPcmChunk = (base64Data: string) => {
     if (isOutputMutedRef.current) return;
@@ -364,100 +577,169 @@ export function LiveInterpreterView({
     source.buffer = audioBuffer;
     source.connect(ctx.destination);
 
+    clearStreamSpeakingTailTimer();
+    const wasEmpty = scheduledSourcesRef.current.length === 0;
+
     const now = ctx.currentTime;
     const startAt = Math.max(now, nextStartTimeRef.current);
     source.start(startAt);
     nextStartTimeRef.current = startAt + audioBuffer.duration;
     scheduledSourcesRef.current.push(source);
+
+    if (wasEmpty) {
+      setSpeakingBack(true);
+    }
+
     source.onended = () => {
       scheduledSourcesRef.current = scheduledSourcesRef.current.filter(
         (n) => n !== source
       );
+      if (scheduledSourcesRef.current.length === 0) {
+        clearStreamSpeakingTailTimer();
+        streamSpeakingTailTimerRef.current = window.setTimeout(() => {
+          streamSpeakingTailTimerRef.current = null;
+          if (
+            scheduledSourcesRef.current.length === 0 &&
+            activePlaybackRef.current === null
+          ) {
+            setSpeakingBack(false);
+          }
+        }, 150);
+      }
     };
   };
 
   const playWavReply = (
     base64Wav: string,
     turnSessionId: number,
-    segmentId?: string
+    segmentId?: string,
+    mimeType?: string
   ): Promise<void> => {
     if (
+      !isMountedRef.current ||
       isOutputMutedRef.current ||
       turnSessionId !== sessionIdRef.current
     ) {
       return Promise.resolve();
     }
-    return new Promise((resolve) => {
-      const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
-      activeHtmlAudioRef.current = audio;
-      setSpeakingBack(true);
-      const stopTracking = segmentId
-        ? trackAudioPlayback(segmentId, audio)
-        : undefined;
-      const done = () => {
-        stopTracking?.();
-        if (activeHtmlAudioRef.current === audio) {
-          activeHtmlAudioRef.current = null;
-        }
-        window.setTimeout(() => {
-          setSpeakingBack(false);
-          resolve();
-        }, 250);
-      };
-      audio.onended = done;
-      audio.onerror = done;
-      audio.play().catch(done);
+
+    if (activePlaybackRef.current) {
+      activePlaybackRef.current.cancel();
+      activePlaybackRef.current = null;
+    }
+
+    setSpeakingBack(true);
+    const playback = playBase64Audio({
+      audioBase64: base64Wav,
+      mimeType: mimeType ?? "audio/wav",
+      tailMs: 220,
+      onProgress: segmentId
+        ? (progress) => {
+            publishPlayback(segmentId, progress, true);
+          }
+        : undefined,
+    });
+    activePlaybackRef.current = playback;
+
+    return playback.finished.finally(() => {
+      if (segmentId) {
+        publishPlayback(segmentId, 1, false);
+      }
+      if (activePlaybackRef.current === playback) {
+        activePlaybackRef.current = null;
+        setSpeakingBack(false);
+      }
     });
   };
 
-  const handleReplaySegment = async (seg: TranscriptSegment) => {
-    if (replayingId) return;
-    setErrorMsg(null);
-    setReplayingId(seg.id);
-    try {
-      const response = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: seg.translatedText,
-          targetLang: seg.targetLang,
-          voiceName: voice === "mirror" ? "Kore" : voice,
-        }),
-      });
-      const data = (await response.json()) as {
-        audioBase64?: string;
-        error?: string;
-      };
-      if (!response.ok || !data.audioBase64) {
-        throw new Error(data.error ?? "Could not play voice replay.");
-      }
-      await new Promise<void>((resolve) => {
-        const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
-        activeHtmlAudioRef.current = audio;
-        setSpeakingBack(true);
-        const stopTracking = trackAudioPlayback(seg.id, audio);
-        const done = () => {
-          stopTracking();
-          if (activeHtmlAudioRef.current === audio) {
-            activeHtmlAudioRef.current = null;
-          }
-          setSpeakingBack(false);
-          resolve();
-        };
-        audio.onended = done;
-        audio.onerror = done;
-        audio.play().catch(done);
-      });
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Could not replay voice."
-      );
-    } finally {
-      setReplayingId(null);
-    }
-  };
+  const handleReplaySegment = useCallback(
+    async (seg: TranscriptSegment) => {
+      if (replayingIdRef.current) return;
+      unlockSharedAudioPlayback();
+      stopScheduledAudio();
 
-  const commitDraftSegment = () => {
+      replayAbortRef.current?.abort();
+      const controller = new AbortController();
+      replayAbortRef.current = controller;
+
+      replayingIdRef.current = seg.id;
+      setErrorMsg(null);
+      setReplayingId(seg.id);
+
+      try {
+        const currentVoice = voiceRef.current;
+        const response = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text: seg.translatedText,
+            targetLang: seg.targetLang,
+            voiceName: currentVoice === "mirror" ? "Kore" : currentVoice,
+          }),
+        });
+        const data = (await response.json()) as {
+          audioBase64?: string;
+          mimeType?: string;
+          error?: string;
+        };
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          isOutputMutedRef.current
+        ) {
+          return;
+        }
+        if (!response.ok || !data.audioBase64) {
+          throw new Error(data.error ?? "Could not play voice replay.");
+        }
+
+        setSpeakingBack(true);
+        const playback = playBase64Audio({
+          audioBase64: data.audioBase64,
+          mimeType: data.mimeType ?? "audio/wav",
+          tailMs: 220,
+          onProgress: (progress) => {
+            publishPlayback(seg.id, progress, true);
+          },
+        });
+        activePlaybackRef.current = playback;
+        try {
+          await playback.finished;
+        } finally {
+          publishPlayback(seg.id, 1, false);
+          if (activePlaybackRef.current === playback) {
+            activePlaybackRef.current = null;
+            setSpeakingBack(false);
+          }
+        }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setErrorMsg(
+          err instanceof Error ? err.message : "Could not replay voice."
+        );
+      } finally {
+        if (replayAbortRef.current === controller) {
+          replayAbortRef.current = null;
+        }
+        if (replayingIdRef.current === seg.id) {
+          replayingIdRef.current = null;
+          if (isMountedRef.current) {
+            setReplayingId(null);
+          }
+        }
+      }
+    },
+    [setSpeakingBack, stopScheduledAudio]
+  );
+
+  const commitDraftSegment = useCallback(() => {
     const srcText = inputDraftRef.current.trim();
     const tgtText = outputDraftRef.current.trim();
     if (!srcText && !tgtText) return;
@@ -465,18 +747,20 @@ export function LiveInterpreterView({
     const currentDir = directionRef.current;
     const seg: TranscriptSegment = {
       id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      offsetSeconds: elapsedRef.current,
+      offsetSeconds: getElapsedSeconds(),
       sourceText: srcText || "(Spoken input)",
       translatedText: tgtText || "(Spoken translation)",
       sourceLang: currentDir.source,
       targetLang: currentDir.target,
     };
-    setSegments((prev) => [...prev, seg]);
     inputDraftRef.current = "";
     outputDraftRef.current = "";
-    setLiveInputDraft("");
-    setLiveOutputDraft("");
-  };
+    if (isMountedRef.current) {
+      setSegments((prev) => [...prev, seg]);
+      setLiveInputDraft("");
+      setLiveOutputDraft("");
+    }
+  }, [getElapsedSeconds]);
 
   const flushPrecisionTurn = (force = false) => {
     const chunks = turnChunksRef.current;
@@ -485,28 +769,39 @@ export function LiveInterpreterView({
     const merged = concatFloat32Arrays(chunks);
     turnChunksRef.current = [];
     isSpeechActiveRef.current = false;
-    setHasBufferedSpeech(false);
+    if (isMountedRef.current) {
+      setHasBufferedSpeech(false);
+    }
 
     if (!force && merged.length < MIN_TURN_SAMPLES) {
       return;
     }
 
-    const offsetAtTurn = elapsedRef.current;
+    const offsetAtTurn = getElapsedSeconds();
     const dir = directionRef.current;
     const wavBase64 = encodeFloat32ToWavBase64(merged, 16000);
     const turnSessionId = sessionIdRef.current;
 
     pendingQueueRef.current = pendingQueueRef.current.then(async () => {
-      if (!sessionActiveRef.current && !force) return;
-      if (sessionActiveRef.current && turnSessionId === sessionIdRef.current) {
-        setIsTranslatingTurn(true);
-        setStatusNote(`Translating into ${LANGUAGES[dir.target].name}...`);
+      if (
+        !isMountedRef.current ||
+        turnSessionId !== sessionIdRef.current ||
+        (!sessionActiveRef.current && !force)
+      ) {
+        return;
       }
+
+      const controller = new AbortController();
+      translateAbortRef.current = controller;
+
+      setIsTranslatingTurn(true);
+      setStatusNote(`Translating into ${LANGUAGES[dir.target].name}...`);
 
       try {
         const res = await fetch("/api/translate-audio", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             audioBase64: wavBase64,
             mimeType: "audio/wav",
@@ -514,8 +809,7 @@ export function LiveInterpreterView({
             targetLang: dir.target,
             glossary: glossaryRef.current.trim(),
             speakOutput:
-              !isOutputMutedRef.current &&
-              (sessionActiveRef.current || force),
+              !isOutputMutedRef.current && sessionActiveRef.current,
             voiceName: voiceRef.current,
           }),
         });
@@ -526,11 +820,22 @@ export function LiveInterpreterView({
           translatedText?: string;
           phoneticGuide?: string;
           audioBase64?: string | null;
+          mimeType?: string;
           error?: string;
         };
 
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          turnSessionId !== sessionIdRef.current
+        ) {
+          return;
+        }
+
         if (!res.ok) {
-          throw new Error(data.error ?? `Audio translation failed (${res.status})`);
+          throw new Error(
+            data.error ?? `Audio translation failed (${res.status})`
+          );
         }
 
         if (data.hasSpeech && data.translatedText) {
@@ -555,121 +860,139 @@ export function LiveInterpreterView({
             sessionActiveRef.current
           ) {
             setStatusNote(`Speaking ${LANGUAGES[dir.target].name} translation...`);
-            await playWavReply(data.audioBase64, turnSessionId, segmentId);
+            await playWavReply(
+              data.audioBase64,
+              turnSessionId,
+              segmentId,
+              data.mimeType
+            );
           }
         }
 
-        if (sessionActiveRef.current && turnSessionId === sessionIdRef.current) {
+        if (
+          isMountedRef.current &&
+          sessionActiveRef.current &&
+          turnSessionId === sessionIdRef.current
+        ) {
           setStatusNote(
             `Listening in ${LANGUAGES[dir.source].name} — speak naturally and pause after each sentence.`
           );
         }
       } catch (err) {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          turnSessionId !== sessionIdRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         setErrorMsg(
-          err instanceof Error ? err.message : "Could not translate spoken phrase."
+          err instanceof Error
+            ? err.message
+            : "Could not translate spoken phrase."
         );
       } finally {
-        setIsTranslatingTurn(false);
+        if (translateAbortRef.current === controller) {
+          translateAbortRef.current = null;
+        }
+        if (isMountedRef.current && turnSessionId === sessionIdRef.current) {
+          setIsTranslatingTurn(false);
+        }
       }
     });
   };
 
-  const resetEnergy = () => {
+  const resetEnergy = useCallback(() => {
     energyRef.current = 0;
     lastWrittenEnergyRef.current = 0;
     publishVoiceEnergy(0);
-  };
+  }, []);
 
-  const drawWaveform = () => {
-    const analyser = captureRef.current?.analyser;
-    const barCount = WAVEFORM_BAR_COUNT;
+  const cleanupSession = useCallback(
+    (keepIdle = true, isUnmounting = false) => {
+      sessionActiveRef.current = false;
+      sessionIdRef.current += 1;
 
-    let levelsToDraw: readonly number[] = IDLE_WAVEFORM_LEVELS;
-    let isIdleLook = true;
-    let rawEnergy = 0;
-
-    if (analyser && !isMicPausedRef.current && !isSpeakingBackRef.current) {
-      const binCount = analyser.frequencyBinCount;
-      if (
-        !freqDataBufferRef.current ||
-        freqDataBufferRef.current.length !== binCount
-      ) {
-        freqDataBufferRef.current = new Uint8Array(binCount);
+      if (sessionStartMsRef.current !== null) {
+        getElapsedSeconds();
+        sessionStartMsRef.current = null;
       }
-      const data = freqDataBufferRef.current;
-      analyser.getByteFrequencyData(data);
 
-      const buf = waveformLevelsBufferRef.current;
-      mapSpectrumToWaveformBars(data, barCount, buf);
-      levelsToDraw = buf;
-      isIdleLook = false;
-      rawEnergy = computeVoiceBandEnergy(data);
-    }
+      pendingQueueRef.current = Promise.resolve();
+      translateAbortRef.current?.abort();
+      translateAbortRef.current = null;
+      replayAbortRef.current?.abort();
+      replayAbortRef.current = null;
 
-    // Exponential smoothing (attack 0.35, release 0.08) written directly to --energy
-    const nextEnergy = smoothVoiceEnergy(energyRef.current, rawEnergy);
-    energyRef.current = nextEnergy;
-
-    if (Math.abs(nextEnergy - lastWrittenEnergyRef.current) > 0.01) {
-      publishVoiceEnergy(nextEnergy);
-      lastWrittenEnergyRef.current = nextEnergy;
-    }
-
-    drawWaveformBars(levelsToDraw, isIdleLook);
-    rafRef.current = requestAnimationFrame(drawWaveform);
-  };
-
-  const cleanupSession = (keepIdle = true) => {
-    sessionActiveRef.current = false;
-    sessionIdRef.current += 1;
-
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    resetEnergy();
-    stopScheduledAudio();
-
-    if (captureRef.current) {
-      captureRef.current.stop();
-      captureRef.current = null;
-    }
-
-    if (outputCtxRef.current) {
-      void outputCtxRef.current.close();
-      outputCtxRef.current = null;
-    }
-
-    if (wsRef.current) {
-      try {
-        wsRef.current.close();
-      } catch {
-        // Ignore close errors
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
       }
-      wsRef.current = null;
-    }
+      resetEnergy();
+      stopScheduledAudio();
 
-    preRollChunksRef.current = [];
-    turnChunksRef.current = [];
-    isSpeechActiveRef.current = false;
-    setHasBufferedSpeech(false);
+      if (captureRef.current) {
+        captureRef.current.stop();
+        captureRef.current = null;
+      }
 
-    commitDraftSegment();
-    setIsMicPaused(false);
-    drawIdleWaveform();
-    if (keepIdle) {
-      setStatus("idle");
-      setStatusNote("");
-    }
-  };
+      if (outputCtxRef.current) {
+        void outputCtxRef.current.close().catch(() => {});
+        outputCtxRef.current = null;
+      }
+
+      clearWsPing();
+      if (wsRef.current) {
+        const oldWs = wsRef.current;
+        wsRef.current = null;
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        try {
+          oldWs.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+
+      preRollChunksRef.current = [];
+      turnChunksRef.current = [];
+      isSpeechActiveRef.current = false;
+
+      if (!isUnmounting && isMountedRef.current) {
+        setIsTimerActive(false);
+        setHasBufferedSpeech(false);
+        setIsTranslatingTurn(false);
+        commitDraftSegment();
+        setIsMicPaused(false);
+        drawIdleWaveform();
+        if (keepIdle) {
+          setStatus("idle");
+          setStatusNote("");
+        }
+      }
+    },
+    [
+      clearWsPing,
+      commitDraftSegment,
+      drawIdleWaveform,
+      getElapsedSeconds,
+      resetEnergy,
+      stopScheduledAudio,
+    ]
+  );
+
+  const handleTimeLimitReached = useCallback(() => {
+    cleanupSession(true);
+    setStatusNote("Reached 60-minute limit. Save your conversation below.");
+  }, [cleanupSession]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     const canvas = canvasRef.current;
-    refreshWaveformPalette(false);
+    refreshWaveformPalette();
     if (canvas) {
       syncCanvasBackingStore(canvas);
     }
@@ -689,10 +1012,17 @@ export function LiveInterpreterView({
     }
 
     return () => {
+      isMountedRef.current = false;
       observer?.disconnect();
-      cleanupSession(false);
+      cleanupSession(false, true);
     };
-  }, []);
+  }, [
+    cleanupSession,
+    drawIdleWaveform,
+    drawWaveformBars,
+    refreshWaveformPalette,
+    syncCanvasBackingStore,
+  ]);
 
   // Dev-only presentational demo harness (?demo=<mode>); stripped from production builds
   useEffect(() => {
@@ -738,11 +1068,19 @@ export function LiveInterpreterView({
       publishVoiceEnergy(0);
       drawIdleWaveform();
     };
-  }, [direction]);
+  }, [direction, drawIdleWaveform, drawWaveformBars]);
 
   const handleStartLive = async () => {
+    if (isStartingRef.current) return;
+    isStartingRef.current = true;
+
+    unlockSharedAudioPlayback();
     cleanupSession(false);
     const activeSessionId = sessionIdRef.current;
+    const activeMode = engineModeRef.current;
+
+    let captureCtx: AudioContext | undefined;
+    let streamOutputCtx: AudioContext | null = null;
 
     setErrorMsg(null);
     setSavedNotice(null);
@@ -755,9 +1093,25 @@ export function LiveInterpreterView({
       turnChunksRef.current = [];
       isSpeechActiveRef.current = false;
 
+      if (typeof AudioContext !== "undefined") {
+        captureCtx = new AudioContext();
+        void captureCtx.resume().catch(() => {});
+        if (activeMode === "stream") {
+          streamOutputCtx = new AudioContext({ sampleRate: 24000 });
+          void streamOutputCtx.resume().catch(() => {});
+          outputCtxRef.current = streamOutputCtx;
+        }
+      }
+
       const capture = await startNoiseReducedCapture({
         deviceId: selectedDeviceId || undefined,
         noiseReduction,
+        context: captureCtx,
+        onFallbackToDefault: () => {
+          if (isMountedRef.current) {
+            setSelectedDeviceId("");
+          }
+        },
         onAudioFrame: (frame) => {
           if (
             !sessionActiveRef.current ||
@@ -809,33 +1163,83 @@ export function LiveInterpreterView({
           }
         },
       });
-      captureRef.current = capture;
-      void listAudioInputDevices().then(setAudioInputs);
 
-      if (engineModeRef.current === "precision") {
+      if (
+        !isMountedRef.current ||
+        activeSessionId !== sessionIdRef.current ||
+        !sessionActiveRef.current
+      ) {
+        capture.stop();
+        if (captureCtx && captureCtx.state !== "closed") {
+          void captureCtx.close().catch(() => {});
+        }
+        if (streamOutputCtx) {
+          void streamOutputCtx.close().catch(() => {});
+          if (outputCtxRef.current === streamOutputCtx) {
+            outputCtxRef.current = null;
+          }
+        }
+        return;
+      }
+
+      captureRef.current = capture;
+      refreshAudioInputs();
+
+      if (activeMode === "precision") {
         setStatus("live");
         setStatusNote(
           `Listening in ${LANGUAGES[directionRef.current.source].name} — speak naturally and pause after each sentence.`
         );
       } else {
-        const outputCtx = new AudioContext({ sampleRate: 24000 });
-        await outputCtx.resume();
-        outputCtxRef.current = outputCtx;
-        nextStartTimeRef.current = outputCtx.currentTime;
+        if (!streamOutputCtx) {
+          streamOutputCtx = new AudioContext({ sampleRate: 24000 });
+          outputCtxRef.current = streamOutputCtx;
+        }
+        if (streamOutputCtx.state === "suspended") {
+          await streamOutputCtx.resume();
+          if (
+            !isMountedRef.current ||
+            activeSessionId !== sessionIdRef.current ||
+            !sessionActiveRef.current
+          ) {
+            capture.stop();
+            if (captureRef.current === capture) {
+              captureRef.current = null;
+            }
+            void streamOutputCtx.close().catch(() => {});
+            if (outputCtxRef.current === streamOutputCtx) {
+              outputCtxRef.current = null;
+            }
+            return;
+          }
+        }
+        nextStartTimeRef.current = streamOutputCtx.currentTime;
 
+        const currentDir = directionRef.current;
         const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         const params = new URLSearchParams({
-          sourceLang: direction.source,
-          targetLang: direction.target,
-          voice,
-          glossary: glossary.trim(),
+          sourceLang: currentDir.source,
+          targetLang: currentDir.target,
+          voice: voiceRef.current,
+          glossary: glossaryRef.current.trim(),
         });
         const ws = new WebSocket(
           `${wsProtocol}//${window.location.host}/api/live-translate?${params.toString()}`
         );
         wsRef.current = ws;
 
+        ws.onopen = () => {
+          if (wsRef.current !== ws || !isMountedRef.current) return;
+          clearWsPing();
+          wsPingIntervalRef.current = window.setInterval(() => {
+            if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "ping" }));
+            }
+          }, 20000);
+        };
+
         ws.onmessage = (event) => {
+          if (wsRef.current !== ws || !isMountedRef.current) return;
           try {
             const msg = JSON.parse(event.data as string) as {
               type?: string;
@@ -881,6 +1285,7 @@ export function LiveInterpreterView({
         };
 
         ws.onerror = () => {
+          if (wsRef.current !== ws || !isMountedRef.current) return;
           setErrorMsg(
             "Unable to maintain live WebSocket connection with the translation server."
           );
@@ -889,52 +1294,65 @@ export function LiveInterpreterView({
         };
 
         ws.onclose = () => {
-          if (timerRef.current !== null && engineModeRef.current === "stream") {
+          if (wsRef.current !== ws || !isMountedRef.current) return;
+          clearWsPing();
+          if (sessionActiveRef.current && engineModeRef.current === "stream") {
             cleanupSession(false);
             setStatus((prev) => (prev === "error" ? "error" : "idle"));
           }
         };
       }
 
+      const startedAt = Date.now();
+      sessionStartMsRef.current = startedAt;
       elapsedRef.current = 0;
-      setElapsedSeconds(0);
-      timerRef.current = window.setInterval(() => {
-        elapsedRef.current += 1;
-        setElapsedSeconds(elapsedRef.current);
-        if (elapsedRef.current >= MAX_SESSION_SECONDS) {
-          cleanupSession(true);
-          setStatusNote("Reached 60-minute limit. Save your conversation below.");
-        }
-      }, 1000);
+      setSessionStartMs(startedAt);
+      setIsTimerActive(true);
 
-      refreshWaveformPalette(false);
+      refreshWaveformPalette();
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       drawWaveform();
     } catch (err) {
-      cleanupSession(false);
-      setStatus("error");
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Could not start microphone capture for live translation."
-      );
+      if (captureCtx && captureCtx.state !== "closed") {
+        void captureCtx.close().catch(() => {});
+      }
+      if (streamOutputCtx && streamOutputCtx.state !== "closed") {
+        void streamOutputCtx.close().catch(() => {});
+        if (outputCtxRef.current === streamOutputCtx) {
+          outputCtxRef.current = null;
+        }
+      }
+      if (isMountedRef.current && activeSessionId === sessionIdRef.current) {
+        cleanupSession(false);
+        setStatus("error");
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Could not start microphone capture for live translation."
+        );
+      }
+    } finally {
+      isStartingRef.current = false;
     }
   };
 
   const handleStopLive = () => {
-    if (engineModeRef.current === "precision" && turnChunksRef.current.length > 0) {
-      flushPrecisionTurn(true);
-    }
     cleanupSession(true);
   };
 
   const handleToggleMute = () => {
-    setIsOutputMuted((prev) => {
-      const next = !prev;
-      if (next) {
-        stopScheduledAudio();
-      }
-      return next;
-    });
+    const next = !isOutputMutedRef.current;
+    isOutputMutedRef.current = next;
+    setIsOutputMuted(next);
+    if (next) {
+      replayAbortRef.current?.abort();
+      stopScheduledAudio();
+    } else {
+      unlockSharedAudioPlayback();
+    }
   };
 
   const handleSaveTranscript = () => {
@@ -948,7 +1366,7 @@ export function LiveInterpreterView({
       sourceLang: direction.source,
       targetLang: direction.target,
       createdAt: now.toISOString(),
-      durationSeconds: Math.max(elapsedSeconds, segments.length * 15),
+      durationSeconds: Math.max(getElapsedSeconds(), segments.length * 15),
       segments,
     };
     onSaveSession(session);
@@ -965,9 +1383,7 @@ export function LiveInterpreterView({
   const viewHasBufferedSpeech = isDemoActive
     ? demoOverride.hasBufferedSpeech
     : hasBufferedSpeech;
-  const viewElapsedSeconds = isDemoActive
-    ? demoOverride.elapsedSeconds
-    : elapsedSeconds;
+  const viewDemoElapsedSeconds = isDemoActive ? demoOverride.elapsedSeconds : null;
   const viewSegments = isDemoActive ? demoOverride.segments : segments;
   const viewLiveInputDraft = isDemoActive
     ? demoOverride.liveInputDraft
@@ -995,7 +1411,6 @@ export function LiveInterpreterView({
     viewStatus === "live" ||
     viewStatus === "connecting" ||
     viewStatus === "reconnecting";
-  const progressPct = Math.min(100, (viewElapsedSeconds / MAX_SESSION_SECONDS) * 100);
   const sourceMeta = LANGUAGES[direction.source];
   const targetMeta = LANGUAGES[direction.target];
 
@@ -1065,7 +1480,7 @@ export function LiveInterpreterView({
           {/* Primary Elder-Friendly Touch Controls */}
           <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center lg:shrink-0">
             {!isRunning ? (
-              <motion.button
+              <m.button
                 type="button"
                 whileTap={{ scale: 0.97 }}
                 onClick={handleStartLive}
@@ -1073,11 +1488,11 @@ export function LiveInterpreterView({
               >
                 <Mic className="h-6 w-6 shrink-0" aria-hidden="true" />
                 <span>Start Speaking</span>
-              </motion.button>
+              </m.button>
             ) : (
               <>
                 {engineMode === "precision" && (
-                  <motion.button
+                  <m.button
                     type="button"
                     whileTap={{ scale: 0.97 }}
                     disabled={!viewHasBufferedSpeech || viewIsTranslatingTurn}
@@ -1095,10 +1510,10 @@ export function LiveInterpreterView({
                         <span>Translate Now</span>
                       </>
                     )}
-                  </motion.button>
+                  </m.button>
                 )}
 
-                <motion.button
+                <m.button
                   type="button"
                   whileTap={{ scale: 0.97 }}
                   onClick={() => setIsMicPaused((p) => !p)}
@@ -1115,9 +1530,9 @@ export function LiveInterpreterView({
                       <span>Pause Mic</span>
                     </>
                   )}
-                </motion.button>
+                </m.button>
 
-                <motion.button
+                <m.button
                   type="button"
                   whileTap={{ scale: 0.97 }}
                   onClick={handleStopLive}
@@ -1125,7 +1540,7 @@ export function LiveInterpreterView({
                 >
                   <Square className="h-5 w-5 fill-current" aria-hidden="true" />
                   <span>Stop</span>
-                </motion.button>
+                </m.button>
               </>
             )}
 
@@ -1185,20 +1600,13 @@ export function LiveInterpreterView({
               />
             </div>
 
-            <div className="flex items-center gap-3 text-sm text-[#524E46]">
-              <span className="font-mono font-medium tabular-nums text-[#181613]">
-                {formatClock(viewElapsedSeconds)}
-              </span>
-              <div className="h-2 w-24 sm:w-28 overflow-hidden rounded-full bg-[#EFECE4]">
-                <div
-                  className="h-full rounded-full bg-[#0D5C4B] transition-all duration-300"
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
-              <span className="text-xs font-medium text-[#635D54]">
-                60m max
-              </span>
-            </div>
+            <SessionTimerBar
+              startTimeMs={sessionStartMs}
+              isActive={isTimerActive}
+              maxSeconds={MAX_SESSION_SECONDS}
+              onLimitReached={handleTimeLimitReached}
+              demoElapsedSeconds={viewDemoElapsedSeconds}
+            />
           </div>
 
           <button
@@ -1219,7 +1627,7 @@ export function LiveInterpreterView({
         {/* Collapsible Technical Options (Hidden by default so elders stay focused) */}
         <AnimatePresence initial={false}>
           {showSettings && (
-            <motion.div
+            <m.div
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: "auto" }}
               exit={{ opacity: 0, height: 0 }}
@@ -1370,7 +1778,7 @@ export function LiveInterpreterView({
                   </p>
                 </div>
               </div>
-            </motion.div>
+            </m.div>
           )}
         </AnimatePresence>
 
@@ -1451,7 +1859,7 @@ export function LiveInterpreterView({
           isMicPaused={viewIsMicPaused}
           direction={direction}
           replayingId={viewReplayingId}
-          onReplay={(seg) => void handleReplaySegment(seg)}
+          onReplay={handleReplaySegment}
           onOpenDirectText={onOpenDirectText}
         />
       </section>
