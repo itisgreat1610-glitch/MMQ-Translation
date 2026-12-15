@@ -1,0 +1,6 @@
+{
+  "name": "MekongBridge Direct Translator",
+  "description": "Real-time direct speech and text translation studio for Khmer, Vietnamese, Chinese, and English with hosting and API cost architecture.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
