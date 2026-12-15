@@ -16,7 +16,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/translation.test.ts src/utils/server.e2e.test.ts"
+    "test": "tsx --test src/utils/translation.test.ts src/utils/server.e2e.test.ts src/utils/voiceEnergy.test.ts src/utils/waveformPalette.test.ts src/utils/waveformMapping.test.ts src/utils/segmentWords.test.ts src/utils/karaoke.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
