@@ -275,7 +275,23 @@
 }
 
 .word-reveal {
-  animation: word-in 500ms var(--ease-out-quint) both;
+  /* `backwards` (not `both`): once finished the span returns to its normal
+     opacity so the karaoke fill below is not overridden by the animation. */
+  animation: word-in 500ms var(--ease-out-quint) backwards;
+}
+
+/* Karaoke: words fill from 40% to 100% opacity in reading order while audio plays. */
+[data-karaoke="fill"] [data-w] {
+  opacity: calc(0.4 + var(--fill, 0) * 0.6);
+  transition: opacity 90ms linear;
+}
+
+/* Reduced motion: no per-word fill, just a steady highlight while playing. */
+[data-karaoke="block"] {
+  background: color-mix(in oklch, var(--lang-b) 16%, transparent);
+  border-radius: 10px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 
 @keyframes ring-spin {

@@ -5,6 +5,7 @@ import {
 } from "../utils/languagePairs";
 import type { TranscriptSegment } from "../utils/transcriptExport";
 import { publishVoiceEnergy } from "../utils/voiceEnergy";
+import { publishPlayback } from "../utils/playbackProgress";
 
 /**
  * Unique marker used to verify this dev-only harness is completely absent
@@ -306,5 +307,27 @@ export function startDemoEnergySimulation(
   return () => {
     cancelAnimationFrame(rafId);
     publishVoiceEnergy(0);
+  };
+}
+
+/**
+ * Simulates a 6-second spoken reply that loops, publishing playback progress
+ * for one segment so the karaoke fill is reviewable without audio or an API key.
+ */
+export function startDemoPlaybackSimulation(segmentId: string): () => void {
+  const DURATION_MS = 6000;
+  const PAUSE_MS = 1200;
+  const startedAt = performance.now();
+  let rafId = 0;
+  const tick = (now: number) => {
+    const t = (now - startedAt) % (DURATION_MS + PAUSE_MS);
+    if (t <= DURATION_MS) publishPlayback(segmentId, t / DURATION_MS, true);
+    else publishPlayback(segmentId, 1, false);
+    rafId = requestAnimationFrame(tick);
+  };
+  rafId = requestAnimationFrame(tick);
+  return () => {
+    cancelAnimationFrame(rafId);
+    publishPlayback(segmentId, 1, false);
   };
 }

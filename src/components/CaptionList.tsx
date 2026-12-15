@@ -66,6 +66,7 @@ function SegmentBlock({
       transition={{ duration: 0.7, ease: EASE_OUT_QUINT }}
       className="px-6 py-7 sm:px-10"
       data-testid="caption-segment"
+      data-segment-id={segment.id}
     >
       <div className="flex items-center gap-2">
         <MicroLabel ink={LANGUAGE_THEME[segment.sourceLang].ink}>
@@ -113,6 +114,7 @@ function SegmentBlock({
           text={segment.translatedText}
           lang={segment.targetLang}
           reveal={isNew}
+          segmentId={segment.id}
           className="mt-2 break-words text-2xl font-semibold leading-[1.5] text-[#181613] sm:text-[28px]"
         />
         {segment.phoneticGuide && (

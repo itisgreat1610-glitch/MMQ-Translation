@@ -61,6 +61,7 @@ import {
   resolveHeadlineState,
 } from "./LiveHeader";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
+import { trackAudioPlayback } from "../utils/playbackProgress";
 import type { DemoOverrideState } from "../dev/demoState";
 
 interface LiveInterpreterViewProps {
@@ -377,7 +378,8 @@ export function LiveInterpreterView({
 
   const playWavReply = (
     base64Wav: string,
-    turnSessionId: number
+    turnSessionId: number,
+    segmentId?: string
   ): Promise<void> => {
     if (
       isOutputMutedRef.current ||
@@ -389,7 +391,11 @@ export function LiveInterpreterView({
       const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
       activeHtmlAudioRef.current = audio;
       setSpeakingBack(true);
+      const stopTracking = segmentId
+        ? trackAudioPlayback(segmentId, audio)
+        : undefined;
       const done = () => {
+        stopTracking?.();
         if (activeHtmlAudioRef.current === audio) {
           activeHtmlAudioRef.current = null;
         }
@@ -429,7 +435,9 @@ export function LiveInterpreterView({
         const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
         activeHtmlAudioRef.current = audio;
         setSpeakingBack(true);
+        const stopTracking = trackAudioPlayback(seg.id, audio);
         const done = () => {
+          stopTracking();
           if (activeHtmlAudioRef.current === audio) {
             activeHtmlAudioRef.current = null;
           }
@@ -526,10 +534,11 @@ export function LiveInterpreterView({
         }
 
         if (data.hasSpeech && data.translatedText) {
+          const segmentId = `prec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           setSegments((prev) => [
             ...prev,
             {
-              id: `prec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              id: segmentId,
               offsetSeconds: offsetAtTurn,
               sourceText: data.sourceTranscript || "(Spoken audio)",
               translatedText: data.translatedText || "",
@@ -546,7 +555,7 @@ export function LiveInterpreterView({
             sessionActiveRef.current
           ) {
             setStatusNote(`Speaking ${LANGUAGES[dir.target].name} translation...`);
-            await playWavReply(data.audioBase64, turnSessionId);
+            await playWavReply(data.audioBase64, turnSessionId, segmentId);
           }
         }
 
@@ -706,8 +715,14 @@ export function LiveInterpreterView({
         setDemoOverride(null);
         return;
       }
-      setDemoOverride(mod.buildDemoState(mode, direction));
-      if (mode === "live") {
+      const demoState = mod.buildDemoState(mode, direction);
+      setDemoOverride(demoState);
+      if (mode === "speaking" && demoState.speakingSegmentId) {
+        // Dev only: loop a simulated playback so the karaoke fill can be reviewed.
+        stopSimulation = mod.startDemoPlaybackSimulation(demoState.speakingSegmentId);
+        publishVoiceEnergy(0);
+        drawIdleWaveform();
+      } else if (mode === "live") {
         stopSimulation = mod.startDemoEnergySimulation((levels) => {
           drawWaveformBars(levels);
         });
