@@ -42,6 +42,7 @@ import {
   type NoiseReducedCapture,
 } from "../utils/audioCapture";
 import { LanguagePairBar } from "./LanguagePairBar";
+import type { DemoOverrideState } from "../dev/demoState";
 
 interface LiveInterpreterViewProps {
   direction: TranslationDirection;
@@ -103,6 +104,7 @@ export function LiveInterpreterView({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [replayingId, setReplayingId] = useState<string | null>(null);
+  const [demoOverride, setDemoOverride] = useState<DemoOverrideState | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const captureRef = useRef<NoiseReducedCapture | null>(null);
@@ -523,6 +525,42 @@ export function LiveInterpreterView({
     };
   }, []);
 
+  // Dev-only presentational demo harness (?demo=<mode>); stripped from production builds
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const rawMode = params.get("demo");
+    if (!rawMode) {
+      setDemoOverride(null);
+      return;
+    }
+
+    let cancelled = false;
+    let stopSimulation: (() => void) | null = null;
+
+    void import("../dev/demoState").then((mod) => {
+      if (cancelled) return;
+      const mode = mod.parseDemoMode(rawMode);
+      if (!mode) {
+        setDemoOverride(null);
+        return;
+      }
+      setDemoOverride(mod.buildDemoState(mode, direction));
+      if (mode === "live") {
+        stopSimulation = mod.startDemoEnergySimulation();
+      } else {
+        document.documentElement.style.setProperty("--energy", "0");
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      stopSimulation?.();
+      document.documentElement.style.setProperty("--energy", "0");
+    };
+  }, [direction]);
+
   const handleStartLive = async () => {
     cleanupSession(false);
     const activeSessionId = sessionIdRef.current;
@@ -737,9 +775,36 @@ export function LiveInterpreterView({
     setSavedNotice("Saved to Saved Notes");
   };
 
+  const isDemoActive = import.meta.env.DEV && demoOverride !== null;
+  const viewStatus = isDemoActive ? demoOverride.status : status;
+  const viewStatusNote = isDemoActive ? demoOverride.statusNote : statusNote;
+  const viewIsMicPaused = isDemoActive ? demoOverride.isMicPaused : isMicPaused;
+  const viewIsTranslatingTurn = isDemoActive
+    ? demoOverride.isTranslatingTurn
+    : isTranslatingTurn;
+  const viewHasBufferedSpeech = isDemoActive
+    ? demoOverride.hasBufferedSpeech
+    : hasBufferedSpeech;
+  const viewElapsedSeconds = isDemoActive
+    ? demoOverride.elapsedSeconds
+    : elapsedSeconds;
+  const viewSegments = isDemoActive ? demoOverride.segments : segments;
+  const viewLiveInputDraft = isDemoActive
+    ? demoOverride.liveInputDraft
+    : liveInputDraft;
+  const viewLiveOutputDraft = isDemoActive
+    ? demoOverride.liveOutputDraft
+    : liveOutputDraft;
+  const viewReplayingId =
+    isDemoActive && demoOverride.speakingSegmentId
+      ? demoOverride.speakingSegmentId
+      : replayingId;
+
   const isRunning =
-    status === "live" || status === "connecting" || status === "reconnecting";
-  const progressPct = Math.min(100, (elapsedSeconds / MAX_SESSION_SECONDS) * 100);
+    viewStatus === "live" ||
+    viewStatus === "connecting" ||
+    viewStatus === "reconnecting";
+  const progressPct = Math.min(100, (viewElapsedSeconds / MAX_SESSION_SECONDS) * 100);
   const sourceMeta = LANGUAGES[direction.source];
   const targetMeta = LANGUAGES[direction.target];
 
@@ -749,7 +814,7 @@ export function LiveInterpreterView({
         direction={direction}
         onSelectPair={onSelectPair}
         onSwap={onSwap}
-        disabled={isRunning}
+        disabled={isRunning && !isDemoActive}
       />
 
       {/* Hero Voice Stage */}
@@ -760,22 +825,22 @@ export function LiveInterpreterView({
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
           <div className="min-w-0 max-w-2xl space-y-2.5">
             <div className="flex flex-wrap items-center gap-3">
-              {status === "live" && (
+              {viewStatus === "live" && (
                 <span className="inline-flex items-center gap-2 rounded-full bg-[#E8F3EF] px-3.5 py-1 text-sm font-semibold text-[#0D5C4B]">
                   <span className="relative flex h-2.5 w-2.5">
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#0D5C4B] opacity-60" />
                     <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#0D5C4B]" />
                   </span>
-                  {isMicPaused ? "Microphone Paused" : "Listening Live"}
+                  {viewIsMicPaused ? "Microphone Paused" : "Listening Live"}
                 </span>
               )}
-              {status === "connecting" && (
+              {viewStatus === "connecting" && (
                 <span className="inline-flex items-center gap-2 rounded-full bg-[#FAF8F4] px-3.5 py-1 text-sm font-semibold text-[#524E46]">
                   <Loader2 className="h-4 w-4 animate-spin text-[#0D5C4B]" aria-hidden="true" />
                   Starting microphone...
                 </span>
               )}
-              {status === "reconnecting" && (
+              {viewStatus === "reconnecting" && (
                 <span className="inline-flex items-center gap-2 rounded-full bg-amber-50 px-3.5 py-1 text-sm font-semibold text-[#B45309]">
                   <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
                   Reconnecting...
@@ -790,7 +855,7 @@ export function LiveInterpreterView({
             </h1>
 
             <p className="text-base leading-relaxed text-[#524E46]">
-              {statusNote ||
+              {viewStatusNote ||
                 `Speak naturally in ${sourceMeta.name} (${sourceMeta.nativeName}) and pause briefly after each sentence. We will show big readable captions and speak the ${targetMeta.name} translation aloud.`}
             </p>
           </div>
@@ -813,11 +878,11 @@ export function LiveInterpreterView({
                   <motion.button
                     type="button"
                     whileTap={{ scale: 0.98 }}
-                    disabled={!hasBufferedSpeech || isTranslatingTurn}
+                    disabled={!viewHasBufferedSpeech || viewIsTranslatingTurn}
                     onClick={() => flushPrecisionTurn(true)}
                     className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-sm whitespace-nowrap transition-colors hover:bg-[#094538] disabled:opacity-45"
                   >
-                    {isTranslatingTurn ? (
+                    {viewIsTranslatingTurn ? (
                       <>
                         <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
                         <span>Translating...</span>
@@ -837,7 +902,7 @@ export function LiveInterpreterView({
                   onClick={() => setIsMicPaused((p) => !p)}
                   className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC]"
                 >
-                  {isMicPaused ? (
+                  {viewIsMicPaused ? (
                     <>
                       <Mic className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
                       <span>Resume Mic</span>
@@ -895,13 +960,13 @@ export function LiveInterpreterView({
             <div className="flex items-center gap-3 rounded-2xl bg-[#FAF8F4] px-4 py-2.5 border border-[#181613]/[0.06]">
               <Mic
                 className={`h-4 w-4 shrink-0 ${
-                  isRunning && !isMicPaused ? "text-[#0D5C4B]" : "text-[#635D54]"
+                  isRunning && !viewIsMicPaused ? "text-[#0D5C4B]" : "text-[#635D54]"
                 }`}
                 aria-hidden="true"
               />
               <span className="shrink-0 text-xs font-semibold text-[#635D54]">
                 {isRunning
-                  ? isMicPaused
+                  ? viewIsMicPaused
                     ? "Paused"
                     : "Mic level"
                   : "Ready"}
@@ -918,7 +983,7 @@ export function LiveInterpreterView({
 
             <div className="flex items-center gap-3 text-sm text-[#524E46]">
               <span className="font-mono font-medium tabular-nums text-[#181613]">
-                {formatClock(elapsedSeconds)}
+                {formatClock(viewElapsedSeconds)}
               </span>
               <div className="h-2 w-24 sm:w-28 overflow-hidden rounded-full bg-[#EFECE4]">
                 <div
@@ -1133,7 +1198,7 @@ export function LiveInterpreterView({
               Conversation Captions
             </h2>
             <span className="rounded-full bg-[#F6F3EC] px-3 py-0.5 font-mono text-sm font-medium tabular-nums text-[#524E46]">
-              {segments.length}
+              {viewSegments.length}
             </span>
             {savedNotice && (
               <span className="text-sm font-semibold text-[#0D5C4B]">
@@ -1145,7 +1210,7 @@ export function LiveInterpreterView({
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              disabled={segments.length === 0}
+              disabled={viewSegments.length === 0}
               onClick={handleSaveTranscript}
               className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
             >
@@ -1155,7 +1220,7 @@ export function LiveInterpreterView({
             <button
               type="button"
               disabled={
-                segments.length === 0 && !liveInputDraft && !liveOutputDraft
+                viewSegments.length === 0 && !viewLiveInputDraft && !viewLiveOutputDraft
               }
               onClick={() => {
                 inputDraftRef.current = "";
@@ -1174,15 +1239,15 @@ export function LiveInterpreterView({
         </div>
 
         <div className="min-h-[300px] divide-y divide-[#181613]/[0.06]">
-          {segments.length === 0 &&
-          !liveInputDraft &&
-          !liveOutputDraft &&
-          !isTranslatingTurn ? (
+          {viewSegments.length === 0 &&
+          !viewLiveInputDraft &&
+          !viewLiveOutputDraft &&
+          !viewIsTranslatingTurn ? (
             <div className="px-6 py-12 sm:px-10 sm:py-14">
               {isRunning ? (
                 <div className="mx-auto max-w-xl text-center">
                   <p className="font-editorial text-2xl text-[#181613] sm:text-3xl">
-                    {isMicPaused
+                    {viewIsMicPaused
                       ? "Microphone is paused — tap Resume Mic to continue"
                       : `Listening in ${sourceMeta.name}...`}
                   </p>
@@ -1243,7 +1308,7 @@ export function LiveInterpreterView({
             </div>
           ) : (
             <>
-              {segments.map((seg) => (
+              {viewSegments.map((seg) => (
                 <motion.div
                   key={seg.id}
                   initial={{ opacity: 0, y: 6 }}
@@ -1273,11 +1338,11 @@ export function LiveInterpreterView({
                       </span>
                       <button
                         type="button"
-                        disabled={replayingId === seg.id}
+                        disabled={viewReplayingId === seg.id}
                         onClick={() => void handleReplaySegment(seg)}
                         className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-xs font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 whitespace-nowrap shrink-0 transition-colors hover:bg-[#E8F3EF] disabled:opacity-50"
                       >
-                        {replayingId === seg.id ? (
+                        {viewReplayingId === seg.id ? (
                           <>
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                             <span>Playing</span>
@@ -1302,7 +1367,7 @@ export function LiveInterpreterView({
                 </motion.div>
               ))}
 
-              {isTranslatingTurn && (
+              {viewIsTranslatingTurn && (
                 <div className="flex items-center gap-3 bg-[#FAF8F4] px-6 py-5 text-base font-medium text-[#3A3731]">
                   <Loader2
                     className="h-5 w-5 animate-spin text-[#0D5C4B]"
@@ -1314,14 +1379,14 @@ export function LiveInterpreterView({
                 </div>
               )}
 
-              {(liveInputDraft || liveOutputDraft) && (
+              {(viewLiveInputDraft || viewLiveOutputDraft) && (
                 <div className="grid grid-cols-1 gap-5 bg-[#FAF8F4] p-6 md:grid-cols-2">
                   <div className="min-w-0">
                     <div className="mb-1.5 text-sm font-medium text-[#635D54]">
                       Listening ({sourceMeta.name})...
                     </div>
                     <p className="break-words text-lg leading-relaxed text-[#3A3731]">
-                      {liveInputDraft || "..."}
+                      {viewLiveInputDraft || "..."}
                     </p>
                   </div>
                   <div className="min-w-0">
@@ -1329,7 +1394,7 @@ export function LiveInterpreterView({
                       Translating ({targetMeta.name})...
                     </div>
                     <p className="break-words text-xl font-semibold leading-relaxed text-[#181613]">
-                      {liveOutputDraft || "..."}
+                      {viewLiveOutputDraft || "..."}
                     </p>
                   </div>
                 </div>
