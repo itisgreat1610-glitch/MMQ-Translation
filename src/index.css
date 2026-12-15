@@ -132,6 +132,8 @@
     background-color: #F6F3EC;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: contain;
     scroll-behavior: smooth;
   }
 
@@ -154,6 +156,8 @@
   select:not(:disabled),
   a[href] {
     cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
   }
 
   select {
@@ -238,22 +242,17 @@
 
 .ghost-greeting {
   position: absolute;
-  right: 1.25rem;
-  bottom: -0.12em;
-  font-size: clamp(72px, 11vw, 144px);
-  font-weight: 700;
-  line-height: 1.5; /* Khmer stacked diacritics need >= 1.35 */
-  letter-spacing: -0.02em;
-  white-space: nowrap;
+  right: 0.25rem;
+  bottom: 0;
+  width: min(100%, 560px);
+  height: clamp(110px, 16vw, 195px);
   mix-blend-mode: multiply;
   user-select: none;
 }
 
-/* Khmer stacks vowels above and below the line: more room, never clipped. */
+/* Khmer stacks vowels above and below the line: extra vertical headroom, never clipped. */
 .ghost-greeting[lang="km"] {
-  bottom: 0.14em;
-  font-size: clamp(64px, 8.5vw, 112px);
-  line-height: 1.8;
+  height: clamp(120px, 17vw, 205px);
 }
 
 .live-orb {
@@ -358,6 +357,66 @@
 .language-field-root ::selection {
   background: color-mix(in oklch, var(--lang-a) 25%, transparent);
   color: #181613;
+}
+
+/* Cross-device PWA safe-area utilities (iPhone notches, home indicator,
+   landscape cutouts, and standalone display mode). */
+.pwa-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding-bottom: calc(6.5rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 1280px) {
+  .pwa-shell {
+    padding-bottom: max(3rem, env(safe-area-inset-bottom, 0px));
+  }
+}
+
+.pwa-header {
+  padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+  padding-left: max(1rem, env(safe-area-inset-left, 0px));
+  padding-right: max(1rem, env(safe-area-inset-right, 0px));
+}
+
+@media (min-width: 640px) {
+  .pwa-header {
+    padding-left: max(1.5rem, env(safe-area-inset-left, 0px));
+    padding-right: max(1.5rem, env(safe-area-inset-right, 0px));
+  }
+}
+
+@media (min-width: 1024px) {
+  .pwa-header {
+    padding-top: max(1.25rem, env(safe-area-inset-top, 0px));
+    padding-left: max(2.5rem, env(safe-area-inset-left, 0px));
+    padding-right: max(2.5rem, env(safe-area-inset-right, 0px));
+  }
+}
+
+.pwa-main {
+  padding-left: max(1rem, env(safe-area-inset-left, 0px));
+  padding-right: max(1rem, env(safe-area-inset-right, 0px));
+}
+
+@media (min-width: 640px) {
+  .pwa-main {
+    padding-left: max(1.5rem, env(safe-area-inset-left, 0px));
+    padding-right: max(1.5rem, env(safe-area-inset-right, 0px));
+  }
+}
+
+@media (min-width: 1024px) {
+  .pwa-main {
+    padding-left: max(2.5rem, env(safe-area-inset-left, 0px));
+    padding-right: max(2.5rem, env(safe-area-inset-right, 0px));
+  }
+}
+
+.pwa-dock {
+  bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  left: max(0.75rem, env(safe-area-inset-left, 0px));
+  right: max(0.75rem, env(safe-area-inset-right, 0px));
 }
 
 @media (prefers-reduced-motion: reduce) {

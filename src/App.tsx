@@ -136,13 +136,13 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <div
         style={languageThemeStyle}
-        className="language-field-root isolate relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 xl:pb-12"
+        className="language-field-root pwa-shell isolate relative bg-[#F6F3EC] text-[#181613]"
       >
         <LanguageField />
         <div aria-hidden="true" className="page-grain" />
 
         {/* Floating Liquid-Glass Navigation Bar */}
-        <header className="sticky top-0 z-30 px-4 pt-3 sm:px-6 lg:px-10 lg:pt-5">
+        <header className="pwa-header sticky top-0 z-30">
           <div className="liquid-glass mx-auto flex max-w-6xl items-center justify-between gap-3 rounded-full px-3 py-2 sm:px-5">
             {/* Brand */}
             <button
@@ -230,7 +230,7 @@ export default function App() {
         </header>
 
         {/* Main Workspace */}
-        <main className="relative z-10 mx-auto max-w-6xl px-4 pt-5 sm:px-6 lg:px-10 lg:pt-7">
+        <main className="pwa-main relative z-10 mx-auto max-w-6xl pt-5 lg:pt-7">
           {apiKeyConfigured === false && !bannerDismissed && (
             <div
               role="status"
@@ -307,9 +307,9 @@ export default function App() {
         {/* Mobile & Tablet Bottom Thumb Dock (Elder-friendly large touch targets) */}
         <nav
           aria-label="Mobile navigation"
-          className="fixed inset-x-3 bottom-3 z-40 xl:hidden"
+          className="pwa-dock fixed z-40 xl:hidden"
         >
-          <div className="liquid-glass-dock grid grid-cols-4 gap-1 rounded-2xl p-1.5">
+          <div className="liquid-glass-dock mx-auto grid max-w-lg grid-cols-4 gap-1 rounded-2xl p-1.5">
             {PRIMARY_NAV.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;

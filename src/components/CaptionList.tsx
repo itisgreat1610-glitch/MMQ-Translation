@@ -199,8 +199,8 @@ function EmptyState({
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-12 sm:px-10 sm:py-14">
-      {/* Ghost conversation: a faint example of what will appear here. */}
-      <div aria-hidden="true" className="select-none opacity-35">
+      {/* Ghost conversation: a quiet, accessible example of what will appear here. */}
+      <div aria-hidden="true" className="select-none opacity-65">
         <MicroLabel ink="#181613">Example</MicroLabel>
         <p
           className="mt-2 text-lg leading-[1.55] text-[#181613]"

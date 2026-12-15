@@ -98,19 +98,27 @@ export function StateHeadline({ text }: { text: string }) {
 }
 
 /**
- * Huge faint greeting in the hearing language, clipped by the card.
+ * Huge faint decorative greeting watermark in the hearing language, clipped by
+ * the card. Rendered as a presentation SVG graphic so the decorative 9%-opacity
+ * wash never triggers body-text contrast alerts or hijacks LCP.
  * Opacity-only cross-fade on direction change; never animates continuously.
  */
 export function GhostGreeting({ target }: { target: LangCode }) {
   const reduce = useReducedMotion();
+  const isKhmer = target === "km";
   return (
     <div
       aria-hidden="true"
       className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[inherit]"
     >
       <AnimatePresence initial={false}>
-        <motion.span
+        <motion.svg
           key={target}
+          role="presentation"
+          focusable="false"
+          aria-hidden="true"
+          viewBox="0 0 640 220"
+          preserveAspectRatio="xMaxYMax meet"
           className="ghost-greeting"
           lang={target}
           style={{ color: LANGUAGE_THEME[target].field }}
@@ -119,8 +127,19 @@ export function GhostGreeting({ target }: { target: LangCode }) {
           exit={{ opacity: 0 }}
           transition={{ duration: reduce ? 0 : 0.7, ease: EASE_OUT_QUINT }}
         >
-          {GHOST_GREETINGS[target]}
-        </motion.span>
+          <text
+            x="624"
+            y={isKhmer ? "150" : "178"}
+            textAnchor="end"
+            fill="currentColor"
+            fontFamily="var(--font-sans)"
+            fontWeight="700"
+            fontSize={isKhmer ? "104" : "136"}
+            letterSpacing="-0.02em"
+          >
+            {GHOST_GREETINGS[target]}
+          </text>
+        </motion.svg>
       </AnimatePresence>
     </div>
   );

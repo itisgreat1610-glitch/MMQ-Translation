@@ -1133,7 +1133,9 @@ export function LiveInterpreterView({
               type="button"
               onClick={handleToggleMute}
               aria-label={
-                isOutputMuted ? "Turn voice sound on" : "Mute voice sound"
+                isOutputMuted
+                  ? "Sound Muted — turn voice sound on"
+                  : "Sound On — mute voice sound"
               }
               className={`inline-flex min-h-[56px] items-center justify-center gap-2 rounded-full border px-5 py-3.5 text-base font-semibold whitespace-nowrap transition-colors ${
                 isOutputMuted

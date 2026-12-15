@@ -51,7 +51,7 @@ export function LanguagePairBar({
         <div
           role="group"
           aria-label="Translation language pairs"
-          className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center"
+          className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center"
         >
           {LANGUAGE_PAIRS.map((pair) => {
             const isActive = direction.pairId === pair.id;
@@ -124,10 +124,10 @@ export function LanguagePairBar({
                   transition={slideTransition}
                   className="min-w-0"
                 >
-                  <span className="block text-[20px] sm:text-[22px] font-semibold leading-[1.45] text-[#181613] whitespace-nowrap">
+                  <span className="block text-[17px] min-[360px]:text-[20px] sm:text-[22px] font-semibold leading-[1.45] text-[#181613] whitespace-nowrap">
                     {sourceMeta.nativeName}
                   </span>
-                  <span className="block font-mono text-[11px] uppercase tracking-[0.15em] text-[#181613]/65">
+                  <span className="block font-mono text-[10px] min-[360px]:text-[11px] uppercase tracking-[0.08em] min-[360px]:tracking-[0.15em] text-[#181613]/65">
                     {sourceMeta.name}
                   </span>
                 </motion.div>
@@ -141,8 +141,8 @@ export function LanguagePairBar({
             whileTap={prefersReducedMotion || disabled ? undefined : { scale: 0.97 }}
             disabled={disabled}
             onClick={handleSwap}
-            aria-label={`Swap languages between ${sourceMeta.name} and ${targetMeta.name}`}
-            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-full border border-[#181613]/12 bg-white px-3.5 sm:px-4 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-50"
+            aria-label={`Switch languages between ${sourceMeta.name} and ${targetMeta.name}`}
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border border-[#181613]/12 bg-white px-2.5 min-[360px]:px-3.5 sm:px-4 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-50"
           >
             <motion.span
               aria-hidden="true"
@@ -153,7 +153,7 @@ export function LanguagePairBar({
             >
               <ArrowLeftRight className="h-4 w-4 text-[#0D5C4B]" />
             </motion.span>
-            <span>Switch</span>
+            <span className="hidden min-[360px]:inline">Switch</span>
           </motion.button>
 
           {/* Hearing side */}
@@ -184,12 +184,12 @@ export function LanguagePairBar({
                   className="min-w-0"
                 >
                   <span
-                    className="block text-[20px] sm:text-[22px] font-semibold leading-[1.45] whitespace-nowrap"
+                    className="block text-[17px] min-[360px]:text-[20px] sm:text-[22px] font-semibold leading-[1.45] whitespace-nowrap"
                     style={{ color: targetTheme.ink }}
                   >
                     {targetMeta.nativeName}
                   </span>
-                  <span className="block font-mono text-[11px] uppercase tracking-[0.15em] text-[#181613]/65">
+                  <span className="block font-mono text-[10px] min-[360px]:text-[11px] uppercase tracking-[0.08em] min-[360px]:tracking-[0.15em] text-[#181613]/65">
                     {targetMeta.name}
                   </span>
                 </motion.div>
