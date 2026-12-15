@@ -43,7 +43,8 @@ import {
 } from "../utils/audioCapture";
 import {
   computeVoiceBandEnergy,
-  setLanguageFieldEnergy,
+  mapSpectrumToWaveformBars,
+  publishVoiceEnergy,
   smoothVoiceEnergy,
 } from "../utils/voiceEnergy";
 import { directionColors } from "../utils/languageTheme";
@@ -551,7 +552,7 @@ export function LiveInterpreterView({
   const resetEnergy = () => {
     energyRef.current = 0;
     lastWrittenEnergyRef.current = 0;
-    setLanguageFieldEnergy(0);
+    publishVoiceEnergy(0);
   };
 
   const drawWaveform = () => {
@@ -573,11 +574,8 @@ export function LiveInterpreterView({
       const data = freqDataBufferRef.current;
       analyser.getByteFrequencyData(data);
 
-      const step = Math.max(1, Math.floor(data.length / barCount));
       const buf = waveformLevelsBufferRef.current;
-      for (let i = 0; i < barCount; i++) {
-        buf[i] = data[i * step] / 255;
-      }
+      mapSpectrumToWaveformBars(data, barCount, buf);
       levelsToDraw = buf;
       isIdleLook = false;
       rawEnergy = computeVoiceBandEnergy(data);
@@ -588,7 +586,7 @@ export function LiveInterpreterView({
     energyRef.current = nextEnergy;
 
     if (Math.abs(nextEnergy - lastWrittenEnergyRef.current) > 0.01) {
-      setLanguageFieldEnergy(nextEnergy);
+      publishVoiceEnergy(nextEnergy);
       lastWrittenEnergyRef.current = nextEnergy;
     }
 
@@ -698,7 +696,7 @@ export function LiveInterpreterView({
           drawWaveformBars(levels);
         });
       } else {
-        setLanguageFieldEnergy(0);
+        publishVoiceEnergy(0);
         drawIdleWaveform();
       }
     });
@@ -706,7 +704,7 @@ export function LiveInterpreterView({
     return () => {
       cancelled = true;
       stopSimulation?.();
-      setLanguageFieldEnergy(0);
+      publishVoiceEnergy(0);
       drawIdleWaveform();
     };
   }, [direction]);

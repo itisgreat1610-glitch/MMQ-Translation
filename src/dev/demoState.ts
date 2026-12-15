@@ -4,7 +4,7 @@ import {
   type TranslationDirection,
 } from "../utils/languagePairs";
 import type { TranscriptSegment } from "../utils/transcriptExport";
-import { setLanguageFieldEnergy } from "../utils/voiceEnergy";
+import { publishVoiceEnergy } from "../utils/voiceEnergy";
 
 /**
  * Unique marker used to verify this dev-only harness is completely absent
@@ -273,13 +273,13 @@ export function startDemoEnergySimulation(
   const levels = new Array<number>(DEMO_BAR_COUNT).fill(0.1);
 
   if (reducedMotion) {
-    setLanguageFieldEnergy(0.45);
+    publishVoiceEnergy(0.45);
     if (onLevels) {
       fillDemoWaveformLevels(levels, 0.25, 0.45);
       onLevels(levels);
     }
     return () => {
-      setLanguageFieldEnergy(0);
+      publishVoiceEnergy(0);
     };
   }
 
@@ -291,7 +291,7 @@ export function startDemoEnergySimulation(
     const elapsedSec = (now - startedAt) / 1000;
     const energy = 0.45 + 0.35 * Math.sin(2 * Math.PI * 2 * elapsedSec);
     if (Math.abs(energy - lastWritten) > 0.01) {
-      setLanguageFieldEnergy(energy);
+      publishVoiceEnergy(energy);
       lastWritten = energy;
     }
     if (onLevels) {
@@ -305,6 +305,6 @@ export function startDemoEnergySimulation(
 
   return () => {
     cancelAnimationFrame(rafId);
-    setLanguageFieldEnergy(0);
+    publishVoiceEnergy(0);
   };
 }

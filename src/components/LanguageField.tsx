@@ -1,3 +1,6 @@
+import { useEffect, useRef } from "react";
+import { registerEnergyTarget } from "../utils/voiceEnergy";
+
 /**
  * Two-sided OKLCH atmospheric light field that sits behind the entire app.
  *
@@ -8,8 +11,16 @@
  * static with zero animations or timers.
  */
 export function LanguageField() {
+  const fieldRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = fieldRef.current;
+    if (!el) return;
+    return registerEnergyTarget(el);
+  }, []);
+
   return (
-    <div aria-hidden="true" className="language-field">
+    <div ref={fieldRef} aria-hidden="true" className="language-field">
       <div className="language-field__glow" />
     </div>
   );
