@@ -139,6 +139,7 @@ export default function App() {
         className="language-field-root isolate relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 xl:pb-12"
       >
         <LanguageField />
+        <div aria-hidden="true" className="page-grain" />
 
         {/* Floating Liquid-Glass Navigation Bar */}
         <header className="sticky top-0 z-30 px-4 pt-3 sm:px-6 lg:px-10 lg:pt-5">
