@@ -22,6 +22,7 @@ import {
 } from "./utils/transcriptExport";
 import { normalizeRoomCode } from "./utils/roomProtocol";
 import { LiveInterpreterView } from "./components/LiveInterpreterView";
+import { LanguageField } from "./components/LanguageField";
 import { GroupRoomView } from "./components/GroupRoomView";
 import { DirectTextView } from "./components/DirectTextView";
 import { SessionsView } from "./components/SessionsView";
@@ -135,13 +136,9 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <div
         style={languageThemeStyle}
-        className="relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 xl:pb-12"
+        className="language-field-root isolate relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 xl:pb-12"
       >
-        {/* Soft atmospheric top wash */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none fixed inset-x-0 top-0 h-[420px] bg-[radial-gradient(ellipse_75%_65%_at_50%_-15%,rgba(13,92,75,0.09),transparent)]"
-        />
+        <LanguageField />
 
         {/* Floating Liquid-Glass Navigation Bar */}
         <header className="sticky top-0 z-30 px-4 pt-3 sm:px-6 lg:px-10 lg:pt-5">

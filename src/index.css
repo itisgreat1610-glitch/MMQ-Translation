@@ -52,6 +52,49 @@
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* Smooth cross-blend on the app root where --lang-a / --lang-b are set inline.
+   Guarded by prefers-reduced-motion: no-preference so reduced motion swaps instantly. */
+@media (prefers-reduced-motion: no-preference) {
+  .language-field-root {
+    transition:
+      --lang-a 700ms var(--ease-out-quint),
+      --lang-b 700ms var(--ease-out-quint);
+  }
+}
+
+/* Signature two-sided OKLCH light field (static at idle; breathes with --energy) */
+.language-field {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    radial-gradient(
+      60% 80% at 15% 30%,
+      color-mix(in oklch, var(--lang-a) 22%, transparent),
+      transparent 70%
+    ),
+    radial-gradient(
+      60% 80% at 85% 30%,
+      color-mix(in oklch, var(--lang-b) 22%, transparent),
+      transparent 70%
+    ),
+    radial-gradient(
+      60% 70% at 50% 92%,
+      color-mix(in oklch, var(--lang-b) 10%, transparent),
+      transparent 70%
+    );
+  mix-blend-mode: multiply;
+  opacity: calc(0.55 + var(--energy) * 0.45);
+  transform-origin: center center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .language-field {
+    transform: scale(calc(1 + var(--energy) * 0.04));
+  }
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);

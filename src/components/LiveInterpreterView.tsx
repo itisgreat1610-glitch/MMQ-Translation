@@ -115,6 +115,8 @@ export function LiveInterpreterView({
   const timerRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const energyRef = useRef<number>(0);
+  const lastWrittenEnergyRef = useRef<number>(0);
 
   // Refs synced for audio callbacks to avoid stale closures
   const isMicPausedRef = useRef(false);
@@ -456,20 +458,47 @@ export function LiveInterpreterView({
     }
   };
 
+  const resetEnergy = () => {
+    energyRef.current = 0;
+    lastWrittenEnergyRef.current = 0;
+    document.documentElement.style.setProperty("--energy", "0");
+  };
+
   const drawWaveform = () => {
     const analyser = captureRef.current?.analyser;
     const barCount = 44;
 
     let levels: number[] = [];
+    let rawEnergy = 0;
     if (analyser && !isMicPausedRef.current && !isSpeakingBackRef.current) {
       const data = new Uint8Array(analyser.frequencyBinCount);
       analyser.getByteFrequencyData(data);
       const step = Math.max(1, Math.floor(data.length / barCount));
+      let sum = 0;
       for (let i = 0; i < barCount; i++) {
-        levels.push(data[i * step] / 255);
+        const level = data[i * step] / 255;
+        levels.push(level);
+        sum += level;
       }
+      rawEnergy = sum / barCount;
     } else {
       levels = Array.from({ length: barCount }, () => 0.1);
+      rawEnergy = 0;
+    }
+
+    // Exponential smoothing (attack 0.35, release 0.08) written directly to --energy
+    const prevEnergy = energyRef.current;
+    const alpha = rawEnergy > prevEnergy ? 0.35 : 0.08;
+    const smoothed = prevEnergy + (rawEnergy - prevEnergy) * alpha;
+    const nextEnergy = smoothed < 0.002 ? 0 : Math.min(1, smoothed);
+    energyRef.current = nextEnergy;
+
+    if (Math.abs(nextEnergy - lastWrittenEnergyRef.current) > 0.01) {
+      document.documentElement.style.setProperty(
+        "--energy",
+        nextEnergy === 0 ? "0" : nextEnergy.toFixed(3)
+      );
+      lastWrittenEnergyRef.current = nextEnergy;
     }
 
     drawWaveformBars(levels);
@@ -488,6 +517,7 @@ export function LiveInterpreterView({
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    resetEnergy();
     stopScheduledAudio();
 
     if (captureRef.current) {
