@@ -41,6 +41,11 @@ import {
   type AudioInputOption,
   type NoiseReducedCapture,
 } from "../utils/audioCapture";
+import {
+  computeVoiceBandEnergy,
+  setLanguageFieldEnergy,
+  smoothVoiceEnergy,
+} from "../utils/voiceEnergy";
 import { LanguagePairBar } from "./LanguagePairBar";
 import type { DemoOverrideState } from "../dev/demoState";
 
@@ -461,7 +466,7 @@ export function LiveInterpreterView({
   const resetEnergy = () => {
     energyRef.current = 0;
     lastWrittenEnergyRef.current = 0;
-    document.documentElement.style.setProperty("--energy", "0");
+    setLanguageFieldEnergy(0);
   };
 
   const drawWaveform = () => {
@@ -474,30 +479,21 @@ export function LiveInterpreterView({
       const data = new Uint8Array(analyser.frequencyBinCount);
       analyser.getByteFrequencyData(data);
       const step = Math.max(1, Math.floor(data.length / barCount));
-      let sum = 0;
       for (let i = 0; i < barCount; i++) {
-        const level = data[i * step] / 255;
-        levels.push(level);
-        sum += level;
+        levels.push(data[i * step] / 255);
       }
-      rawEnergy = sum / barCount;
+      rawEnergy = computeVoiceBandEnergy(data);
     } else {
       levels = Array.from({ length: barCount }, () => 0.1);
       rawEnergy = 0;
     }
 
     // Exponential smoothing (attack 0.35, release 0.08) written directly to --energy
-    const prevEnergy = energyRef.current;
-    const alpha = rawEnergy > prevEnergy ? 0.35 : 0.08;
-    const smoothed = prevEnergy + (rawEnergy - prevEnergy) * alpha;
-    const nextEnergy = smoothed < 0.002 ? 0 : Math.min(1, smoothed);
+    const nextEnergy = smoothVoiceEnergy(energyRef.current, rawEnergy);
     energyRef.current = nextEnergy;
 
     if (Math.abs(nextEnergy - lastWrittenEnergyRef.current) > 0.01) {
-      document.documentElement.style.setProperty(
-        "--energy",
-        nextEnergy === 0 ? "0" : nextEnergy.toFixed(3)
-      );
+      setLanguageFieldEnergy(nextEnergy);
       lastWrittenEnergyRef.current = nextEnergy;
     }
 
@@ -587,7 +583,7 @@ export function LiveInterpreterView({
           drawWaveformBars(levels);
         });
       } else {
-        document.documentElement.style.setProperty("--energy", "0");
+        setLanguageFieldEnergy(0);
         drawIdleWaveform();
       }
     });
@@ -595,7 +591,7 @@ export function LiveInterpreterView({
     return () => {
       cancelled = true;
       stopSimulation?.();
-      document.documentElement.style.setProperty("--energy", "0");
+      setLanguageFieldEnergy(0);
       drawIdleWaveform();
     };
   }, [direction]);

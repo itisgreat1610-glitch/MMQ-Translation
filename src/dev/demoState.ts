@@ -4,6 +4,7 @@ import {
   type TranslationDirection,
 } from "../utils/languagePairs";
 import type { TranscriptSegment } from "../utils/transcriptExport";
+import { setLanguageFieldEnergy } from "../utils/voiceEnergy";
 
 /**
  * Unique marker used to verify this dev-only harness is completely absent
@@ -268,18 +269,17 @@ function fillDemoWaveformLevels(
 export function startDemoEnergySimulation(
   onLevels?: (levels: readonly number[]) => void
 ): () => void {
-  const root = document.documentElement;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const levels = new Array<number>(DEMO_BAR_COUNT).fill(0.1);
 
   if (reducedMotion) {
-    root.style.setProperty("--energy", "0.450");
+    setLanguageFieldEnergy(0.45);
     if (onLevels) {
       fillDemoWaveformLevels(levels, 0.25, 0.45);
       onLevels(levels);
     }
     return () => {
-      root.style.setProperty("--energy", "0");
+      setLanguageFieldEnergy(0);
     };
   }
 
@@ -291,7 +291,7 @@ export function startDemoEnergySimulation(
     const elapsedSec = (now - startedAt) / 1000;
     const energy = 0.45 + 0.35 * Math.sin(2 * Math.PI * 2 * elapsedSec);
     if (Math.abs(energy - lastWritten) > 0.01) {
-      root.style.setProperty("--energy", energy.toFixed(3));
+      setLanguageFieldEnergy(energy);
       lastWritten = energy;
     }
     if (onLevels) {
@@ -305,6 +305,6 @@ export function startDemoEnergySimulation(
 
   return () => {
     cancelAnimationFrame(rafId);
-    root.style.setProperty("--energy", "0");
+    setLanguageFieldEnergy(0);
   };
 }

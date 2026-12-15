@@ -8,5 +8,9 @@
  * static with zero animations or timers.
  */
 export function LanguageField() {
-  return <div aria-hidden="true" className="language-field" />;
+  return (
+    <div aria-hidden="true" className="language-field">
+      <div className="language-field__glow" />
+    </div>
+  );
 }

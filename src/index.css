@@ -46,6 +46,12 @@
   initial-value: 0deg;
 }
 
+@property --energy {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
 :root {
   --energy: 0; /* 0..1, written by JS */
   --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
@@ -62,31 +68,55 @@
   }
 }
 
-/* Signature two-sided OKLCH light field (static at idle; breathes with --energy) */
+/* Signature two-sided OKLCH light field (static at idle; breathes with --energy).
+   Uses normal alpha over #F6F3EC paper (rather than multiply, which suppresses
+   blue channels on warm paper and makes zh-en read grey) plus an OKLCH chroma
+   floor so cool blues remain unmistakably tinted while staying >= 11.4:1 contrast
+   under #181613 body text at max energy. Masses sit higher/lower so the field
+   remains clearly visible in the top/bottom margins on 390px mobile viewports. */
 .language-field {
+  --energy: 0;
   position: fixed;
   inset: 0;
   z-index: 0;
   pointer-events: none;
+  contain: strict;
+  will-change: opacity, transform;
+  opacity: calc(0.56 + var(--energy) * 0.44);
+  transform-origin: center center;
+}
+
+.language-field__glow {
+  position: absolute;
+  inset: 0;
   background-image:
     radial-gradient(
-      60% 80% at 15% 30%,
-      color-mix(in oklch, var(--lang-a) 22%, transparent),
-      transparent 70%
+      72% 68% at 12% 12%,
+      color-mix(
+        in oklch,
+        oklch(from var(--lang-a) l clamp(0.13, calc(c * 1.38), 0.175) h) 25%,
+        transparent
+      ),
+      transparent 74%
     ),
     radial-gradient(
-      60% 80% at 85% 30%,
-      color-mix(in oklch, var(--lang-b) 22%, transparent),
-      transparent 70%
+      72% 68% at 88% 16%,
+      color-mix(
+        in oklch,
+        oklch(from var(--lang-b) l clamp(0.13, calc(c * 1.38), 0.175) h) 25%,
+        transparent
+      ),
+      transparent 74%
     ),
     radial-gradient(
-      60% 70% at 50% 92%,
-      color-mix(in oklch, var(--lang-b) 10%, transparent),
-      transparent 70%
+      85% 52% at 50% 97%,
+      color-mix(
+        in oklch,
+        oklch(from var(--lang-b) l clamp(0.13, calc(c * 1.38), 0.175) h) 18%,
+        transparent
+      ),
+      transparent 74%
     );
-  mix-blend-mode: multiply;
-  opacity: calc(0.55 + var(--energy) * 0.45);
-  transform-origin: center center;
 }
 
 @media (prefers-reduced-motion: no-preference) {
