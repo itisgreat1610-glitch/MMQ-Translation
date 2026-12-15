@@ -194,6 +194,93 @@
   border: 1px solid rgba(24, 22, 18, 0.07);
 }
 
+/* ---- Phase 5: shared shadow recipe, ghost greeting, live orb ------------ */
+.shadow-soft {
+  box-shadow:
+    0 1px 2px rgba(24, 22, 18, 0.04),
+    0 12px 32px -12px rgba(24, 22, 18, 0.1);
+}
+
+.ghost-greeting {
+  position: absolute;
+  right: 1.25rem;
+  bottom: -0.12em;
+  font-size: clamp(72px, 11vw, 144px);
+  font-weight: 700;
+  line-height: 1.5; /* Khmer stacked diacritics need >= 1.35 */
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  mix-blend-mode: multiply;
+  user-select: none;
+}
+
+/* Khmer stacks vowels above and below the line: more room, never clipped. */
+.ghost-greeting[lang="km"] {
+  bottom: 0.14em;
+  font-size: clamp(64px, 8.5vw, 112px);
+  line-height: 1.8;
+}
+
+.live-orb {
+  --energy: 0;
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: 9999px;
+}
+
+.live-orb__ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  padding: 3px;
+  background: conic-gradient(
+    from var(--ring-angle),
+    var(--lang-a),
+    var(--lang-b),
+    var(--lang-a)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  opacity: calc(0.75 + var(--energy) * 0.25);
+  transform: scale(calc(1 + var(--energy) * 0.1));
+}
+
+.live-orb[data-paused="true"] .live-orb__ring {
+  opacity: 0.35;
+  transform: none;
+}
+
+.live-orb__core {
+  position: absolute;
+  inset: 5px;
+  display: grid;
+  place-items: center;
+  border-radius: 9999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(24, 22, 18, 0.06);
+}
+
+@keyframes ring-spin {
+  to {
+    --ring-angle: 360deg;
+  }
+}
+
+/* Motion only while live and unpaused; reduced motion keeps the ring still. */
+@media (prefers-reduced-motion: no-preference) {
+  .live-orb[data-paused="false"] .live-orb__ring {
+    animation: ring-spin 6s linear infinite;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

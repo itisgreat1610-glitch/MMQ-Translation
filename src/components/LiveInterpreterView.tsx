@@ -53,6 +53,14 @@ import {
   mapWaveformLevel,
 } from "../utils/waveformPalette";
 import { LanguagePairBar } from "./LanguagePairBar";
+import {
+  GhostGreeting,
+  LiveOrb,
+  StateHeadline,
+  headlineText,
+  resolveHeadlineState,
+} from "./LiveHeader";
+import { LANGUAGE_THEME } from "../utils/languageTheme";
 import type { DemoOverrideState } from "../dev/demoState";
 
 interface LiveInterpreterViewProps {
@@ -71,6 +79,8 @@ const MAX_SESSION_SECONDS = 3600; // 1 hour per session
 const SILENCE_FLUSH_MS = 1150;
 const MAX_TURN_MS = 14000;
 const MIN_TURN_SAMPLES = 16000 * 0.45; // >= 450ms of speech
+// Status notes that merely repeat the headline are replaced by the instruction line.
+const HEADLINE_ECHO = /^(Listening in|Translating into|Speaking)\b/;
 const WAVEFORM_BAR_COUNT = 44;
 const IDLE_WAVEFORM_LEVELS: readonly number[] = new Array<number>(
   WAVEFORM_BAR_COUNT
@@ -153,6 +163,12 @@ export function LiveInterpreterView({
   const isMicPausedRef = useRef(false);
   const isOutputMutedRef = useRef(false);
   const isSpeakingBackRef = useRef(false);
+  // State mirror of isSpeakingBackRef so the headline can react (the ref alone never re-renders).
+  const [isSpeakingBack, setIsSpeakingBackState] = useState(false);
+  const setSpeakingBack = (value: boolean) => {
+    isSpeakingBackRef.current = value;
+    setIsSpeakingBackState(value);
+  };
   const elapsedRef = useRef(0);
   const inputDraftRef = useRef("");
   const outputDraftRef = useRef("");
@@ -329,7 +345,7 @@ export function LiveInterpreterView({
       }
       activeHtmlAudioRef.current = null;
     }
-    isSpeakingBackRef.current = false;
+    setSpeakingBack(false);
   };
 
   const playPcmChunk = (base64Data: string) => {
@@ -372,13 +388,13 @@ export function LiveInterpreterView({
     return new Promise((resolve) => {
       const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
       activeHtmlAudioRef.current = audio;
-      isSpeakingBackRef.current = true;
+      setSpeakingBack(true);
       const done = () => {
         if (activeHtmlAudioRef.current === audio) {
           activeHtmlAudioRef.current = null;
         }
         window.setTimeout(() => {
-          isSpeakingBackRef.current = false;
+          setSpeakingBack(false);
           resolve();
         }, 250);
       };
@@ -412,12 +428,12 @@ export function LiveInterpreterView({
       await new Promise<void>((resolve) => {
         const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
         activeHtmlAudioRef.current = audio;
-        isSpeakingBackRef.current = true;
+        setSpeakingBack(true);
         const done = () => {
           if (activeHtmlAudioRef.current === audio) {
             activeHtmlAudioRef.current = null;
           }
-          isSpeakingBackRef.current = false;
+          setSpeakingBack(false);
           resolve();
         };
         audio.onended = done;
@@ -949,6 +965,17 @@ export function LiveInterpreterView({
       ? demoOverride.speakingSegmentId
       : replayingId;
 
+  const viewIsSpeakingBack = isDemoActive
+    ? demoOverride.speakingSegmentId !== null
+    : isSpeakingBack;
+  const headlineState = resolveHeadlineState({
+    status: viewStatus,
+    isMicPaused: viewIsMicPaused,
+    isTranslating: viewIsTranslatingTurn,
+    isSpeakingBack: viewIsSpeakingBack,
+  });
+  const sourceInk = LANGUAGE_THEME[direction.source].ink;
+
   const isRunning =
     viewStatus === "live" ||
     viewStatus === "connecting" ||
@@ -969,17 +996,26 @@ export function LiveInterpreterView({
       {/* Hero Voice Stage */}
       <section
         aria-label="Voice interpreter controls"
-        className="surface-card rounded-3xl p-6 sm:p-8"
+        className="surface-card relative isolate rounded-[28px] p-6 sm:p-8"
       >
+        <GhostGreeting target={direction.target} />
         <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
           <div className="min-w-0 max-w-2xl space-y-2.5">
             <div className="flex flex-wrap items-center gap-3">
               {viewStatus === "live" && (
-                <span className="inline-flex items-center gap-2 rounded-full bg-[#E8F3EF] px-3.5 py-1 text-sm font-semibold text-[#0D5C4B]">
-                  <span className="relative flex h-2.5 w-2.5">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#0D5C4B] opacity-60" />
-                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#0D5C4B]" />
-                  </span>
+                <span
+                  className="inline-flex items-center gap-2 rounded-full px-3.5 py-1 text-sm font-semibold"
+                  style={{
+                    color: sourceInk,
+                    backgroundColor:
+                      "color-mix(in oklch, var(--lang-a) 16%, white)",
+                  }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex h-2.5 w-2.5 rounded-full"
+                    style={{ backgroundColor: sourceInk }}
+                  />
                   {viewIsMicPaused ? "Microphone Paused" : "Listening Live"}
                 </span>
               )}
@@ -997,15 +1033,17 @@ export function LiveInterpreterView({
               )}
             </div>
 
-            <h1 className="font-editorial text-3xl text-[#181613] sm:text-4xl">
-              {isRunning
-                ? `Speak in ${sourceMeta.name}, hear ${targetMeta.name}`
-                : "Tap the button below and start speaking"}
-            </h1>
+            <div className="flex items-center gap-4">
+              {viewStatus === "live" && <LiveOrb paused={viewIsMicPaused} />}
+              <StateHeadline text={headlineText(headlineState, direction)} />
+            </div>
 
-            <p className="text-base leading-relaxed text-[#524E46]">
-              {viewStatusNote ||
-                `Speak naturally in ${sourceMeta.name} (${sourceMeta.nativeName}) and pause briefly after each sentence. We will show big readable captions and speak the ${targetMeta.name} translation aloud.`}
+            <p className="text-base leading-relaxed text-[#181613]/65">
+              {viewStatusNote && !HEADLINE_ECHO.test(viewStatusNote)
+                ? viewStatusNote
+                : isRunning
+                  ? "Speak naturally and pause after each sentence."
+                  : `Speak naturally in ${sourceMeta.name} and pause after each sentence. We show large captions and speak the ${targetMeta.name} translation aloud.`}
             </p>
           </div>
 
@@ -1014,9 +1052,9 @@ export function LiveInterpreterView({
             {!isRunning ? (
               <motion.button
                 type="button"
-                whileTap={{ scale: 0.98 }}
+                whileTap={{ scale: 0.97 }}
                 onClick={handleStartLive}
-                className="inline-flex min-h-[60px] items-center justify-center gap-3 rounded-2xl bg-[#0D5C4B] px-8 py-4 text-lg font-semibold text-white shadow-md whitespace-nowrap transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                className="inline-flex min-h-[60px] items-center justify-center gap-3 rounded-full bg-[#0D5C4B] px-8 py-4 text-lg font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
               >
                 <Mic className="h-6 w-6 shrink-0" aria-hidden="true" />
                 <span>Start Speaking</span>
@@ -1026,10 +1064,10 @@ export function LiveInterpreterView({
                 {engineMode === "precision" && (
                   <motion.button
                     type="button"
-                    whileTap={{ scale: 0.98 }}
+                    whileTap={{ scale: 0.97 }}
                     disabled={!viewHasBufferedSpeech || viewIsTranslatingTurn}
                     onClick={() => flushPrecisionTurn(true)}
-                    className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-sm whitespace-nowrap transition-colors hover:bg-[#094538] disabled:opacity-45"
+                    className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#094538] disabled:opacity-45"
                   >
                     {viewIsTranslatingTurn ? (
                       <>
@@ -1047,9 +1085,9 @@ export function LiveInterpreterView({
 
                 <motion.button
                   type="button"
-                  whileTap={{ scale: 0.98 }}
+                  whileTap={{ scale: 0.97 }}
                   onClick={() => setIsMicPaused((p) => !p)}
-                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC]"
+                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC]"
                 >
                   {viewIsMicPaused ? (
                     <>
@@ -1066,9 +1104,9 @@ export function LiveInterpreterView({
 
                 <motion.button
                   type="button"
-                  whileTap={{ scale: 0.98 }}
+                  whileTap={{ scale: 0.97 }}
                   onClick={handleStopLive}
-                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-2xl bg-[#C92A2A] px-6 py-3.5 text-base font-semibold text-white shadow-sm whitespace-nowrap transition-colors hover:bg-[#A61E1E]"
+                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full bg-[#C92A2A] px-6 py-3.5 text-base font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#A61E1E]"
                 >
                   <Square className="h-5 w-5 fill-current" aria-hidden="true" />
                   <span>Stop</span>
@@ -1082,7 +1120,7 @@ export function LiveInterpreterView({
               aria-label={
                 isOutputMuted ? "Turn voice sound on" : "Mute voice sound"
               }
-              className={`inline-flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border px-5 py-3.5 text-base font-semibold whitespace-nowrap transition-colors ${
+              className={`inline-flex min-h-[56px] items-center justify-center gap-2 rounded-full border px-5 py-3.5 text-base font-semibold whitespace-nowrap transition-colors ${
                 isOutputMuted
                   ? "border-[#181613]/12 bg-[#FAF8F4] text-[#635D54]"
                   : "border-[#181613]/12 bg-white text-[#181613] hover:bg-[#F6F3EC]"
