@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   Mic,
   Users,
@@ -15,6 +15,7 @@ import {
   type PairId,
   type TranslationDirection,
 } from "./utils/languagePairs";
+import { directionColors } from "./utils/languageTheme";
 import {
   SEED_SESSIONS,
   type TranslationSession,
@@ -124,9 +125,18 @@ export default function App() {
     setSessions((prev) => prev.filter((s) => s.id !== id));
   };
 
+  const colors = directionColors(direction);
+  const languageThemeStyle = {
+    "--lang-a": colors.a,
+    "--lang-b": colors.b,
+  } as CSSProperties;
+
   return (
     <MotionConfig reducedMotion="user">
-      <div className="relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 xl:pb-12">
+      <div
+        style={languageThemeStyle}
+        className="relative min-h-screen bg-[#F6F3EC] text-[#181613] pb-24 xl:pb-12"
+      >
         {/* Soft atmospheric top wash */}
         <div
           aria-hidden="true"

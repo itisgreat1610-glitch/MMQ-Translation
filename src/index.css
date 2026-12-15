@@ -7,6 +7,51 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+/* ==========================================================================
+   Language Field Design Tokens
+   --------------------------------------------------------------------------
+   Concept: each language owns a colour; translation is the blend.
+   - --lang-a: Speaking (source) language `field` colour. Set inline on the
+     app root wrapper in App.tsx whenever `direction` changes.
+   - --lang-b: Hearing (target) language `field` colour. Set inline alongside
+     --lang-a so CSS gradients and rings can cross-blend smoothly in OKLCH.
+   - --ring-angle: Conic-gradient rotation angle for the live Start orb ring.
+   - --energy: Live voice amplitude (0..1), written imperatively by JS via
+     documentElement.style.setProperty without triggering React re-renders.
+   - --ease-out-quint / --ease-out-expo: Shared restrained motion curves.
+
+   Typed @property registrations allow browsers to interpolate custom
+   properties inside gradients and conic angles. Saturated `field` hues
+   (--lang-a / --lang-b) are NEVER used as text colours — use the high-
+   contrast `ink` tokens in src/utils/languageTheme.ts for labels and text.
+   Brand green (#0D5C4B) remains the neutral anchor for primary actions,
+   focus rings, and active navigation.
+   ========================================================================== */
+
+@property --lang-a {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #E0A030;
+}
+
+@property --lang-b {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #E0637A;
+}
+
+@property --ring-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+:root {
+  --energy: 0; /* 0..1, written by JS */
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
