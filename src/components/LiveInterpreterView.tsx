@@ -13,7 +13,6 @@ import {
   Loader2,
   SlidersHorizontal,
   ChevronDown,
-  Play,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -53,6 +52,7 @@ import {
   mapWaveformLevel,
 } from "../utils/waveformPalette";
 import { LanguagePairBar } from "./LanguagePairBar";
+import { CaptionList } from "./CaptionList";
 import {
   GhostGreeting,
   LiveOrb,
@@ -1377,7 +1377,7 @@ export function LiveInterpreterView({
       {/* Large-Print Conversation Feed */}
       <section
         aria-label="Live conversation transcript"
-        className="surface-card rounded-3xl overflow-hidden"
+        className="surface-card rounded-[28px] overflow-hidden"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#181613]/[0.07] px-6 py-4">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -1425,170 +1425,18 @@ export function LiveInterpreterView({
           </div>
         </div>
 
-        <div className="min-h-[300px] divide-y divide-[#181613]/[0.06]">
-          {viewSegments.length === 0 &&
-          !viewLiveInputDraft &&
-          !viewLiveOutputDraft &&
-          !viewIsTranslatingTurn ? (
-            <div className="px-6 py-12 sm:px-10 sm:py-14">
-              {isRunning ? (
-                <div className="mx-auto max-w-xl text-center">
-                  <p className="font-editorial text-2xl text-[#181613] sm:text-3xl">
-                    {viewIsMicPaused
-                      ? "Microphone is paused — tap Resume Mic to continue"
-                      : `Listening in ${sourceMeta.name}...`}
-                  </p>
-                  <p className="mt-2.5 text-base leading-relaxed text-[#524E46]">
-                    Speak clearly and pause for one second when you finish a sentence. Your {targetMeta.name} translation will appear here in large print.
-                  </p>
-                </div>
-              ) : (
-                <div className="mx-auto max-w-2xl text-center">
-                  <p className="font-editorial text-2xl text-[#181613] sm:text-3xl">
-                    Your translated words will appear here in large print
-                  </p>
-                  <div className="mt-6 grid grid-cols-1 gap-3 text-left sm:grid-cols-3">
-                    <div className="surface-soft rounded-2xl p-4">
-                      <span className="font-mono text-xs font-semibold text-[#0D5C4B]">
-                        STEP 1
-                      </span>
-                      <p className="mt-1 text-base font-semibold text-[#181613]">
-                        Pick languages
-                      </p>
-                      <p className="mt-0.5 text-sm text-[#524E46]">
-                        Use the buttons above to choose who speaks first.
-                      </p>
-                    </div>
-                    <div className="surface-soft rounded-2xl p-4">
-                      <span className="font-mono text-xs font-semibold text-[#0D5C4B]">
-                        STEP 2
-                      </span>
-                      <p className="mt-1 text-base font-semibold text-[#181613]">
-                        Tap Start Speaking
-                      </p>
-                      <p className="mt-0.5 text-sm text-[#524E46]">
-                        Talk normally and pause for one second between sentences.
-                      </p>
-                    </div>
-                    <div className="surface-soft rounded-2xl p-4">
-                      <span className="font-mono text-xs font-semibold text-[#0D5C4B]">
-                        STEP 3
-                      </span>
-                      <p className="mt-1 text-base font-semibold text-[#181613]">
-                        Read &amp; hear aloud
-                      </p>
-                      <p className="mt-0.5 text-sm text-[#524E46]">
-                        The translation plays clearly and stays on screen to read.
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={onOpenDirectText}
-                    className="mt-6 inline-flex min-h-[46px] items-center justify-center rounded-xl border border-[#181613]/12 bg-white px-5 py-2.5 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC]"
-                  >
-                    Or type text instead
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <>
-              {viewSegments.map((seg) => (
-                <motion.div
-                  key={seg.id}
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.2 }}
-                  className="grid grid-cols-1 gap-5 p-6 md:grid-cols-2"
-                >
-                  <div className="min-w-0">
-                    <div className="mb-1.5 flex items-center gap-2 text-sm text-[#635D54]">
-                      <span className="font-mono tabular-nums">
-                        {formatClock(seg.offsetSeconds)}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-medium">
-                        {LANGUAGES[seg.sourceLang].name}
-                      </span>
-                    </div>
-                    <p className="break-words text-lg leading-relaxed text-[#3A3731]">
-                      {seg.sourceText}
-                    </p>
-                  </div>
-
-                  <div className="min-w-0 rounded-2xl bg-[#FAF8F4] p-4 border border-[#0D5C4B]/10">
-                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-[#0D5C4B]">
-                        {LANGUAGES[seg.targetLang].name}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={viewReplayingId === seg.id}
-                        onClick={() => void handleReplaySegment(seg)}
-                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-xs font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 whitespace-nowrap shrink-0 transition-colors hover:bg-[#E8F3EF] disabled:opacity-50"
-                      >
-                        {viewReplayingId === seg.id ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                            <span>Playing</span>
-                          </>
-                        ) : (
-                          <>
-                            <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                            <span>Hear Again</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                    <p className="break-words text-xl sm:text-2xl font-semibold leading-relaxed text-[#181613]">
-                      {seg.translatedText}
-                    </p>
-                    {seg.phoneticGuide && (
-                      <p className="mt-2 break-words text-sm text-[#524E46]">
-                        {seg.phoneticGuide}
-                      </p>
-                    )}
-                  </div>
-                </motion.div>
-              ))}
-
-              {viewIsTranslatingTurn && (
-                <div className="flex items-center gap-3 bg-[#FAF8F4] px-6 py-5 text-base font-medium text-[#3A3731]">
-                  <Loader2
-                    className="h-5 w-5 animate-spin text-[#0D5C4B]"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    Translating {sourceMeta.name} into {targetMeta.name}...
-                  </span>
-                </div>
-              )}
-
-              {(viewLiveInputDraft || viewLiveOutputDraft) && (
-                <div className="grid grid-cols-1 gap-5 bg-[#FAF8F4] p-6 md:grid-cols-2">
-                  <div className="min-w-0">
-                    <div className="mb-1.5 text-sm font-medium text-[#635D54]">
-                      Listening ({sourceMeta.name})...
-                    </div>
-                    <p className="break-words text-lg leading-relaxed text-[#3A3731]">
-                      {viewLiveInputDraft || "..."}
-                    </p>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="mb-1.5 text-sm font-semibold text-[#0D5C4B]">
-                      Translating ({targetMeta.name})...
-                    </div>
-                    <p className="break-words text-xl font-semibold leading-relaxed text-[#181613]">
-                      {viewLiveOutputDraft || "..."}
-                    </p>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </div>
+        <CaptionList
+          segments={viewSegments}
+          liveInputDraft={viewLiveInputDraft}
+          liveOutputDraft={viewLiveOutputDraft}
+          isTranslating={viewIsTranslatingTurn}
+          isRunning={isRunning}
+          isMicPaused={viewIsMicPaused}
+          direction={direction}
+          replayingId={viewReplayingId}
+          onReplay={(seg) => void handleReplaySegment(seg)}
+          onOpenDirectText={onOpenDirectText}
+        />
       </section>
     </div>
   );
