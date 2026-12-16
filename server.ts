@@ -1519,29 +1519,34 @@ async function startServer(): Promise<void> {
   ];
 
   // Active authenticated WS sockets tracked per user for immediate revocation
-  const activeUserSockets = new Map<string, Set<WebSocket>>();
+  const activeUserSockets = new Map<
+    string,
+    { role: UserRole; sockets: Set<WebSocket> }
+  >();
 
-  const registerUserSocket = (userId: string, ws: WebSocket) => {
-    let set = activeUserSockets.get(userId);
-    if (!set) {
-      set = new Set<WebSocket>();
-      activeUserSockets.set(userId, set);
+  const registerUserSocket = (user: AuthUser, ws: WebSocket) => {
+    let entry = activeUserSockets.get(user.id);
+    if (!entry) {
+      entry = { role: user.role, sockets: new Set<WebSocket>() };
+      activeUserSockets.set(user.id, entry);
+    } else {
+      entry.role = user.role;
     }
-    set.add(ws);
+    entry.sockets.add(ws);
     ws.once("close", () => {
-      const current = activeUserSockets.get(userId);
+      const current = activeUserSockets.get(user.id);
       if (!current) return;
-      current.delete(ws);
-      if (current.size === 0) {
-        activeUserSockets.delete(userId);
+      current.sockets.delete(ws);
+      if (current.sockets.size === 0) {
+        activeUserSockets.delete(user.id);
       }
     });
   };
 
   const closeUserSockets = (userId: string, reason = "Session revoked") => {
-    const sockets = activeUserSockets.get(userId);
-    if (!sockets) return;
-    for (const ws of Array.from(sockets)) {
+    const entry = activeUserSockets.get(userId);
+    if (!entry) return;
+    for (const ws of Array.from(entry.sockets)) {
       try {
         ws.close(1008, reason);
       } catch {
@@ -1553,6 +1558,16 @@ async function startServer(): Promise<void> {
       }
     }
     activeUserSockets.delete(userId);
+  };
+
+  const closeNonAdminSockets = (
+    reason = "Translation paused by administrator"
+  ) => {
+    for (const [userId, entry] of Array.from(activeUserSockets.entries())) {
+      if (entry.role !== "admin") {
+        closeUserSockets(userId, reason);
+      }
+    }
   };
 
   const isRequestSecure = (req: express.Request): boolean => {
@@ -1728,9 +1743,39 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Never cache /api responses
-  app.use("/api", (_req, res, next) => {
+  // Never cache /api responses + validate Origin on state-changing requests in production (CSRF defense)
+  app.use("/api", (req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
+    if (
+      IS_PROD &&
+      req.method !== "GET" &&
+      req.method !== "HEAD" &&
+      req.method !== "OPTIONS"
+    ) {
+      const originHeader = req.headers.origin;
+      if (typeof originHeader === "string" && originHeader.length > 0) {
+        let originAllowed = false;
+        try {
+          const originUrl = new URL(originHeader);
+          const reqHost = (req.headers.host ?? "").toLowerCase();
+          const originHost = originUrl.host.toLowerCase();
+          const originHostname = originUrl.hostname.toLowerCase();
+          if (
+            (reqHost.length > 0 && originHost === reqHost) ||
+            originHostname === "localhost" ||
+            originHostname === "127.0.0.1"
+          ) {
+            originAllowed = true;
+          }
+        } catch {
+          originAllowed = false;
+        }
+        if (!originAllowed) {
+          res.status(403).json({ error: "Cross-origin API request rejected." });
+          return;
+        }
+      }
+    }
     next();
   });
 
@@ -2000,6 +2045,9 @@ async function startServer(): Promise<void> {
       if (typeof body.translationEnabled === "boolean") {
         patch.translationEnabled = body.translationEnabled;
         runtimeTranslationEnabled = body.translationEnabled;
+        if (!body.translationEnabled) {
+          closeNonAdminSockets("Translation paused by administrator");
+        }
       }
 
       await store.updateSettings(patch);
@@ -2789,13 +2837,13 @@ async function startServer(): Promise<void> {
             return;
           }
           liveWss.handleUpgrade(req, socket, head, (ws) => {
-            if (authedUser) registerUserSocket(authedUser.id, ws);
+            if (authedUser) registerUserSocket(authedUser, ws);
             liveSocketIpMap.set(ws, clientIp);
             liveWss.emit("connection", ws, req);
           });
         } else {
           roomWss.handleUpgrade(req, socket, head, (ws) => {
-            if (authedUser) registerUserSocket(authedUser.id, ws);
+            if (authedUser) registerUserSocket(authedUser, ws);
             roomWss.emit("connection", ws, req);
           });
         }

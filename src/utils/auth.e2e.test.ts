@@ -222,8 +222,36 @@ test("Admin can log in, save/mask/clear Gemini API key, toggle pause switch, and
     body: JSON.stringify({ mode: "dialogue", pairId: "km-en" }),
   });
   assert.equal(studentRoomRes.status, 201);
+  const { roomCode: studentRoomCode } = (await studentRoomRes.json()) as {
+    roomCode: string;
+  };
 
-  // 5. Admin pauses translation -> student gets 503 while admin still allowed
+  // Cross-origin state-changing API POST is rejected with 403 (CSRF protection)
+  const csrfRes = await fetch(`${baseUrl}/api/admin/settings`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: adminCookie,
+      Origin: "https://evil.example",
+    },
+    body: JSON.stringify({ translationEnabled: false }),
+  });
+  assert.equal(csrfRes.status, 403);
+
+  // Authenticated student connects to Group Room WebSocket
+  const studentWs = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${studentRoomCode}&name=Sokha&role=speaker&host=1&lang=km`,
+    { headers: { Cookie: studentCookie } }
+  );
+  await new Promise<void>((resolve, reject) => {
+    studentWs.once("open", () => resolve());
+    studentWs.once("error", reject);
+  });
+  const wsClosedOnPause = new Promise<number>((resolve) => {
+    studentWs.once("close", (code) => resolve(code));
+  });
+
+  // 5. Admin pauses translation -> closes active student WS AND blocks new student HTTP requests with 503
   const pauseRes = await fetch(`${baseUrl}/api/admin/settings`, {
     method: "PUT",
     headers: {
@@ -233,6 +261,8 @@ test("Admin can log in, save/mask/clear Gemini API key, toggle pause switch, and
     body: JSON.stringify({ translationEnabled: false }),
   });
   assert.equal(pauseRes.status, 200);
+  const closedCode = await wsClosedOnPause;
+  assert.equal(closedCode, 1008);
 
   const studentWhilePaused = await fetch(`${baseUrl}/api/rooms`, {
     method: "POST",

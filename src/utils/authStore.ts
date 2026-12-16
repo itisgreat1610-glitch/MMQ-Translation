@@ -493,61 +493,80 @@ export class PostgresAuthStore implements AuthStore {
       connectionString,
       max: 5,
       idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 15_000,
     };
     if (shouldUseSsl(connectionString)) {
       config.ssl = { rejectUnauthorized: false };
     }
     this.pool = new Pool(config);
+    this.pool.on("error", (err) => {
+      console.error(
+        `[auth:pg] Idle database client error: ${err instanceof Error ? err.message : String(err)}`
+      );
+    });
   }
 
   async init(): Promise<void> {
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS mmq_users (
-        id TEXT PRIMARY KEY,
-        email TEXT NOT NULL UNIQUE,
-        display_name TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
-        active BOOLEAN NOT NULL DEFAULT TRUE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        last_login_at TIMESTAMPTZ
-      );
-    `);
+    const runMigrations = async () => {
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS mmq_users (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
+          display_name TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
+          active BOOLEAN NOT NULL DEFAULT TRUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          last_login_at TIMESTAMPTZ
+        );
+      `);
 
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS mmq_sessions (
-        token_hash TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES mmq_users(id) ON DELETE CASCADE,
-        expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS mmq_sessions (
+          token_hash TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES mmq_users(id) ON DELETE CASCADE,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
 
-    await this.pool.query(`
-      CREATE INDEX IF NOT EXISTS idx_mmq_sessions_user_id ON mmq_sessions(user_id);
-    `);
+      await this.pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_mmq_sessions_user_id ON mmq_sessions(user_id);
+      `);
 
-    await this.pool.query(`
-      CREATE INDEX IF NOT EXISTS idx_mmq_sessions_expires_at ON mmq_sessions(expires_at);
-    `);
+      await this.pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_mmq_sessions_expires_at ON mmq_sessions(expires_at);
+      `);
 
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS mmq_settings (
-        id SMALLINT PRIMARY KEY CHECK (id = 1),
-        gemini_api_key_enc TEXT,
-        translation_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_by TEXT
-      );
-    `);
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS mmq_settings (
+          id SMALLINT PRIMARY KEY CHECK (id = 1),
+          gemini_api_key_enc TEXT,
+          translation_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_by TEXT
+        );
+      `);
 
-    await this.pool.query(`
-      INSERT INTO mmq_settings (id, translation_enabled)
-      VALUES (1, TRUE)
-      ON CONFLICT (id) DO NOTHING;
-    `);
+      await this.pool.query(`
+        INSERT INTO mmq_settings (id, translation_enabled)
+        VALUES (1, TRUE)
+        ON CONFLICT (id) DO NOTHING;
+      `);
+    };
+
+    try {
+      await runMigrations();
+    } catch (firstErr) {
+      // Serverless Postgres (Neon / Supabase) may take a couple seconds to wake from cold idle
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      try {
+        await runMigrations();
+      } catch {
+        throw firstErr;
+      }
+    }
   }
 
   async close(): Promise<void> {

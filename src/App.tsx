@@ -231,6 +231,49 @@ export default function App() {
     };
   }, []);
 
+  // Re-sync session & admin pause/key state when returning to the browser tab
+  useEffect(() => {
+    if (!authEnabled || !authUser) return;
+    let lastCheckedAt = Date.now();
+
+    const syncSession = () => {
+      const now = Date.now();
+      if (now - lastCheckedAt < 15_000) return;
+      lastCheckedAt = now;
+      fetch("/api/auth/me")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: AuthStatusResponse | null) => {
+          if (!data) return;
+          if (data.authEnabled && !data.authenticated) {
+            setAuthUser(null);
+            return;
+          }
+          if (typeof data.translationEnabled === "boolean") {
+            setTranslationEnabled(data.translationEnabled);
+          }
+          if (typeof data.apiKeyConfigured === "boolean") {
+            setApiKeyConfigured(data.apiKeyConfigured);
+          }
+        })
+        .catch(() => {
+          // Ignore transient offline errors on tab focus
+        });
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        syncSession();
+      }
+    };
+
+    window.addEventListener("focus", syncSession);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", syncSession);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [authEnabled, authUser]);
+
   useEffect(() => {
     if (
       direction.source === "zh" ||
