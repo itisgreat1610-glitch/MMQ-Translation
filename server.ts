@@ -228,7 +228,14 @@ function isValidLang(val: unknown): val is LangCode {
 }
 
 function isValidPairId(val: unknown): val is PairId {
-  return val === "km-vi" || val === "km-en" || val === "km-zh" || val === "zh-en";
+  return (
+    val === "km-vi" ||
+    val === "km-en" ||
+    val === "km-zh" ||
+    val === "zh-en" ||
+    val === "vi-en" ||
+    val === "vi-zh"
+  );
 }
 
 function isAllowedAudioMimeType(mimeType: unknown): mimeType is string {

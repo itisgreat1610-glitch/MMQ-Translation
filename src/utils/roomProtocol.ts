@@ -156,6 +156,26 @@ export function resolveRoomFieldDirection(params: {
   return { source, target };
 }
 
+export type RoomJoinLanguageCheck =
+  | { ok: true; language: LangCode }
+  | { ok: false; allowedLanguages: LangCode[] };
+
+/**
+ * Validates a joining participant's chosen language without silently replacing
+ * it. In Broadcast rooms, listeners may choose any room language — including
+ * the speaker's own language — to read large-print captions.
+ */
+export function validateRoomJoinLanguage(
+  room: Pick<RoomSnapshot, "mode" | "pairId" | "languages">,
+  chosenLang: LangCode
+): RoomJoinLanguageCheck {
+  const roomLangs = getRoomLanguages(room);
+  if (roomLangs.includes(chosenLang)) {
+    return { ok: true, language: chosenLang };
+  }
+  return { ok: false, allowedLanguages: roomLangs };
+}
+
 /**
  * Idempotently appends a room message by ID so reconnect state syncs never duplicate entries.
  */

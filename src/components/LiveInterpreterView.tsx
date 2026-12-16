@@ -21,7 +21,7 @@ import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
 import {
   LANGUAGES,
-  type PairId,
+  type LangCode,
   type TranslationDirection,
 } from "../utils/languagePairs";
 import {
@@ -85,7 +85,8 @@ import type { DemoOverrideState } from "../dev/demoState";
 
 interface LiveInterpreterViewProps {
   direction: TranslationDirection;
-  onSelectPair: (pairId: PairId) => void;
+  onSelectSource: (lang: LangCode) => void;
+  onSelectTarget: (lang: LangCode) => void;
   onSwap: () => void;
   onSaveSession: (session: TranslationSession) => void;
   onOpenDirectText: () => void;
@@ -190,7 +191,8 @@ const SessionTimerBar = memo(function SessionTimerBar({
 
 export function LiveInterpreterView({
   direction,
-  onSelectPair,
+  onSelectSource,
+  onSelectTarget,
   onSwap,
   onSaveSession,
   onOpenDirectText,
@@ -1797,7 +1799,8 @@ export function LiveInterpreterView({
     <div className="space-y-6">
       <LanguagePairBar
         direction={direction}
-        onSelectPair={onSelectPair}
+        onSelectSource={onSelectSource}
+        onSelectTarget={onSelectTarget}
         onSwap={onSwap}
         disabled={isRunning && !isDemoActive}
       />

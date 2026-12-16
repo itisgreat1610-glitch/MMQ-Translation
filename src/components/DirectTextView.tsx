@@ -15,7 +15,7 @@ import * as m from "motion/react-m";
 import {
   LANGUAGES,
   getDirectionKey,
-  type PairId,
+  type LangCode,
   type TranslationDirection,
 } from "../utils/languagePairs";
 import { SAMPLE_PHRASES } from "../utils/samplePhrases";
@@ -29,7 +29,8 @@ import { LanguagePairBar } from "./LanguagePairBar";
 
 interface DirectTextViewProps {
   direction: TranslationDirection;
-  onSelectPair: (pairId: PairId) => void;
+  onSelectSource: (lang: LangCode) => void;
+  onSelectTarget: (lang: LangCode) => void;
   onSwap: () => void;
   onSaveSession: (session: TranslationSession) => void;
 }
@@ -51,7 +52,8 @@ const REGISTERS: { id: RegisterOption; label: string }[] = [
 
 export function DirectTextView({
   direction,
-  onSelectPair,
+  onSelectSource,
+  onSelectTarget,
   onSwap,
   onSaveSession,
 }: DirectTextViewProps) {
@@ -298,14 +300,23 @@ export function DirectTextView({
       <LanguagePairBar
         direction={direction}
         disabled={isTranslating}
-        onSelectPair={(id) => {
+        onSelectSource={(lang) => {
           abortTranslation();
           setIsTranslating(false);
           stopSpeakingAudio();
           setResult(null);
           setErrorMsg(null);
           setSavedNotice(false);
-          onSelectPair(id);
+          onSelectSource(lang);
+        }}
+        onSelectTarget={(lang) => {
+          abortTranslation();
+          setIsTranslating(false);
+          stopSpeakingAudio();
+          setResult(null);
+          setErrorMsg(null);
+          setSavedNotice(false);
+          onSelectTarget(lang);
         }}
         onSwap={handleSwapWithCarry}
       />

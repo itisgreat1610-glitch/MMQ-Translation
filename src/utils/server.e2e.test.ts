@@ -98,6 +98,11 @@ test("GET /api/health and static SPA routes respond cleanly without API key", as
   assert.equal(health.service, "MMQTranslator");
   assert.equal(health.mode, "production");
   assert.equal(health.apiKeyConfigured, false);
+  const dirs = health.supportedDirections as string[];
+  assert.equal(dirs.length, 12);
+  for (const d of ["vi->en", "en->vi", "vi->zh", "zh->vi"]) {
+    assert.ok(dirs.includes(d), `Expected /api/health supportedDirections to include ${d}`);
+  }
 
   const rootRes = await fetch(`${baseUrl}/`);
   assert.equal(rootRes.status, 200);
@@ -286,6 +291,36 @@ test("Broadcast rooms align pairId for vi/en/zh hosts, support 4 languages, enfo
   hostWs.send(JSON.stringify({ type: "ping" }));
   const pong = await nextWsMessage(hostWs, (m) => m.type === "pong");
   assert.equal(pong.type, "pong");
+
+  // Same-language Broadcast listener: English speaker room joined in English stays role="listener", language="en"
+  const enRoomRes = await fetch(`${baseUrl}/api/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      mode: "broadcast",
+      pairId: "vi-en",
+      hostLanguage: "en",
+    }),
+  });
+  assert.equal(enRoomRes.status, 201);
+  const enRoomCreated = (await enRoomRes.json()) as {
+    roomCode: string;
+    room: { pairId: string; hostLanguage: string };
+  };
+  assert.equal(enRoomCreated.room.pairId, "vi-en");
+  assert.equal(enRoomCreated.room.hostLanguage, "en");
+
+  const sameLangListenerWs = new WebSocket(
+    `${wsBaseUrl}/api/room-ws?room=${enRoomCreated.roomCode}&name=SameLangEn&role=listener&host=0&lang=en`
+  );
+  const sameLangInit = await nextWsMessage(sameLangListenerWs, (m) => m.type === "room:init");
+  const sameLangId = sameLangInit.selfId as string;
+  const sameLangEntry = (
+    sameLangInit.room as { participants: Array<{ id: string; language: string; role: string }> }
+  ).participants.find((p) => p.id === sameLangId);
+  assert.equal(sameLangEntry?.role, "listener");
+  assert.equal(sameLangEntry?.language, "en");
+  sameLangListenerWs.close();
 
   hostWs.close();
   listenerZhWs.close();

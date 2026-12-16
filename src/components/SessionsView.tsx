@@ -61,13 +61,13 @@ export function SessionsView({
         <div
           role="group"
           aria-label="Filter sessions by language pair"
-          className="flex flex-wrap items-center gap-1.5 rounded-2xl bg-[#F6F3EC] p-1"
+          className="flex max-w-full flex-wrap items-center gap-1.5 rounded-2xl bg-[#F6F3EC] p-1"
         >
           <button
             type="button"
             aria-pressed={pairFilter === "all"}
             onClick={() => setPairFilter("all")}
-            className={`min-h-[40px] rounded-xl px-4 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
+            className={`min-h-[44px] rounded-xl px-4 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
               pairFilter === "all"
                 ? "bg-white text-[#181613] shadow-xs"
                 : "text-[#524E46] hover:text-[#181613]"
@@ -81,7 +81,7 @@ export function SessionsView({
               type="button"
               aria-pressed={pairFilter === p.id}
               onClick={() => setPairFilter(p.id)}
-              className={`min-h-[40px] rounded-xl px-3.5 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
+              className={`min-h-[44px] rounded-xl px-3.5 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
                 pairFilter === p.id
                   ? "bg-white text-[#181613] shadow-xs"
                   : "text-[#524E46] hover:text-[#181613]"

@@ -1,13 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  ALL_LANGUAGES,
   LANGUAGE_PAIRS,
+  changeSourceLanguage,
+  changeTargetLanguage,
+  getDirectionKey,
   isValidDirection,
+  selectDirection,
   swapDirection,
   selectPair,
   findPairForDirection,
   getDefaultPairForHostLang,
 } from "./languagePairs";
+import { SAMPLE_PHRASES } from "./samplePhrases";
 import {
   DEFAULT_SCENARIO,
   evaluateCloudflare,
@@ -40,20 +46,59 @@ import {
   mergeRoomMessages,
 } from "./roomProtocol";
 
-test("supports exactly the 4 requested bidirectional language pairs", () => {
-  assert.equal(LANGUAGE_PAIRS.length, 4);
-  assert.equal(isValidDirection("km", "vi"), true);
-  assert.equal(isValidDirection("vi", "km"), true);
-  assert.equal(isValidDirection("km", "en"), true);
-  assert.equal(isValidDirection("en", "km"), true);
-  assert.equal(isValidDirection("km", "zh"), true);
-  assert.equal(isValidDirection("zh", "km"), true);
-  assert.equal(isValidDirection("zh", "en"), true);
-  assert.equal(isValidDirection("en", "zh"), true);
-  // Disallowed direct pairs
-  assert.equal(isValidDirection("vi", "zh"), false);
-  assert.equal(isValidDirection("vi", "en"), false);
-  assert.equal(isValidDirection("km", "km"), false);
+test("supports all 6 bidirectional language pairs (12 directions) including vi-en and vi-zh", () => {
+  assert.equal(LANGUAGE_PAIRS.length, 6);
+  const expectedPairs = ["km-vi", "km-en", "km-zh", "zh-en", "vi-en", "vi-zh"];
+  assert.deepEqual(
+    LANGUAGE_PAIRS.map((p) => p.id),
+    expectedPairs
+  );
+
+  let validCount = 0;
+  for (const src of ALL_LANGUAGES) {
+    for (const tgt of ALL_LANGUAGES) {
+      if (src === tgt) {
+        assert.equal(isValidDirection(src, tgt), false);
+      } else {
+        assert.equal(isValidDirection(src, tgt), true, `Expected ${src}->${tgt} valid`);
+        validCount += 1;
+        const phrases = SAMPLE_PHRASES[getDirectionKey(src, tgt)];
+        assert.ok(
+          Array.isArray(phrases) && phrases.length >= 2,
+          `Expected sample phrases for ${src}->${tgt}`
+        );
+      }
+    }
+  }
+  assert.equal(validCount, 12);
+
+  // Direction picker helpers allow any two different languages and swap cleanly on collision
+  assert.deepEqual(selectDirection("vi", "en"), {
+    pairId: "vi-en",
+    source: "vi",
+    target: "en",
+  });
+  assert.deepEqual(selectDirection("zh", "vi"), {
+    pairId: "vi-zh",
+    source: "zh",
+    target: "vi",
+  });
+  const start = selectPair("km-vi");
+  assert.deepEqual(changeSourceLanguage(start, "vi"), {
+    pairId: "km-vi",
+    source: "vi",
+    target: "km",
+  });
+  assert.deepEqual(changeTargetLanguage(start, "en"), {
+    pairId: "km-en",
+    source: "km",
+    target: "en",
+  });
+  assert.deepEqual(changeSourceLanguage(selectDirection("km", "en"), "vi"), {
+    pairId: "vi-en",
+    source: "vi",
+    target: "en",
+  });
 });
 
 test("swapDirection reverses source and target while preserving pairId", () => {

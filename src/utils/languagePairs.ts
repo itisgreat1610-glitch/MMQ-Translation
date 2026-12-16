@@ -1,6 +1,14 @@
 export type LangCode = "km" | "vi" | "en" | "zh";
 
-export type PairId = "km-vi" | "km-en" | "km-zh" | "zh-en";
+export const ALL_LANGUAGES: readonly LangCode[] = ["km", "vi", "zh", "en"];
+
+export type PairId =
+  | "km-vi"
+  | "km-en"
+  | "km-zh"
+  | "zh-en"
+  | "vi-en"
+  | "vi-zh";
 
 export interface LanguageMeta {
   code: LangCode;
@@ -89,6 +97,22 @@ export const LANGUAGE_PAIRS: LanguagePair[] = [
     nativeLabel: "中文 ↔ English",
     useCaseHint: "Regional headquarters, procurement & executive calls",
   },
+  {
+    id: "vi-en",
+    langA: "vi",
+    langB: "en",
+    label: "Vietnamese ↔ English",
+    nativeLabel: "Tiếng Việt ↔ English",
+    useCaseHint: "Regional business, Singapore meetings, tourism & hospitality",
+  },
+  {
+    id: "vi-zh",
+    langA: "vi",
+    langB: "zh",
+    label: "Vietnamese ↔ Chinese",
+    nativeLabel: "Tiếng Việt ↔ 中文",
+    useCaseHint: "Manufacturing, trade, supply chain & cross-border teams",
+  },
 ];
 
 export function isValidDirection(source: LangCode, target: LangCode): boolean {
@@ -126,6 +150,53 @@ export function selectPair(pairId: PairId): TranslationDirection {
     source: pair.langA,
     target: pair.langB,
   };
+}
+
+/**
+ * Builds a valid TranslationDirection for any two different languages.
+ */
+export function selectDirection(
+  source: LangCode,
+  target: LangCode
+): TranslationDirection {
+  const pair = findPairForDirection(source, target);
+  if (pair) {
+    return { pairId: pair.id, source, target };
+  }
+  const fallbackTarget: LangCode = source === "km" ? "vi" : "km";
+  const fallbackPair =
+    findPairForDirection(source, fallbackTarget) ?? LANGUAGE_PAIRS[0];
+  return {
+    pairId: fallbackPair.id,
+    source,
+    target: fallbackTarget,
+  };
+}
+
+/**
+ * Changes the speaking ("I speak") language. If the user selects the current
+ * hearing language, swaps the two languages cleanly so source !== target.
+ */
+export function changeSourceLanguage(
+  current: TranslationDirection,
+  nextSource: LangCode
+): TranslationDirection {
+  if (nextSource === current.source) return current;
+  if (nextSource === current.target) return swapDirection(current);
+  return selectDirection(nextSource, current.target);
+}
+
+/**
+ * Changes the hearing ("They hear") language. If the user selects the current
+ * speaking language, swaps the two languages cleanly so source !== target.
+ */
+export function changeTargetLanguage(
+  current: TranslationDirection,
+  nextTarget: LangCode
+): TranslationDirection {
+  if (nextTarget === current.target) return current;
+  if (nextTarget === current.source) return swapDirection(current);
+  return selectDirection(current.source, nextTarget);
 }
 
 export function getDirectionKey(source: LangCode, target: LangCode): string {

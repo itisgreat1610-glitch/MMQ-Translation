@@ -6,6 +6,7 @@ import {
   getAllowedTargetLanguages,
   getRoomLanguages,
   resolveRoomFieldDirection,
+  validateRoomJoinLanguage,
   type RoomMessage,
   type RoomParticipant,
   type RoomSnapshot,
@@ -318,4 +319,36 @@ test("resolveRoomFieldDirection never returns source === target", () => {
       assert.notEqual(dirEmptyDialogue.source, dirEmptyDialogue.target);
     }
   }
+});
+
+test("validateRoomJoinLanguage allows speaker language in Broadcast rooms and never silently swaps disallowed languages", () => {
+  // Broadcast room with English host -> English listener is allowed directly!
+  const enBroadcast = makeRoom({
+    mode: "broadcast",
+    pairId: "km-en",
+    hostLanguage: "en",
+    languages: ["km", "vi", "zh", "en"],
+  });
+  for (const lang of ALL_ROOM_LANGUAGES) {
+    assert.deepEqual(validateRoomJoinLanguage(enBroadcast, lang), {
+      ok: true,
+      language: lang,
+    });
+  }
+
+  // Restricted Dialogue room (km + vi) rejects "en" explicitly instead of silently swapping
+  const kmViDialogue = makeRoom({
+    mode: "dialogue",
+    pairId: "km-vi",
+    hostLanguage: "km",
+    languages: ["km", "vi"],
+  });
+  assert.deepEqual(validateRoomJoinLanguage(kmViDialogue, "vi"), {
+    ok: true,
+    language: "vi",
+  });
+  assert.deepEqual(validateRoomJoinLanguage(kmViDialogue, "en"), {
+    ok: false,
+    allowedLanguages: ["km", "vi"],
+  });
 });

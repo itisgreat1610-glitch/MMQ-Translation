@@ -79,4 +79,44 @@ export const SAMPLE_PHRASES: Record<string, { label: string; text: string }[]> =
       text: "Welcome everyone. This session is directly translated in real time—please speak naturally and pause briefly between key points.",
     },
   ],
+  "vi->en": [
+    {
+      label: "Welcome & schedule",
+      text: "Xin chào quý khách từ Singapore, cuộc họp hôm nay sẽ bắt đầu lúc 10 giờ sáng để trao đổi về kế hoạch hợp tác.",
+    },
+    {
+      label: "Clinic visit",
+      text: "Tôi muốn đặt lịch khám sức khỏe tổng quát vào sáng thứ Năm và nhờ bác sĩ tư vấn thêm về đơn thuốc này.",
+    },
+  ],
+  "en->vi": [
+    {
+      label: "Project handoff",
+      text: "Thank you for joining us today. Please let us know when the team in Ho Chi Minh City is ready to review the shipment schedule.",
+    },
+    {
+      label: "Appointment check",
+      text: "Could you confirm the hotel address and pickup time for tomorrow morning's visit?",
+    },
+  ],
+  "vi->zh": [
+    {
+      label: "Order confirmation",
+      text: "Xin xác nhận đơn hàng mới đã được duyệt và nhà máy sẽ giao đợt đầu tiên vào thứ Sáu tuần tới.",
+    },
+    {
+      label: "Factory visit",
+      text: "Ngày mai đoàn kỹ sư sẽ đến thăm xưởng lúc 9 giờ sáng, nhờ anh chuẩn bị mẫu sản phẩm mới để cùng kiểm tra.",
+    },
+  ],
+  "zh->vi": [
+    {
+      label: "Shipment update",
+      text: "这批原料已经装船发出，预计下周二抵达胡志明市港口，请提前安排清关手续。",
+    },
+    {
+      label: "Team meeting",
+      text: "感谢大家今天参加会议，我们先确认下个月的生产排期和质量检验标准。",
+    },
+  ],
 };

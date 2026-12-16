@@ -66,6 +66,7 @@ import {
   mergeRoomMessages,
   normalizeRoomCode,
   resolveRoomFieldDirection,
+  validateRoomJoinLanguage,
   type ParticipantRole,
   type RoomMessage,
   type RoomMetaSnapshot,
@@ -168,6 +169,8 @@ const RoomMessageItem = memo(function RoomMessageItem({
     (message.speakerId === selfId ||
       (myRole === "speaker" && roomMode === "broadcast")) &&
     translationList.length > 0;
+  const isSameLanguageListener =
+    !showAllTranslations && message.sourceLang === myLanguage;
   const showTranslationCard =
     message.sourceLang !== myLanguage && Boolean(activeTranslation);
   const sourceTheme = LANGUAGE_THEME[message.sourceLang] ?? LANGUAGE_THEME.km;
@@ -201,12 +204,41 @@ const RoomMessageItem = memo(function RoomMessageItem({
           <span>{sourceLangName}</span>
         </span>
       </div>
-      <p
-        lang={message.sourceLang}
-        className="break-words text-lg leading-[1.5] text-[#3A3731]"
-      >
-        {message.sourceText}
-      </p>
+      {isSameLanguageListener ? (
+        <div
+          data-testid="room-same-language-caption"
+          className="rounded-2xl border border-[#181613]/[0.08] p-4"
+          style={{
+            backgroundColor:
+              "color-mix(in oklch, var(--lang-a) 7%, #FAF8F4)",
+          }}
+        >
+          <div
+            className="mb-1 inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider"
+            style={{ color: sourceTheme.ink }}
+          >
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{ backgroundColor: sourceTheme.field }}
+            />
+            <span>{sourceLangName} · Original</span>
+          </div>
+          <p
+            lang={message.sourceLang}
+            className="break-words text-2xl sm:text-[26px] font-semibold leading-[1.45] text-[#181613]"
+          >
+            {message.sourceText}
+          </p>
+        </div>
+      ) : (
+        <p
+          lang={message.sourceLang}
+          className="break-words text-lg leading-[1.5] text-[#3A3731]"
+        >
+          {message.sourceText}
+        </p>
+      )}
       {showAllTranslations ? (
         <div className="space-y-2.5 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] p-4">
           {translationList.map((tr) => {
@@ -1309,22 +1341,15 @@ export function GroupRoomView({
       }
 
       const targetRoom = data.room;
-      const roomLangs = getRoomLanguages(targetRoom);
-      let chosenLang: LangCode = joinLang;
-      if (targetRoom.mode === "dialogue") {
-        if (!roomLangs.includes(chosenLang)) {
-          chosenLang =
-            roomLangs.find((code) => code !== targetRoom.hostLanguage) ??
-            roomLangs[0];
-        }
-      } else {
-        const allowed = getAllowedTargetLanguages(
-          targetRoom.hostLanguage,
-          roomLangs
+      const langCheck = validateRoomJoinLanguage(targetRoom, joinLang);
+      if (!langCheck.ok) {
+        const allowedNames = langCheck.allowedLanguages
+          .map((code) => LANGUAGES[code].name)
+          .join(", ");
+        setErrorMsg(
+          `This room uses ${allowedNames}. Please select one of those languages and tap Join Room again.`
         );
-        if (!allowed.includes(chosenLang)) {
-          chosenLang = allowed[0] ?? targetRoom.hostLanguage;
-        }
+        return;
       }
 
       hostTokenRef.current = "";
@@ -1332,7 +1357,7 @@ export function GroupRoomView({
         roomCode: targetRoom.roomCode,
         name: joinName.trim() || "Guest",
         role: targetRoom.mode === "broadcast" ? "listener" : "speaker",
-        lang: chosenLang,
+        lang: langCheck.language,
         isHost: false,
         hostToken: "",
       });
@@ -1486,10 +1511,9 @@ export function GroupRoomView({
 
   const selectableRoomLanguages = useMemo(() => {
     if (!room) return [];
-    if (room.mode === "dialogue") {
-      return roomLanguages;
-    }
-    return getAllowedTargetLanguages(room.hostLanguage, roomLanguages);
+    // Both Broadcast listeners and Dialogue participants can choose any language
+    // in the room, including the speaker's language (large-print captions).
+    return roomLanguages;
   }, [room, roomLanguages]);
 
   const broadcastTargetsText = useMemo(
@@ -1743,7 +1767,7 @@ export function GroupRoomView({
                       />
                     </div>
                     <p className="mt-1.5 text-xs font-medium text-[#635D54]">
-                      Listeners can hear in: {broadcastTargetsText}
+                      Translated voice in: {broadcastTargetsText} · Large-print captions in {LANGUAGES[createHostLang].name}.
                     </p>
                   </div>
                 ) : (
@@ -2034,7 +2058,9 @@ export function GroupRoomView({
                       ? `${room.floorHolderName} is speaking now — please wait.`
                       : canSpeak
                         ? "Tap the green button, speak clearly, and pause briefly after each sentence."
-                        : "Translated voice and big text captions appear automatically."}
+                        : room.mode === "broadcast" && myLanguage === room.hostLanguage
+                          ? `Showing large-print captions in ${LANGUAGES[myLanguage].name} (no voice read-aloud).`
+                          : "Translated voice and big text captions appear automatically."}
                 </p>
               </div>
 

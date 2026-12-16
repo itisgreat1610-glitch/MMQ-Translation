@@ -24,10 +24,11 @@ import {
 } from "motion/react";
 import * as m from "motion/react-m";
 import {
+  changeSourceLanguage,
+  changeTargetLanguage,
   selectPair,
   swapDirection,
   type LangCode,
-  type PairId,
   type TranslationDirection,
 } from "./utils/languagePairs";
 import { LANGUAGE_THEME, directionColors } from "./utils/languageTheme";
@@ -331,8 +332,12 @@ export default function App() {
     }
   }, [sessions]);
 
-  const handleSelectPair = useCallback((pairId: PairId) => {
-    setDirection(selectPair(pairId));
+  const handleSelectSource = useCallback((lang: LangCode) => {
+    setDirection((prev) => changeSourceLanguage(prev, lang));
+  }, []);
+
+  const handleSelectTarget = useCallback((lang: LangCode) => {
+    setDirection((prev) => changeTargetLanguage(prev, lang));
   }, []);
 
   const handleSwap = useCallback(() => {
@@ -681,7 +686,8 @@ export default function App() {
                 {activeTab === "live" && (
                   <LiveInterpreterView
                     direction={direction}
-                    onSelectPair={handleSelectPair}
+                    onSelectSource={handleSelectSource}
+                    onSelectTarget={handleSelectTarget}
                     onSwap={handleSwap}
                     onSaveSession={handleSaveSession}
                     onOpenDirectText={handleOpenDirectText}
@@ -702,7 +708,8 @@ export default function App() {
                     {activeTab === "text" && (
                       <DirectTextView
                         direction={direction}
-                        onSelectPair={handleSelectPair}
+                        onSelectSource={handleSelectSource}
+                        onSelectTarget={handleSelectTarget}
                         onSwap={handleSwap}
                         onSaveSession={handleSaveSession}
                       />
