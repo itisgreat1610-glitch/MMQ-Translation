@@ -213,6 +213,32 @@ test("Admin can log in, save/mask/clear Gemini API key, toggle pause switch, and
   });
   assert.equal(studentAdminRes.status, 403);
 
+  const studentUsageRes = await fetch(`${baseUrl}/api/admin/usage?range=30d`, {
+    headers: { Cookie: studentCookie },
+  });
+  assert.equal(studentUsageRes.status, 403);
+
+  const adminUsageRes = await fetch(`${baseUrl}/api/admin/usage?range=7d`, {
+    headers: { Cookie: adminCookie },
+  });
+  assert.equal(adminUsageRes.status, 200);
+  const adminUsage = (await adminUsageRes.json()) as {
+    range: string;
+    totals: { requests: number; estimatedCostUsd: number };
+    byUser: unknown[];
+    byModel: unknown[];
+  };
+  assert.equal(adminUsage.range, "7d");
+  assert.equal(adminUsage.totals.requests, 0);
+  assert.ok(Array.isArray(adminUsage.byUser));
+  assert.ok(Array.isArray(adminUsage.byModel));
+
+  const clearUsageRes = await fetch(`${baseUrl}/api/admin/usage`, {
+    method: "DELETE",
+    headers: { Cookie: adminCookie },
+  });
+  assert.equal(clearUsageRes.status, 200);
+
   const studentRoomRes = await fetch(`${baseUrl}/api/rooms`, {
     method: "POST",
     headers: {

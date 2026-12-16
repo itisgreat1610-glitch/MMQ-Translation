@@ -52,6 +52,10 @@ import {
   type AuthUser,
   type UserRole,
 } from "./src/utils/authStore";
+import {
+  normalizeUsageRange,
+  type UsageFeature,
+} from "./src/utils/usagePricing";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -908,10 +912,51 @@ function createRequestAbortController(res: express.Response): {
   };
 }
 
+interface GeminiTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+function extractGeminiUsage(response: unknown): GeminiTokenUsage {
+  if (!response || typeof response !== "object") {
+    return { inputTokens: 0, outputTokens: 0 };
+  }
+  const um = (
+    response as {
+      usageMetadata?: {
+        promptTokenCount?: unknown;
+        candidatesTokenCount?: unknown;
+        responseTokenCount?: unknown;
+      };
+    }
+  ).usageMetadata;
+  const inputTokens =
+    typeof um?.promptTokenCount === "number" && Number.isFinite(um.promptTokenCount)
+      ? Math.max(0, Math.round(um.promptTokenCount))
+      : 0;
+  const rawOut =
+    typeof um?.candidatesTokenCount === "number"
+      ? um.candidatesTokenCount
+      : typeof um?.responseTokenCount === "number"
+        ? um.responseTokenCount
+        : 0;
+  const outputTokens = Number.isFinite(rawOut) ? Math.max(0, Math.round(rawOut)) : 0;
+  return { inputTokens, outputTokens };
+}
+
+function estimateAudioBase64Seconds(audioBase64: string | undefined): number {
+  if (!audioBase64 || audioBase64.length < 100) return 0;
+  // 16kHz 16-bit mono WAV ≈ 32,000 bytes/sec; base64 encodes 3 bytes per 4 chars
+  const approxBytes = audioBase64.length * 0.75;
+  return Math.max(1, Math.min(300, Math.round(approxBytes / 32_000)));
+}
+
 interface TtsResult {
   audioBase64: string;
   mimeType: string;
   voiceName: string;
+  usage?: GeminiTokenUsage;
+  cached?: boolean;
 }
 
 interface TtsCacheEntry extends TtsResult {
@@ -944,6 +989,7 @@ function getCachedTts(key: string): TtsResult | null {
     audioBase64: entry.audioBase64,
     mimeType: entry.mimeType,
     voiceName: entry.voiceName,
+    cached: true,
   };
 }
 
@@ -1064,6 +1110,8 @@ async function synthesizeSpeechWav(
           audioBase64: base64Audio,
           mimeType: audioPart?.inlineData?.mimeType || "audio/wav",
           voiceName: safeVoice,
+          usage: extractGeminiUsage(response),
+          cached: false,
         };
         putCachedTts(cacheKey, result);
         return result;
@@ -1137,6 +1185,7 @@ interface MultiTargetTranslationResult {
   hasSpeech: boolean;
   sourceTranscript: string;
   translations: Record<string, RoomTranslationOutput>;
+  usage: GeminiTokenUsage;
 }
 
 /**
@@ -1167,7 +1216,12 @@ async function translateAudioMultiTarget(params: {
     new Set(targetLangs.filter((t) => isValidLang(t) && t !== sourceLang))
   );
   if (validTargets.length === 0) {
-    return { hasSpeech: false, sourceTranscript: "", translations: {} };
+    return {
+      hasSpeech: false,
+      sourceTranscript: "",
+      translations: {},
+      usage: { inputTokens: 0, outputTokens: 0 },
+    };
   }
 
   const sourceName = LANGUAGE_LABELS[sourceLang];
@@ -1292,6 +1346,7 @@ async function translateAudioMultiTarget(params: {
     hasSpeech: Boolean(parsed.hasSpeech) && hasAnyTranslation,
     sourceTranscript: parsed.sourceTranscript?.trim() || (textInput ?? "").trim(),
     translations: map,
+    usage: extractGeminiUsage(response),
   };
 }
 
@@ -1523,6 +1578,33 @@ async function startServer(): Promise<void> {
     string,
     { role: UserRole; sockets: Set<WebSocket> }
   >();
+  const wsUserMap = new WeakMap<WebSocket, AuthUser>();
+
+  const recordUsage = (params: {
+    user?: AuthUser | null;
+    feature: UsageFeature;
+    model: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    durationSeconds?: number;
+  }) => {
+    if (!authRuntime.store) return;
+    const u = params.user;
+    void authRuntime.store
+      .recordUsageEvent({
+        userId: u?.id ?? null,
+        userEmail: u?.email ?? "guest",
+        userDisplayName: u?.displayName ?? "Guest",
+        feature: params.feature,
+        model: params.model,
+        inputTokens: params.inputTokens ?? 0,
+        outputTokens: params.outputTokens ?? 0,
+        durationSeconds: params.durationSeconds ?? 0,
+      })
+      .catch((err) => {
+        logUpstreamError("usage:record", err);
+      });
+  };
 
   const registerUserSocket = (user: AuthUser, ws: WebSocket) => {
     let entry = activeUserSockets.get(user.id);
@@ -2271,6 +2353,29 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.get("/api/admin/usage", requireAdmin, async (req, res) => {
+    try {
+      const store = authRuntime.store!;
+      const range = normalizeUsageRange(req.query?.range);
+      const summary = await store.getUsageSummary(range);
+      res.json(summary);
+    } catch (err) {
+      logUpstreamError("api:admin:usage", err);
+      res.status(500).json({ error: "Could not load usage analytics." });
+    }
+  });
+
+  app.delete("/api/admin/usage", requireAdmin, async (_req, res) => {
+    try {
+      const store = authRuntime.store!;
+      await store.clearUsageEvents();
+      res.json({ ok: true });
+    } catch (err) {
+      logUpstreamError("api:admin:clear-usage", err);
+      res.status(500).json({ error: "Could not clear usage history." });
+    }
+  });
+
   // Create a multi-device translation room (supports 2–4 languages in Broadcast & Dialogue)
   app.post(
     "/api/rooms",
@@ -2502,6 +2607,15 @@ async function startServer(): Promise<void> {
           return;
         }
 
+        const translateUsage = extractGeminiUsage(response);
+        recordUsage({
+          user: res.locals.authUser as AuthUser | undefined,
+          feature: "direct_text",
+          model: "gemini-4-hydrogen",
+          inputTokens: translateUsage.inputTokens,
+          outputTokens: translateUsage.outputTokens,
+        });
+
         res.json({
           translatedText: parsed.translatedText ?? "",
           phoneticGuide: includePhonetic ? (parsed.phoneticGuide ?? "") : "",
@@ -2589,6 +2703,15 @@ async function startServer(): Promise<void> {
           abortSignal: controller.signal,
         });
 
+        recordUsage({
+          user: res.locals.authUser as AuthUser | undefined,
+          feature: "live_turn",
+          model: "gemini-4-hydrogen",
+          inputTokens: result.usage.inputTokens,
+          outputTokens: result.usage.outputTokens,
+          durationSeconds: estimateAudioBase64Seconds(audioBase64),
+        });
+
         if (controller.signal.aborted || res.writableEnded) return;
 
         const primary = result.translations[targetLang];
@@ -2613,6 +2736,15 @@ async function startServer(): Promise<void> {
               voiceName,
               { timeoutMs: 10_000, abortSignal: controller.signal }
             );
+            if (!tts.cached && tts.usage) {
+              recordUsage({
+                user: res.locals.authUser as AuthUser | undefined,
+                feature: "tts",
+                model: "gemini-3.8-flash-lite-tts",
+                inputTokens: tts.usage.inputTokens,
+                outputTokens: tts.usage.outputTokens,
+              });
+            }
             outputAudioBase64 = tts.audioBase64;
             outputMimeType = tts.mimeType;
           } catch (ttsErr) {
@@ -2680,6 +2812,15 @@ async function startServer(): Promise<void> {
           timeoutMs: 10_000,
           abortSignal: controller.signal,
         });
+        if (!tts.cached && tts.usage) {
+          recordUsage({
+            user: res.locals.authUser as AuthUser | undefined,
+            feature: "tts",
+            model: "gemini-3.8-flash-lite-tts",
+            inputTokens: tts.usage.inputTokens,
+            outputTokens: tts.usage.outputTokens,
+          });
+        }
         if (controller.signal.aborted || res.writableEnded) return;
 
         res.json({
@@ -2837,13 +2978,19 @@ async function startServer(): Promise<void> {
             return;
           }
           liveWss.handleUpgrade(req, socket, head, (ws) => {
-            if (authedUser) registerUserSocket(authedUser, ws);
+            if (authedUser) {
+              wsUserMap.set(ws, authedUser);
+              registerUserSocket(authedUser, ws);
+            }
             liveSocketIpMap.set(ws, clientIp);
             liveWss.emit("connection", ws, req);
           });
         } else {
           roomWss.handleUpgrade(req, socket, head, (ws) => {
-            if (authedUser) registerUserSocket(authedUser, ws);
+            if (authedUser) {
+              wsUserMap.set(ws, authedUser);
+              registerUserSocket(authedUser, ws);
+            }
             roomWss.emit("connection", ws, req);
           });
         }
@@ -3007,6 +3154,13 @@ async function startServer(): Promise<void> {
       }
     });
 
+    let liveConnectedAt: number | null = null;
+    let liveModelName =
+      sourceLang === "km" ? "gemini-4-live" : "gemini-4-live-translate";
+    let liveInputTokens = 0;
+    let liveOutputTokens = 0;
+    let liveUsageRecorded = false;
+
     clientWs.on("close", () => {
       closedByClient = true;
       clearTimeout(ttlTimer);
@@ -3014,6 +3168,21 @@ async function startServer(): Promise<void> {
       closeUpstreamNow();
       activeLiveClosers.delete(closeUpstreamNow);
       releaseLiveSlot();
+      if (liveConnectedAt !== null && !liveUsageRecorded) {
+        liveUsageRecorded = true;
+        const durationSeconds = Math.max(
+          1,
+          Math.round((Date.now() - liveConnectedAt) / 1000)
+        );
+        recordUsage({
+          user: wsUserMap.get(clientWs),
+          feature: "live_stream",
+          model: liveModelName,
+          inputTokens: liveInputTokens,
+          outputTokens: liveOutputTokens,
+          durationSeconds,
+        });
+      }
     });
 
     const connectUpstream = async (): Promise<void> => {
@@ -3116,6 +3285,11 @@ async function startServer(): Promise<void> {
                   reason:
                     "Refreshing upstream live session for uninterrupted 60-minute coverage.",
                 });
+              }
+              const msgUsage = extractGeminiUsage(message);
+              if (msgUsage.inputTokens > 0 || msgUsage.outputTokens > 0) {
+                liveInputTokens = Math.max(liveInputTokens, msgUsage.inputTokens);
+                liveOutputTokens = Math.max(liveOutputTokens, msgUsage.outputTokens);
               }
             },
             onerror: (event: unknown) => {
@@ -3235,6 +3409,10 @@ async function startServer(): Promise<void> {
         }
 
         activeSession = session;
+        liveModelName = selectedModel;
+        if (liveConnectedAt === null) {
+          liveConnectedAt = Date.now();
+        }
 
         // Emit ready ONLY after activeSession is assigned so client audio frames are never dropped
         sendJson(clientWs, {
@@ -3484,6 +3662,15 @@ async function startServer(): Promise<void> {
           abortSignal: turnAc.signal,
         });
 
+        recordUsage({
+          user: wsUserMap.get(ws),
+          feature: "group_room",
+          model: "gemini-4-hydrogen",
+          inputTokens: result.usage.inputTokens,
+          outputTokens: result.usage.outputTokens,
+          durationSeconds: estimateAudioBase64Seconds(payload.audioBase64),
+        });
+
         clearTimeout(turnDeadline);
 
         if (!rooms.has(room.roomCode)) return;
@@ -3547,6 +3734,15 @@ async function startServer(): Promise<void> {
                 voiceName,
                 { timeoutMs: 8_000, maxAttempts: 1 }
               );
+              if (!tts.cached && tts.usage) {
+                recordUsage({
+                  user: wsUserMap.get(ws),
+                  feature: "tts",
+                  model: "gemini-3.8-flash-lite-tts",
+                  inputTokens: tts.usage.inputTokens,
+                  outputTokens: tts.usage.outputTokens,
+                });
+              }
               if (!rooms.has(room.roomCode)) return;
               const encodedAudio = JSON.stringify({
                 type: "room:audio",

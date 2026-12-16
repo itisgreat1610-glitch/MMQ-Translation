@@ -1,5 +1,15 @@
 import crypto from "node:crypto";
 import { Pool, type PoolConfig } from "pg";
+import {
+  aggregateUsageEvents,
+  estimateUsageCostUsd,
+  getUsageRangeCutoffIso,
+  type UsageEventInput,
+  type UsageEventRecord,
+  type UsageFeature,
+  type UsageRange,
+  type UsageSummaryResponse,
+} from "./usagePricing";
 
 export type UserRole = "admin" | "user";
 
@@ -74,6 +84,9 @@ export interface AuthStore {
   pruneExpiredSessions(nowMs?: number): Promise<void>;
   getSettings(): Promise<AppSettingsRecord>;
   updateSettings(patch: UpdateSettingsPatch): Promise<AppSettingsRecord>;
+  recordUsageEvent(event: UsageEventInput): Promise<UsageEventRecord>;
+  getUsageSummary(range: UsageRange): Promise<UsageSummaryResponse>;
+  clearUsageEvents(): Promise<void>;
 }
 
 export const SESSION_COOKIE_NAME = "mmq_session";
@@ -275,6 +288,7 @@ export class MemoryAuthStore implements AuthStore {
   private readonly usersById = new Map<string, AuthUserWithPassword>();
   private readonly userIdByEmail = new Map<string, string>();
   private readonly sessions = new Map<string, AuthSessionRecord>();
+  private readonly usageEvents: UsageEventRecord[] = [];
   private settings: AppSettingsRecord = {
     geminiApiKeyEnc: null,
     translationEnabled: true,
@@ -432,6 +446,42 @@ export class MemoryAuthStore implements AuthStore {
     };
     return { ...this.settings };
   }
+
+  async recordUsageEvent(input: UsageEventInput): Promise<UsageEventRecord> {
+    const record: UsageEventRecord = {
+      id: `usg_${crypto.randomBytes(8).toString("hex")}`,
+      userId: input.userId,
+      userEmail: input.userEmail,
+      userDisplayName: input.userDisplayName,
+      feature: input.feature,
+      model: input.model,
+      inputTokens: Math.max(0, Math.round(input.inputTokens)),
+      outputTokens: Math.max(0, Math.round(input.outputTokens)),
+      durationSeconds: Math.max(0, Math.round(input.durationSeconds)),
+      estimatedCostUsd:
+        input.estimatedCostUsd ??
+        estimateUsageCostUsd({
+          model: input.model,
+          inputTokens: input.inputTokens,
+          outputTokens: input.outputTokens,
+          durationSeconds: input.durationSeconds,
+        }),
+      createdAt: input.createdAt ?? new Date().toISOString(),
+    };
+    this.usageEvents.push(record);
+    if (this.usageEvents.length > 5_000) {
+      this.usageEvents.splice(0, this.usageEvents.length - 5_000);
+    }
+    return { ...record };
+  }
+
+  async getUsageSummary(range: UsageRange): Promise<UsageSummaryResponse> {
+    return aggregateUsageEvents(this.usageEvents, range);
+  }
+
+  async clearUsageEvents(): Promise<void> {
+    this.usageEvents.length = 0;
+  }
 }
 
 function shouldUseSsl(connectionString: string): boolean {
@@ -553,6 +603,30 @@ export class PostgresAuthStore implements AuthStore {
         INSERT INTO mmq_settings (id, translation_enabled)
         VALUES (1, TRUE)
         ON CONFLICT (id) DO NOTHING;
+      `);
+
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS mmq_usage_events (
+          id TEXT PRIMARY KEY,
+          user_id TEXT REFERENCES mmq_users(id) ON DELETE SET NULL,
+          user_email TEXT NOT NULL,
+          user_display_name TEXT NOT NULL,
+          feature TEXT NOT NULL,
+          model TEXT NOT NULL,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          duration_seconds INTEGER NOT NULL DEFAULT 0,
+          estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      await this.pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_mmq_usage_events_created_at ON mmq_usage_events(created_at DESC);
+      `);
+
+      await this.pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_mmq_usage_events_user_id ON mmq_usage_events(user_id);
       `);
     };
 
@@ -801,6 +875,252 @@ export class PostgresAuthStore implements AuthStore {
       updatedAt: toIsoString(row?.updated_at),
       updatedBy: row?.updated_by ?? null,
     };
+  }
+
+  async recordUsageEvent(input: UsageEventInput): Promise<UsageEventRecord> {
+    const id = `usg_${crypto.randomBytes(8).toString("hex")}`;
+    const inputTokens = Math.max(0, Math.round(input.inputTokens));
+    const outputTokens = Math.max(0, Math.round(input.outputTokens));
+    const durationSeconds = Math.max(0, Math.round(input.durationSeconds));
+    const estimatedCostUsd =
+      input.estimatedCostUsd ??
+      estimateUsageCostUsd({
+        model: input.model,
+        inputTokens,
+        outputTokens,
+        durationSeconds,
+      });
+    const createdAt = input.createdAt ?? new Date().toISOString();
+
+    await this.pool.query(
+      `INSERT INTO mmq_usage_events
+         (id, user_id, user_email, user_display_name, feature, model, input_tokens, output_tokens, duration_seconds, estimated_cost_usd, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        id,
+        input.userId,
+        input.userEmail,
+        input.userDisplayName,
+        input.feature,
+        input.model,
+        inputTokens,
+        outputTokens,
+        durationSeconds,
+        estimatedCostUsd,
+        createdAt,
+      ]
+    );
+
+    return {
+      id,
+      userId: input.userId,
+      userEmail: input.userEmail,
+      userDisplayName: input.userDisplayName,
+      feature: input.feature,
+      model: input.model,
+      inputTokens,
+      outputTokens,
+      durationSeconds,
+      estimatedCostUsd,
+      createdAt,
+    };
+  }
+
+  async getUsageSummary(range: UsageRange): Promise<UsageSummaryResponse> {
+    const cutoffIso = getUsageRangeCutoffIso(range);
+    const whereClause = cutoffIso ? `WHERE created_at >= $1` : "";
+    const params = cutoffIso ? [cutoffIso] : [];
+
+    const toInt = (v: unknown) => {
+      const n = Number(v ?? 0);
+      return Number.isFinite(n) ? Math.round(n) : 0;
+    };
+    const toCost = (v: unknown) => {
+      const n = Number(v ?? 0);
+      return Number.isFinite(n) ? Number(n.toFixed(6)) : 0;
+    };
+
+    const [totalsRes, byUserRes, byModelRes, byFeatureRes, dailyRes, recentRes] =
+      await Promise.all([
+        this.pool.query<{
+          requests: string;
+          input_tokens: string;
+          output_tokens: string;
+          duration_seconds: string;
+          estimated_cost_usd: string;
+        }>(
+          `SELECT COUNT(*)::text AS requests,
+                  COALESCE(SUM(input_tokens), 0)::text AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0)::text AS output_tokens,
+                  COALESCE(SUM(duration_seconds), 0)::text AS duration_seconds,
+                  COALESCE(SUM(estimated_cost_usd), 0)::text AS estimated_cost_usd
+           FROM mmq_usage_events ${whereClause}`,
+          params
+        ),
+        this.pool.query<{
+          user_id: string | null;
+          email: string;
+          display_name: string;
+          requests: string;
+          input_tokens: string;
+          output_tokens: string;
+          duration_seconds: string;
+          estimated_cost_usd: string;
+          last_used_at: Date | string;
+        }>(
+          `SELECT user_id,
+                  user_email AS email,
+                  MAX(user_display_name) AS display_name,
+                  COUNT(*)::text AS requests,
+                  COALESCE(SUM(input_tokens), 0)::text AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0)::text AS output_tokens,
+                  COALESCE(SUM(duration_seconds), 0)::text AS duration_seconds,
+                  COALESCE(SUM(estimated_cost_usd), 0)::text AS estimated_cost_usd,
+                  MAX(created_at) AS last_used_at
+           FROM mmq_usage_events ${whereClause}
+           GROUP BY user_id, user_email
+           ORDER BY COALESCE(SUM(estimated_cost_usd), 0) DESC, COUNT(*) DESC`,
+          params
+        ),
+        this.pool.query<{
+          model: string;
+          requests: string;
+          input_tokens: string;
+          output_tokens: string;
+          duration_seconds: string;
+          estimated_cost_usd: string;
+        }>(
+          `SELECT model,
+                  COUNT(*)::text AS requests,
+                  COALESCE(SUM(input_tokens), 0)::text AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0)::text AS output_tokens,
+                  COALESCE(SUM(duration_seconds), 0)::text AS duration_seconds,
+                  COALESCE(SUM(estimated_cost_usd), 0)::text AS estimated_cost_usd
+           FROM mmq_usage_events ${whereClause}
+           GROUP BY model
+           ORDER BY COALESCE(SUM(estimated_cost_usd), 0) DESC, COUNT(*) DESC`,
+          params
+        ),
+        this.pool.query<{
+          feature: string;
+          requests: string;
+          input_tokens: string;
+          output_tokens: string;
+          duration_seconds: string;
+          estimated_cost_usd: string;
+        }>(
+          `SELECT feature,
+                  COUNT(*)::text AS requests,
+                  COALESCE(SUM(input_tokens), 0)::text AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0)::text AS output_tokens,
+                  COALESCE(SUM(duration_seconds), 0)::text AS duration_seconds,
+                  COALESCE(SUM(estimated_cost_usd), 0)::text AS estimated_cost_usd
+           FROM mmq_usage_events ${whereClause}
+           GROUP BY feature
+           ORDER BY COUNT(*) DESC`,
+          params
+        ),
+        this.pool.query<{
+          day: string;
+          requests: string;
+          duration_seconds: string;
+          estimated_cost_usd: string;
+        }>(
+          `SELECT TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+                  COUNT(*)::text AS requests,
+                  COALESCE(SUM(duration_seconds), 0)::text AS duration_seconds,
+                  COALESCE(SUM(estimated_cost_usd), 0)::text AS estimated_cost_usd
+           FROM mmq_usage_events ${whereClause}
+           GROUP BY day
+           ORDER BY day DESC
+           LIMIT 14`,
+          params
+        ),
+        this.pool.query<{
+          id: string;
+          user_id: string | null;
+          user_email: string;
+          user_display_name: string;
+          feature: string;
+          model: string;
+          input_tokens: number;
+          output_tokens: number;
+          duration_seconds: number;
+          estimated_cost_usd: number;
+          created_at: Date | string;
+        }>(
+          `SELECT id, user_id, user_email, user_display_name, feature, model,
+                  input_tokens, output_tokens, duration_seconds, estimated_cost_usd, created_at
+           FROM mmq_usage_events ${whereClause}
+           ORDER BY created_at DESC
+           LIMIT 20`,
+          params
+        ),
+      ]);
+
+    const tRow = totalsRes.rows[0];
+    return {
+      range,
+      totals: {
+        requests: toInt(tRow?.requests),
+        inputTokens: toInt(tRow?.input_tokens),
+        outputTokens: toInt(tRow?.output_tokens),
+        durationSeconds: toInt(tRow?.duration_seconds),
+        estimatedCostUsd: toCost(tRow?.estimated_cost_usd),
+      },
+      byUser: byUserRes.rows.map((r) => ({
+        userId: r.user_id,
+        email: r.email,
+        displayName: r.display_name,
+        requests: toInt(r.requests),
+        inputTokens: toInt(r.input_tokens),
+        outputTokens: toInt(r.output_tokens),
+        durationSeconds: toInt(r.duration_seconds),
+        estimatedCostUsd: toCost(r.estimated_cost_usd),
+        lastUsedAt: toIsoString(r.last_used_at) ?? new Date().toISOString(),
+      })),
+      byModel: byModelRes.rows.map((r) => ({
+        model: r.model,
+        requests: toInt(r.requests),
+        inputTokens: toInt(r.input_tokens),
+        outputTokens: toInt(r.output_tokens),
+        durationSeconds: toInt(r.duration_seconds),
+        estimatedCostUsd: toCost(r.estimated_cost_usd),
+      })),
+      byFeature: byFeatureRes.rows.map((r) => ({
+        feature: r.feature as UsageFeature,
+        requests: toInt(r.requests),
+        inputTokens: toInt(r.input_tokens),
+        outputTokens: toInt(r.output_tokens),
+        durationSeconds: toInt(r.duration_seconds),
+        estimatedCostUsd: toCost(r.estimated_cost_usd),
+      })),
+      daily: dailyRes.rows
+        .map((r) => ({
+          date: r.day,
+          requests: toInt(r.requests),
+          durationSeconds: toInt(r.duration_seconds),
+          estimatedCostUsd: toCost(r.estimated_cost_usd),
+        }))
+        .reverse(),
+      recent: recentRes.rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        userEmail: r.user_email,
+        userDisplayName: r.user_display_name,
+        feature: r.feature as UsageFeature,
+        model: r.model,
+        inputTokens: toInt(r.input_tokens),
+        outputTokens: toInt(r.output_tokens),
+        durationSeconds: toInt(r.duration_seconds),
+        estimatedCostUsd: toCost(r.estimated_cost_usd),
+        createdAt: toIsoString(r.created_at) ?? new Date().toISOString(),
+      })),
+    };
+  }
+
+  async clearUsageEvents(): Promise<void> {
+    await this.pool.query(`DELETE FROM mmq_usage_events`);
   }
 }
 

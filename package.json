@@ -16,7 +16,7 @@
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('node:fs');for(const p of ['dist','server.js','server.js.map'])fs.rmSync(p,{recursive:true,force:true})\"",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/translation.test.ts src/utils/server.e2e.test.ts src/utils/voiceEnergy.test.ts src/utils/waveformPalette.test.ts src/utils/waveformMapping.test.ts src/utils/segmentWords.test.ts src/utils/karaoke.test.ts src/utils/roomProtocol.test.ts src/utils/audioPlayback.test.ts src/utils/keepAwake.test.ts src/utils/authStore.test.ts src/utils/auth.e2e.test.ts src/utils/autoScroll.test.ts"
+    "test": "tsx --test src/utils/translation.test.ts src/utils/server.e2e.test.ts src/utils/voiceEnergy.test.ts src/utils/waveformPalette.test.ts src/utils/waveformMapping.test.ts src/utils/segmentWords.test.ts src/utils/karaoke.test.ts src/utils/roomProtocol.test.ts src/utils/audioPlayback.test.ts src/utils/keepAwake.test.ts src/utils/authStore.test.ts src/utils/auth.e2e.test.ts src/utils/autoScroll.test.ts src/utils/usagePricing.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
