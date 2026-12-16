@@ -52,6 +52,7 @@ import {
   type MicCheckTrackResult,
   type MicCheckTranslateResult,
 } from "../utils/micCheck";
+import { useI18n } from "../i18n/context";
 
 interface MicCheckViewProps {
   initialSourceLang?: LangCode;
@@ -234,9 +235,13 @@ function fmtRms(value: number): string {
   return Number.isFinite(value) ? value.toFixed(4) : "0.0000";
 }
 
-function fmtBoolDisplay(value: boolean | null): string {
-  if (value === true) return "Yes";
-  if (value === false) return "No";
+function fmtBoolDisplay(
+  value: boolean | null,
+  yesLabel: string,
+  noLabel: string
+): string {
+  if (value === true) return yesLabel;
+  if (value === false) return noLabel;
   return "—";
 }
 
@@ -244,6 +249,9 @@ export function MicCheckView({
   initialSourceLang = "km",
   onBack,
 }: MicCheckViewProps) {
+  const { t, tLang } = useI18n();
+  const fmtBool = (val: boolean | null) =>
+    fmtBoolDisplay(val, t("micCheck.yes"), t("micCheck.no"));
   const [sourceLang, setSourceLang] = useState<LangCode>(initialSourceLang);
   const [environment, setEnvironment] = useState<MicCheckEnvironment>(
     readInitialEnvironment
@@ -1324,42 +1332,41 @@ export function MicCheckView({
               className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-[#181613]/12 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#EFECE4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
             >
               <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Back to Speak &amp; Listen</span>
+              <span>{t("micCheck.backBtn")}</span>
             </button>
           ) : (
             <span />
           )}
 
           <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FAF8F4] px-3 py-1 text-xs font-semibold text-[#524E46] border border-[#181613]/[0.07]">
-            <Activity className="h-3.5 w-3.5 text-[#0D5C4B]" aria-hidden="true" />
-            <span>Voice &amp; Mic Diagnostics</span>
+            <Activity className="h-3.5 w-3.5 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+            <span>{t("micCheck.title")}</span>
           </span>
         </div>
 
         <div className="mt-5 space-y-2">
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#181613]">
-            Mic Check
+            {t("micCheck.title")}
           </h1>
           <p className="text-base leading-relaxed text-[#524E46]">
-            Records 5 seconds using the same microphone and speaker path as Speak
-            &amp; Listen, then lets you copy a plain-text report (no audio, cookies,
-            or API keys included).
+            {t("micCheck.subtitle")}
           </p>
         </div>
 
         {/* Language Picker */}
         <div className="mt-6">
           <span className="block text-sm font-semibold text-[#181613]">
-            Language I will speak during the test
+            {t("micCheck.langLabel")}
           </span>
           <div
             role="group"
-            aria-label="Spoken language for mic check"
+            aria-label={t("micCheck.langLabel")}
             className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4"
           >
             {SPEAK_LANGUAGES.map((code) => {
               const meta = LANGUAGES[code];
               const active = sourceLang === code;
+              const localizedName = tLang(code);
               return (
                 <button
                   key={code}
@@ -1381,23 +1388,27 @@ export function MicCheckView({
                   }`}
                 >
                   <span className="text-sm font-bold leading-snug">
-                    {meta.name}
+                    {localizedName}
                   </span>
-                  <span
-                    lang={code}
-                    className={`text-xs leading-[1.45] ${
-                      active ? "text-white/90" : "text-[#524E46]"
-                    }`}
-                  >
-                    {meta.nativeName}
-                  </span>
+                  {meta.nativeName !== localizedName && (
+                    <span
+                      lang={code}
+                      className={`text-xs leading-[1.45] ${
+                        active ? "text-white/90" : "text-[#524E46]"
+                      }`}
+                    >
+                      {meta.nativeName}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
           <p className="mt-1.5 text-xs text-[#635D54]">
-            Test upload direction: {LANGUAGES[sourceLang].name} →{" "}
-            {LANGUAGES[targetLang].name}
+            {t("micCheck.directionHint", {
+              source: tLang(sourceLang),
+              target: tLang(targetLang),
+            })}
           </p>
         </div>
 
@@ -1415,23 +1426,25 @@ export function MicCheckView({
                 <Loader2 className="h-5 w-5 animate-spin shrink-0" aria-hidden="true" />
                 <span>
                   {remainingMs > 0
-                    ? `Recording… ${(remainingMs / 1000).toFixed(1)}s`
+                    ? t("micCheck.recordingCountdown", {
+                        seconds: (remainingMs / 1000).toFixed(1),
+                      })
                     : playbackWhileMicOn.status === "playing"
-                      ? "Testing sound…"
-                      : "Checking…"}
+                      ? t("micCheck.testingSound")
+                      : t("micCheck.checking")}
                 </span>
               </>
             ) : (
               <>
                 <Mic className="h-5 w-5 shrink-0" aria-hidden="true" />
-                <span>Run mic check</span>
+                <span>{t("micCheck.runBtn")}</span>
               </>
             )}
           </button>
 
           {isRunningCheck && remainingMs > 0 && (
             <p className="text-sm font-medium text-[#0D5C4B]" role="status">
-              Please speak a normal sentence in {LANGUAGES[sourceLang].name} now.
+              {t("micCheck.speakPrompt", { lang: tLang(sourceLang) })}
             </p>
           )}
         </div>
@@ -1439,13 +1452,13 @@ export function MicCheckView({
         {/* Live Level Meter (imperatively driven via rAF — zero per-frame React re-renders) */}
         <div className="mt-6 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#524E46]">
-            <span>Live microphone level (raw RMS)</span>
+            <span>{t("micCheck.meterTitle")}</span>
             <span className="font-mono tabular-nums text-[#181613]">
-              Level: <span ref={meterLabelRef}>0.0000</span>
+              {t("micCheck.meterLevel")} <span ref={meterLabelRef}>0.0000</span>
             </span>
           </div>
           <div
-            aria-label="Live microphone level meter"
+            aria-label={t("micCheck.meterAria")}
             className="relative mt-2.5 h-5 w-full overflow-hidden rounded-full bg-[#EFECE4]"
           >
             <div
@@ -1455,14 +1468,14 @@ export function MicCheckView({
             />
             <div
               ref={meterThresholdRef}
-              title="Speech-gate threshold"
+              title={t("micCheck.meterThresholdTitle")}
               className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-[#181613]"
               style={{ left: `${rmsToMeterPercent(0.0152)}%` }}
             />
           </div>
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#635D54]">
-            <span>Dark marker = speech-gate threshold</span>
-            <span>Green = gate open · Amber = below gate</span>
+            <span>{t("micCheck.meterThresholdHint")}</span>
+            <span>{t("micCheck.meterColorHint")}</span>
           </div>
         </div>
       </section>
@@ -1472,39 +1485,51 @@ export function MicCheckView({
         {/* 1. Environment */}
         <section className="surface-card rounded-3xl p-5" data-testid="mic-check-env">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-bold text-[#181613]">1. Browser &amp; Security</h2>
+            <h2 className="text-base font-bold text-[#181613]">
+              {t("micCheck.card1.title")}
+            </h2>
             <StatusBadge
               tone={environment.isSecureContext ? "ok" : "error"}
-              label={environment.isSecureContext ? "Secure" : "Not Secure"}
+              label={
+                environment.isSecureContext
+                  ? t("micCheck.card1.secure")
+                  : t("micCheck.card1.notSecure")
+              }
             />
           </div>
           <dl className="mt-3 space-y-2 text-sm">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Secure context</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card1.secureContext")}</dt>
               <dd className="font-semibold text-[#181613]">
-                {environment.isSecureContext ? "Yes" : "No"} ({environment.protocol})
+                {environment.isSecureContext ? t("micCheck.yes") : t("micCheck.no")} ({environment.protocol})
               </dd>
             </div>
             <div className="flex justify-between gap-3">
               <dt className="text-[#524E46]">getUserMedia</dt>
               <dd className="font-semibold text-[#181613]">
-                {environment.hasGetUserMedia ? "Available" : "Missing"}
+                {environment.hasGetUserMedia
+                  ? t("micCheck.available")
+                  : t("micCheck.missing")}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
               <dt className="text-[#524E46]">AudioContext</dt>
               <dd className="font-semibold text-[#181613]">
-                {environment.hasAudioContext ? "Available" : "Missing"}
+                {environment.hasAudioContext
+                  ? t("micCheck.available")
+                  : t("micCheck.missing")}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Permissions API</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card1.permissionsApi")}</dt>
               <dd className="font-mono text-xs font-medium text-[#181613] text-right break-words">
                 {environment.permissionQueryState}
               </dd>
             </div>
             <div className="pt-1 border-t border-[#181613]/[0.06]">
-              <dt className="text-xs font-semibold text-[#524E46]">User Agent</dt>
+              <dt className="text-xs font-semibold text-[#524E46]">
+                {t("micCheck.card1.userAgent")}
+              </dt>
               <dd className="mt-1 break-words font-mono text-xs text-[#181613]">
                 {environment.userAgent}
               </dd>
@@ -1516,7 +1541,7 @@ export function MicCheckView({
         <section className="surface-card rounded-3xl p-5" data-testid="mic-check-health">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-bold text-[#181613]">
-              2. Server Health (/api/health)
+              {t("micCheck.card2.title")}
             </h2>
             <StatusBadge
               tone={
@@ -1532,36 +1557,36 @@ export function MicCheckView({
                 health.status === "ok"
                   ? `HTTP ${health.httpStatus}`
                   : health.status === "error"
-                    ? "Failed"
+                    ? t("micCheck.failed")
                     : health.status === "running"
-                      ? "Checking"
-                      : "Not run"
+                      ? t("micCheck.checking")
+                      : t("micCheck.notRun")
               }
             />
           </div>
           <dl className="mt-3 space-y-2 text-sm">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">HTTP status</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card2.httpStatus")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {health.httpStatus ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">API key configured</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card2.apiKey")}</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(health.apiKeyConfigured)}
+                {fmtBool(health.apiKeyConfigured)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Translation enabled</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card2.translationEnabled")}</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(health.translationEnabled)}
+                {fmtBool(health.translationEnabled)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Mode / Auth</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card2.modeAuth")}</dt>
               <dd className="font-mono text-xs font-medium text-[#181613]">
-                {health.mode ?? "—"} / auth: {fmtBoolDisplay(health.authEnabled)}
+                {health.mode ?? "—"} / {fmtBool(health.authEnabled)}
               </dd>
             </div>
           </dl>
@@ -1579,7 +1604,7 @@ export function MicCheckView({
         <section className="surface-card rounded-3xl p-5" data-testid="mic-check-track">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-bold text-[#181613]">
-              3. Microphone &amp; Track
+              {t("micCheck.card3.title")}
             </h2>
             <StatusBadge
               tone={
@@ -1593,12 +1618,12 @@ export function MicCheckView({
               }
               label={
                 permission.status === "granted"
-                  ? "Granted"
+                  ? t("micCheck.card3.granted")
                   : permission.status === "error"
-                    ? permission.errorName ?? "Failed"
+                    ? permission.errorName ?? t("micCheck.failed")
                     : permission.status === "running"
-                      ? "Requesting"
-                      : "Not run"
+                      ? t("micCheck.card3.requesting")
+                      : t("micCheck.notRun")
               }
             />
           </div>
@@ -1608,26 +1633,26 @@ export function MicCheckView({
               role="alert"
               className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900 break-words"
             >
-              <p className="font-bold">{permission.errorName ?? "Error"}</p>
+              <p className="font-bold">{permission.errorName ?? t("micCheck.card4.error")}</p>
               <p className="mt-0.5">{permission.errorMessage}</p>
             </div>
           )}
 
           <dl className="mt-3 space-y-2 text-sm">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Track readyState</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card3.readyState")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {track.readyState ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Track muted</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card3.muted")}</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(track.muted)}
+                {fmtBool(track.muted)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Track sampleRate</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card3.sampleRate")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {track.sampleRate !== null ? `${track.sampleRate} Hz` : "—"}
               </dd>
@@ -1635,19 +1660,19 @@ export function MicCheckView({
             <div className="flex justify-between gap-3">
               <dt className="text-[#524E46]">echoCancellation</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(track.echoCancellation)}
+                {fmtBool(track.echoCancellation)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
               <dt className="text-[#524E46]">noiseSuppression / AGC</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(track.noiseSuppression)} /{" "}
-                {fmtBoolDisplay(track.autoGainControl)}
+                {fmtBool(track.noiseSuppression)} /{" "}
+                {fmtBool(track.autoGainControl)}
               </dd>
             </div>
             {track.events.length > 0 && (
               <div className="flex justify-between gap-3">
-                <dt className="text-[#524E46]">Track events</dt>
+                <dt className="text-[#524E46]">{t("micCheck.card3.events")}</dt>
                 <dd className="font-mono text-xs font-semibold text-[#B45309]">
                   {track.events.join(", ")}
                 </dd>
@@ -1662,7 +1687,9 @@ export function MicCheckView({
           data-testid="mic-check-audiocontext"
         >
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-bold text-[#181613]">4. AudioContext</h2>
+            <h2 className="text-base font-bold text-[#181613]">
+              {t("micCheck.card4.title")}
+            </h2>
             <StatusBadge
               tone={
                 audioContext.resumeError
@@ -1675,32 +1702,32 @@ export function MicCheckView({
               }
               label={
                 audioContext.resumeError
-                  ? "Error"
-                  : audioContext.stateAfterResume ?? "Not run"
+                  ? t("micCheck.card4.error")
+                  : audioContext.stateAfterResume ?? t("micCheck.notRun")
               }
             />
           </div>
           <dl className="mt-3 space-y-2 text-sm">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Before getUserMedia</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card4.beforeGUM")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {audioContext.stateBeforeGetUserMedia ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">After getUserMedia</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card4.afterGUM")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {audioContext.stateAfterGetUserMedia ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">After resume()</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card4.afterResume")}</dt>
               <dd className="font-mono font-semibold text-[#181613] text-right break-words">
                 {audioContext.stateAfterResume ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Sample rate</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card4.sampleRate")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {audioContext.sampleRate !== null
                   ? `${audioContext.sampleRate} Hz`
@@ -1708,14 +1735,14 @@ export function MicCheckView({
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Capture processor</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card4.processor")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {audioContext.processorMode ?? "—"}
               </dd>
             </div>
             {audioContext.stateTransitions.length > 0 && (
               <div className="flex justify-between gap-3">
-                <dt className="text-[#524E46]">State changes</dt>
+                <dt className="text-[#524E46]">{t("micCheck.card4.stateChanges")}</dt>
                 <dd className="font-mono text-xs font-semibold text-[#B45309]">
                   {audioContext.stateTransitions.join(" → ")}
                 </dd>
@@ -1736,7 +1763,7 @@ export function MicCheckView({
         <section className="surface-card rounded-3xl p-5" data-testid="mic-check-frames">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-bold text-[#181613]">
-              5. Audio Frames &amp; Gate
+              {t("micCheck.card5.title")}
             </h2>
             <StatusBadge
               tone={
@@ -1752,39 +1779,39 @@ export function MicCheckView({
               }
               label={
                 frames.status === "done"
-                  ? `${frames.frameCount} frames`
+                  ? t("micCheck.card5.framesCount", { count: frames.frameCount })
                   : frames.status === "recording"
-                    ? "Recording"
+                    ? t("micCheck.card5.recording")
                     : frames.status === "error"
-                      ? "No frames"
+                      ? t("micCheck.card5.noFrames")
                       : frames.status === "skipped"
-                        ? "Skipped"
-                        : "Not run"
+                        ? t("micCheck.skipped")
+                        : t("micCheck.notRun")
               }
             />
           </div>
           <dl className="mt-3 space-y-2 text-sm">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Frames received</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card5.framesReceived")}</dt>
               <dd className="font-mono font-semibold tabular-nums text-[#181613]">
-                {frames.frameCount} ({frames.allZeroFrames} silent/zero)
+                {frames.frameCount} ({t("micCheck.card5.silentZero", { count: frames.allZeroFrames })})
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Before processing (peak / avg)</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card5.beforeProc")}</dt>
               <dd className="font-mono font-semibold tabular-nums text-[#181613]">
                 {fmtRms(frames.rawPeakRms)} / {fmtRms(frames.rawAvgRms)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">After processing (peak / avg)</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card5.afterProc")}</dt>
               <dd className="font-mono font-semibold tabular-nums text-[#181613]">
                 {fmtRms(frames.processedPeakRms)} /{" "}
                 {fmtRms(frames.processedAvgRms)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Speech-gate threshold</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card5.threshold")}</dt>
               <dd className="font-mono font-semibold tabular-nums text-[#181613]">
                 {frames.finalThreshold !== null
                   ? fmtRms(frames.finalThreshold)
@@ -1792,13 +1819,13 @@ export function MicCheckView({
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Gate ever opened</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card5.gateOpened")}</dt>
               <dd className="font-semibold text-[#181613]">
                 {frames.status === "idle" || frames.status === "skipped"
                   ? "—"
                   : frames.gateEverOpened
-                    ? `Yes (${frames.gateOpenFrames} frames)`
-                    : "No (0 frames)"}
+                    ? t("micCheck.card5.gateYes", { count: frames.gateOpenFrames })
+                    : t("micCheck.card5.gateNo")}
               </dd>
             </div>
           </dl>
@@ -1819,7 +1846,7 @@ export function MicCheckView({
         >
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-bold text-[#181613]">
-              6. Audio Upload (/api/translate-audio)
+              {t("micCheck.card6.title")}
             </h2>
             <StatusBadge
               tone={
@@ -1839,38 +1866,46 @@ export function MicCheckView({
                   : translateAudio.status === "error"
                     ? translateAudio.httpStatus
                       ? `HTTP ${translateAudio.httpStatus}`
-                      : "Failed"
+                      : t("micCheck.failed")
                     : translateAudio.status === "running"
-                      ? "Uploading"
+                      ? t("micCheck.card6.uploading")
                       : translateAudio.status === "skipped"
-                        ? "Skipped"
-                        : "Not run"
+                        ? t("micCheck.skipped")
+                        : t("micCheck.notRun")
               }
             />
           </div>
           <dl className="mt-3 space-y-2 text-sm">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Direction</dt>
-              <dd className="font-mono font-semibold text-[#181613]">
-                {translateAudio.sourceLang} → {translateAudio.targetLang}
+              <dt className="text-[#524E46]">{t("micCheck.card6.direction")}</dt>
+              <dd className="font-semibold text-[#181613]">
+                {tLang(translateAudio.sourceLang)} → {tLang(translateAudio.targetLang)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">HTTP status</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card6.httpStatus")}</dt>
               <dd className="font-mono font-semibold text-[#181613]">
                 {translateAudio.httpStatus ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">hasSpeech</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card6.speechDetected")}</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(translateAudio.hasSpeech)}
+                {fmtBool(translateAudio.hasSpeech)}
               </dd>
             </div>
           </dl>
           {translateAudio.note && (
             <p className="mt-3 rounded-xl bg-[#FAF8F4] px-3 py-2 text-xs text-[#524E46] border border-[#181613]/[0.06]">
-              {translateAudio.note}
+              {translateAudio.status === "skipped"
+                ? t("micCheck.card6.noteSkipped")
+                : translateAudio.status === "running"
+                  ? t("micCheck.card6.noteUploading")
+                  : translateAudio.hasSpeech === true
+                    ? t("micCheck.card6.noteSpeechOk")
+                    : translateAudio.hasSpeech === false
+                      ? t("micCheck.card6.noteNoSpeech")
+                      : translateAudio.note}
             </p>
           )}
           {translateAudio.error && (
@@ -1891,9 +1926,9 @@ export function MicCheckView({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <Volume2 className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+            <Volume2 className="h-5 w-5 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
             <h2 className="text-lg font-bold text-[#181613]">
-              7. Sound While Microphone Is On
+              {t("micCheck.card7.title")}
             </h2>
           </div>
           <StatusBadge
@@ -1908,27 +1943,25 @@ export function MicCheckView({
             }
             label={
               playbackWhileMicOn.status === "done"
-                ? "Played"
+                ? t("micCheck.card7.played")
                 : playbackWhileMicOn.status === "error"
-                  ? "Failed"
+                  ? t("micCheck.failed")
                   : playbackWhileMicOn.status === "playing"
-                    ? "Playing"
+                    ? t("micCheck.card7.playing")
                     : playbackWhileMicOn.status === "skipped"
-                      ? "Skipped"
-                      : "Not run"
+                      ? t("micCheck.skipped")
+                      : t("micCheck.notRun")
             }
           />
         </div>
 
         <p className="mt-2 text-sm text-[#524E46]">
-          Runs automatically right after the 5-second recording — with the
-          microphone still open and no new tap — just like Speak &amp; Listen
-          playing a translated reply.
+          {t("micCheck.card7.desc")}
         </p>
 
         <dl className="mt-4 grid grid-cols-1 gap-2 rounded-2xl bg-[#FAF8F4] p-4 text-sm sm:grid-cols-2 border border-[#181613]/[0.06]">
           <div className="flex justify-between gap-3">
-            <dt className="text-[#524E46]">Shared AudioContext</dt>
+            <dt className="text-[#524E46]">{t("micCheck.card7.sharedContext")}</dt>
             <dd className="font-mono text-xs font-semibold text-[#181613]">
               {playbackWhileMicOn.sharedContextStateBefore ?? "—"}
               {playbackWhileMicOn.sharedContextStateAfter
@@ -1937,21 +1970,21 @@ export function MicCheckView({
             </dd>
           </div>
           <div className="flex justify-between gap-3">
-            <dt className="text-[#524E46]">Started</dt>
+            <dt className="text-[#524E46]">{t("micCheck.card7.started")}</dt>
             <dd className="font-semibold text-[#181613]">
-              {fmtBoolDisplay(playbackWhileMicOn.started)}
+              {fmtBool(playbackWhileMicOn.started)}
             </dd>
           </div>
           <div className="flex justify-between gap-3">
-            <dt className="text-[#524E46]">Playback path</dt>
+            <dt className="text-[#524E46]">{t("micCheck.card7.method")}</dt>
             <dd className="font-mono text-xs font-semibold text-[#181613]">
               {playbackWhileMicOn.method ?? "—"}
             </dd>
           </div>
           <div className="flex justify-between gap-3">
-            <dt className="text-[#524E46]">Finished</dt>
+            <dt className="text-[#524E46]">{t("micCheck.card7.finished")}</dt>
             <dd className="font-semibold text-[#181613]">
-              {fmtBoolDisplay(playbackWhileMicOn.settled)}
+              {fmtBool(playbackWhileMicOn.settled)}
               {playbackWhileMicOn.elapsedMs !== null
                 ? ` (${playbackWhileMicOn.elapsedMs} ms)`
                 : ""}
@@ -1964,7 +1997,7 @@ export function MicCheckView({
           playbackWhileMicOn.status === "error") && (
           <div className="mt-4 flex flex-wrap items-center gap-2.5">
             <span className="text-sm font-semibold text-[#181613]">
-              Did you hear the chime right after recording?
+              {t("micCheck.card7.heardPrompt")}
             </span>
             <button
               type="button"
@@ -1979,7 +2012,7 @@ export function MicCheckView({
                   : "border-[#181613]/15 bg-[#FAF8F4] text-[#181613] hover:bg-[#EFECE4]"
               }`}
             >
-              Yes
+              {t("micCheck.yes")}
             </button>
             <button
               type="button"
@@ -1994,7 +2027,7 @@ export function MicCheckView({
                   : "border-[#181613]/15 bg-[#FAF8F4] text-[#181613] hover:bg-[#EFECE4]"
               }`}
             >
-              No
+              {t("micCheck.no")}
             </button>
           </div>
         )}
@@ -2022,9 +2055,9 @@ export function MicCheckView({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <Volume2 className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+            <Volume2 className="h-5 w-5 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
             <h2 className="text-lg font-bold text-[#181613]">
-              8. Speaker Button Test (Direct Tap)
+              {t("micCheck.card8.title")}
             </h2>
           </div>
           <StatusBadge
@@ -2039,22 +2072,18 @@ export function MicCheckView({
             }
             label={
               playback.status === "done"
-                ? "Played"
+                ? t("micCheck.card7.played")
                 : playback.status === "error"
-                  ? "Failed"
+                  ? t("micCheck.failed")
                   : playback.status === "playing"
-                    ? "Playing"
-                    : "Not run"
+                    ? t("micCheck.card7.playing")
+                    : t("micCheck.notRun")
             }
           />
         </div>
 
         <p className="mt-2 text-sm text-[#524E46]">
-          Plays a short chime inside a direct button tap using{" "}
-          <code className="rounded bg-[#FAF8F4] px-1.5 py-0.5 font-mono text-xs">
-            playBase64Audio
-          </code>{" "}
-          (no API key needed).
+          {t("micCheck.card8.desc")}
         </p>
 
         <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-center">
@@ -2065,13 +2094,13 @@ export function MicCheckView({
             className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full border border-[#0D5C4B] bg-white px-6 py-3 text-base font-semibold text-[#0D5C4B] transition-colors hover:bg-[#0D5C4B]/6 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
           >
             <Play className="h-5 w-5 fill-current shrink-0" aria-hidden="true" />
-            <span>Play test sound</span>
+            <span>{t("micCheck.card8.playBtn")}</span>
           </button>
 
           {hasPlayedTestSound && (
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="text-sm font-semibold text-[#181613]">
-                Did you hear it?
+                {t("micCheck.card8.heardPrompt")}
               </span>
               <button
                 type="button"
@@ -2086,7 +2115,7 @@ export function MicCheckView({
                     : "border-[#181613]/15 bg-[#FAF8F4] text-[#181613] hover:bg-[#EFECE4]"
                 }`}
               >
-                Yes
+                {t("micCheck.yes")}
               </button>
               <button
                 type="button"
@@ -2101,7 +2130,7 @@ export function MicCheckView({
                     : "border-[#181613]/15 bg-[#FAF8F4] text-[#181613] hover:bg-[#EFECE4]"
                 }`}
               >
-                No
+                {t("micCheck.no")}
               </button>
             </div>
           )}
@@ -2110,39 +2139,39 @@ export function MicCheckView({
         {hasPlayedTestSound && (
           <dl className="mt-4 grid grid-cols-1 gap-2 rounded-2xl bg-[#FAF8F4] p-4 text-sm sm:grid-cols-2 border border-[#181613]/[0.06]">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Shared context (before → unlock)</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card8.sharedContext")}</dt>
               <dd className="font-mono text-xs font-semibold text-[#181613]">
                 {playback.sharedContextStateBefore ?? "—"} →{" "}
                 {playback.sharedContextStateAfterUnlock ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Started</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card7.started")}</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(playback.started)}
+                {fmtBool(playback.started)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Playback path</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card7.method")}</dt>
               <dd className="font-mono text-xs font-semibold text-[#181613]">
                 {playback.method ?? "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Finished</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card7.finished")}</dt>
               <dd className="font-semibold text-[#181613]">
-                {fmtBoolDisplay(playback.settled)}
+                {fmtBool(playback.settled)}
                 {playback.elapsedMs !== null ? ` (${playback.elapsedMs} ms)` : ""}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">User heard sound</dt>
+              <dt className="text-[#524E46]">{t("micCheck.card8.userHeard")}</dt>
               <dd className="font-semibold text-[#181613]">
                 {playback.heardByUser === "yes"
-                  ? "Yes"
+                  ? t("micCheck.yes")
                   : playback.heardByUser === "no"
-                    ? "No"
-                    : "Not answered"}
+                    ? t("micCheck.no")
+                    : t("micCheck.card8.notAnswered")}
               </dd>
             </div>
           </dl>
@@ -2166,11 +2195,10 @@ export function MicCheckView({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-[#181613]">
-              9. Diagnostic Report
+              {t("micCheck.card9.title")}
             </h2>
             <p className="mt-0.5 text-xs text-[#635D54]">
-              Plain text only — contains no audio recordings, transcripts, cookies,
-              or API keys.
+              {t("micCheck.card9.desc")}
             </p>
           </div>
 
@@ -2183,12 +2211,12 @@ export function MicCheckView({
             {copyStatus === "copied" ? (
               <>
                 <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Report copied</span>
+                <span>{t("micCheck.card9.copiedBtn")}</span>
               </>
             ) : (
               <>
                 <Copy className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Copy report</span>
+                <span>{t("micCheck.card9.copyBtn")}</span>
               </>
             )}
           </button>
@@ -2199,7 +2227,7 @@ export function MicCheckView({
             role="status"
             className="mt-3 text-sm font-semibold text-[#0D5C4B]"
           >
-            Copied to clipboard. You can paste and send it now.
+            {t("micCheck.card9.copiedHint")}
           </p>
         )}
         {copyStatus === "failed" && (
@@ -2207,13 +2235,13 @@ export function MicCheckView({
             role="alert"
             className="mt-3 text-sm font-medium text-red-900"
           >
-            Automatic copy was blocked by the browser. Select and copy the text box
-            below instead.
+            {t("micCheck.card9.copyFailedHint")}
           </p>
         )}
 
         <pre
           data-testid="mic-check-report-text"
+          aria-label={t("micCheck.card9.textareaAria")}
           className="mt-4 max-h-72 overflow-auto rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] p-4 font-mono text-xs leading-relaxed text-[#181613] whitespace-pre-wrap break-words"
         >
           {plainTextReport}

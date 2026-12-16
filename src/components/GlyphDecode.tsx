@@ -1,7 +1,8 @@
 import { memo, useEffect, useRef } from "react";
 import { useReducedMotion } from "motion/react";
-import { LANGUAGES, type LangCode } from "../utils/languagePairs";
+import { type LangCode } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
+import { useI18n } from "../i18n/context";
 
 const GLYPH_COUNT = 28;
 const TICK_MS = 60;
@@ -27,8 +28,14 @@ export const GlyphDecode = memo(function GlyphDecode({
   target: LangCode;
 }) {
   const reduce = useReducedMotion();
+  const { t, tLang } = useI18n();
   const lineRef = useRef<HTMLSpanElement>(null);
-  const label = `Translating ${LANGUAGES[source].name} into ${LANGUAGES[target].name}`;
+  const sourceName = tLang(source);
+  const targetName = tLang(target);
+  const label = t("live.captions.translatingSr", {
+    source: sourceName,
+    target: targetName,
+  });
 
   useEffect(() => {
     const el = lineRef.current;
@@ -58,7 +65,7 @@ export const GlyphDecode = memo(function GlyphDecode({
       </span>
       {reduce ? (
         <span aria-hidden="true" className="text-lg font-medium text-[#181613]/65">
-          Translating…
+          {t("live.captions.translating")}
         </span>
       ) : (
         <span
@@ -75,9 +82,12 @@ export const GlyphDecode = memo(function GlyphDecode({
       )}
       <span
         aria-hidden="true"
-        className="font-mono text-[11px] uppercase tracking-[0.15em] text-[#181613]/60"
+        className="text-xs font-semibold text-[#181613]/60"
       >
-        Translating {LANGUAGES[source].name} → {LANGUAGES[target].name}
+        {t("live.captions.translatingPair", {
+          source: sourceName,
+          target: targetName,
+        })}
       </span>
     </div>
   );

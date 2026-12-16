@@ -25,6 +25,8 @@ import {
   type ActiveAudioPlayback,
 } from "../utils/audioPlayback";
 import type { TranslationSession } from "../utils/transcriptExport";
+import { useI18n } from "../i18n/context";
+import type { MessageKey } from "../i18n";
 import { LanguagePairBar } from "./LanguagePairBar";
 
 interface DirectTextViewProps {
@@ -43,11 +45,11 @@ interface TranslationResult {
   registerNotes: string;
 }
 
-const REGISTERS: { id: RegisterOption; label: string }[] = [
-  { id: "natural", label: "Everyday" },
-  { id: "business", label: "Polite Business" },
-  { id: "medical", label: "Medical" },
-  { id: "legal", label: "Formal Legal" },
+const REGISTERS: { id: RegisterOption; labelKey: MessageKey }[] = [
+  { id: "natural", labelKey: "text.register.natural" },
+  { id: "business", labelKey: "text.register.business" },
+  { id: "medical", labelKey: "text.register.medical" },
+  { id: "legal", labelKey: "text.register.legal" },
 ];
 
 export function DirectTextView({
@@ -57,6 +59,7 @@ export function DirectTextView({
   onSwap,
   onSaveSession,
 }: DirectTextViewProps) {
+  const { uiLang, t, tLang, tServerError } = useI18n();
   const [sourceText, setSourceText] = useState("");
   const [register, setRegister] = useState<RegisterOption>("business");
   const [glossary, setGlossary] = useState("");
@@ -108,11 +111,13 @@ export function DirectTextView({
   const samples = SAMPLE_PHRASES[dirKey] ?? [];
   const sourceMeta = LANGUAGES[direction.source];
   const targetMeta = LANGUAGES[direction.target];
+  const sourceName = tLang(direction.source);
+  const targetName = tLang(direction.target);
 
   const handleTranslate = async (overrideText?: string) => {
     const textToTranslate = (overrideText ?? sourceText).trim();
     if (!textToTranslate) {
-      setErrorMsg("Please type or tap a sample phrase before translating.");
+      setErrorMsg(t("text.err.empty"));
       return;
     }
 
@@ -140,17 +145,20 @@ export function DirectTextView({
         }),
       });
 
-      const data = (await response.json()) as {
+      const data = (await response.json().catch(() => ({}))) as {
         translatedText?: string;
         phoneticGuide?: string;
         registerNotes?: string;
         error?: string;
+        code?: string;
       };
 
       if (controller.signal.aborted) return;
 
       if (!response.ok) {
-        throw new Error(data.error ?? `Translation failed (${response.status})`);
+        throw new Error(
+          tServerError(data.code, data.error, "text.err.translateFailed")
+        );
       }
 
       setResult({
@@ -166,7 +174,9 @@ export function DirectTextView({
         return;
       }
       setErrorMsg(
-        err instanceof Error ? err.message : "Translation request failed."
+        err instanceof Error && err.message
+          ? err.message
+          : t("text.err.translateFailed")
       );
     } finally {
       if (translateAbortRef.current === controller) {
@@ -197,14 +207,15 @@ export function DirectTextView({
           voiceName: "Kore",
         }),
       });
-      const data = (await response.json()) as {
+      const data = (await response.json().catch(() => ({}))) as {
         audioBase64?: string;
         error?: string;
+        code?: string;
       };
       if (controller.signal.aborted) return;
 
       if (!response.ok || !data.audioBase64) {
-        throw new Error(data.error ?? "Speech synthesis failed.");
+        throw new Error(tServerError(data.code, data.error, "text.err.ttsFailed"));
       }
 
       const playback = playBase64Audio({
@@ -228,7 +239,7 @@ export function DirectTextView({
       }
       stopSpeakingAudio();
       setErrorMsg(
-        err instanceof Error ? err.message : "Could not synthesize speech."
+        err instanceof Error && err.message ? err.message : t("text.err.ttsFailed")
       );
     } finally {
       if (ttsAbortRef.current === controller) {
@@ -259,7 +270,7 @@ export function DirectTextView({
     const now = new Date();
     onSaveSession({
       id: `text-${Date.now()}`,
-      title: `Direct ${sourceMeta.name} → ${targetMeta.name} Note`,
+      title: t("text.savedTitle", { source: sourceName, target: targetName }),
       mode: "text",
       pairId: direction.pairId,
       sourceLang: direction.source,
@@ -325,11 +336,13 @@ export function DirectTextView({
       <div className="surface-card rounded-3xl px-5 py-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-sm font-semibold text-[#524E46]">Tone:</span>
+            <span className="text-sm font-semibold text-[#524E46]">
+              {t("text.toneLabel")}
+            </span>
             <div
               role="group"
-              aria-label="Translation register"
-              className="flex flex-wrap items-center gap-1.5 rounded-2xl bg-[#F6F3EC] p-1"
+              aria-label={t("text.registerAria")}
+              className="flex max-w-full flex-wrap items-center gap-1.5 rounded-2xl bg-[#F6F3EC] p-1"
             >
               {REGISTERS.map((r) => (
                 <button
@@ -337,13 +350,13 @@ export function DirectTextView({
                   type="button"
                   aria-pressed={register === r.id}
                   onClick={() => setRegister(r.id)}
-                  className={`min-h-[38px] rounded-xl px-3.5 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
+                  className={`min-h-[40px] max-w-full rounded-xl px-3.5 py-1.5 text-sm font-semibold transition-colors ${
                     register === r.id
                       ? "bg-white text-[#181613] shadow-xs"
                       : "text-[#524E46] hover:text-[#181613]"
                   }`}
                 >
-                  {r.label}
+                  {t(r.labelKey)}
                 </button>
               ))}
             </div>
@@ -353,12 +366,12 @@ export function DirectTextView({
             type="button"
             aria-expanded={showOptions}
             onClick={() => setShowOptions((s) => !s)}
-            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-1.5 text-sm font-semibold text-[#3A3731] whitespace-nowrap shrink-0 transition-colors hover:bg-[#EFECE4]"
+            className="inline-flex min-h-[44px] max-w-full items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-1.5 text-sm font-semibold text-[#3A3731] shrink-0 transition-colors hover:bg-[#EFECE4]"
           >
-            <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-            <span>Pronunciation &amp; Terms</span>
+            <SlidersHorizontal className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+            <span>{t("text.optionsToggle")}</span>
             <ChevronDown
-              className={`h-4 w-4 transition-transform ${showOptions ? "rotate-180" : ""}`}
+              className={`h-4 w-4 shrink-0 transition-transform ${showOptions ? "rotate-180" : ""}`}
               aria-hidden="true"
             />
           </button>
@@ -381,19 +394,19 @@ export function DirectTextView({
                     onChange={(e) => setIncludePhonetic(e.target.checked)}
                     className="h-5 w-5 rounded border-[#181613]/25 accent-[#0D5C4B]"
                   />
-                  <span>Show pronunciation / Pinyin reading guide</span>
+                  <span>{t("text.showPhonetic")}</span>
                 </label>
                 <div className="w-full md:w-80">
                   <label htmlFor="text-glossary-input" className="sr-only">
-                    Special names or words (optional)
+                    {t("text.glossarySr")}
                   </label>
                   <input
                     id="text-glossary-input"
                     type="text"
-                    aria-label="Glossary terms"
+                    aria-label={t("text.glossaryAria")}
                     value={glossary}
                     onChange={(e) => setGlossary(e.target.value)}
-                    placeholder="Special names or words"
+                    placeholder={t("text.glossaryPlaceholder")}
                     className="min-h-[46px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] px-4 py-2 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
                   />
                 </div>
@@ -412,10 +425,12 @@ export function DirectTextView({
               htmlFor="source-text-input"
               className="text-base font-bold text-[#181613]"
             >
-              {sourceMeta.name}{" "}
-              <span className="font-normal text-[#524E46]">
-                ({sourceMeta.nativeName})
-              </span>
+              {sourceName}{" "}
+              {sourceMeta.nativeName !== sourceName && (
+                <span className="font-normal text-[#524E46]">
+                  ({sourceMeta.nativeName})
+                </span>
+              )}
             </label>
             <span className="font-mono text-xs tabular-nums shrink-0 text-[#635D54]">
               {sourceText.length} / 8,000
@@ -432,7 +447,7 @@ export function DirectTextView({
               setResult(null);
               setSavedNotice(false);
             }}
-            placeholder={`Type or paste ${sourceMeta.name} here...`}
+            placeholder={t("text.placeholder", { lang: sourceName })}
             className="w-full flex-1 resize-none border-0 bg-transparent px-6 py-5 text-lg sm:text-xl leading-relaxed text-[#181613] placeholder:text-[#6E685E] focus:outline-none"
           />
 
@@ -440,7 +455,7 @@ export function DirectTextView({
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-medium text-[#635D54]">
-                  Try sample:
+                  {t("text.trySample")}
                 </span>
                 {samples.map((sample) => (
                   <button
@@ -452,9 +467,9 @@ export function DirectTextView({
                       setSavedNotice(false);
                       setErrorMsg(null);
                     }}
-                    className="rounded-full bg-white px-3 py-1 text-sm font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 transition-colors hover:bg-[#E8F3EF]"
+                    className="min-h-[38px] max-w-full rounded-full bg-white px-3 py-1 text-sm font-semibold text-[#0D5C4B] border border-[#0D5C4B]/15 transition-colors hover:bg-[#E8F3EF]"
                   >
-                    {sample.label}
+                    {sample.labels[uiLang] ?? sample.label}
                   </button>
                 ))}
               </div>
@@ -464,17 +479,17 @@ export function DirectTextView({
                 whileTap={{ scale: 0.98 }}
                 disabled={isTranslating}
                 onClick={() => void handleTranslate()}
-                className="inline-flex min-h-[52px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-7 py-3 text-base font-semibold text-white shadow-sm whitespace-nowrap shrink-0 transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
+                className="inline-flex min-h-[52px] items-center justify-center gap-2.5 rounded-2xl bg-[#0D5C4B] px-7 py-3 text-base font-semibold text-white shadow-sm shrink-0 transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
               >
                 {isTranslating ? (
                   <>
-                    <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-                    <span>Translating...</span>
+                    <Loader2 className="h-5 w-5 animate-spin shrink-0" aria-hidden="true" />
+                    <span>{t("text.translating")}</span>
                   </>
                 ) : (
                   <>
-                    <Languages className="h-5 w-5" aria-hidden="true" />
-                    <span>Translate</span>
+                    <Languages className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span>{t("text.translateBtn")}</span>
                   </>
                 )}
               </m.button>
@@ -486,14 +501,16 @@ export function DirectTextView({
         <div className="surface-card min-w-0 flex flex-col rounded-3xl overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#181613]/[0.07] px-6 py-4">
             <span className="text-base font-bold text-[#0D5C4B]">
-              {targetMeta.name}{" "}
-              <span className="font-normal text-[#3A6B5F]">
-                ({targetMeta.nativeName})
-              </span>
+              {targetName}{" "}
+              {targetMeta.nativeName !== targetName && (
+                <span className="font-normal text-[#3A6B5F]">
+                  ({targetMeta.nativeName})
+                </span>
+              )}
             </span>
             {savedNotice && (
               <span className="rounded-full bg-[#E8F3EF] px-3 py-0.5 text-xs font-semibold text-[#0D5C4B]">
-                Saved to Notes
+                {t("text.savedBadge")}
               </span>
             )}
           </div>
@@ -517,7 +534,7 @@ export function DirectTextView({
                 {includePhonetic && result.phoneticGuide && (
                   <div className="rounded-2xl bg-[#FAF8F4] p-4 border border-[#181613]/[0.06]">
                     <p className="text-xs font-semibold uppercase tracking-wider text-[#635D54]">
-                      How to pronounce
+                      {t("text.howToPronounce")}
                     </p>
                     <p className="mt-1 break-words text-base leading-relaxed text-[#3A3731]">
                       {result.phoneticGuide}
@@ -527,7 +544,7 @@ export function DirectTextView({
                 {result.registerNotes && (
                   <div className="border-t border-[#181613]/[0.07] pt-3.5">
                     <p className="text-xs font-semibold uppercase tracking-wider text-[#635D54]">
-                      Note
+                      {t("text.noteLabel")}
                     </p>
                     <p className="mt-1 break-words text-sm leading-relaxed text-[#524E46]">
                       {result.registerNotes}
@@ -537,7 +554,7 @@ export function DirectTextView({
               </div>
             ) : (
               <p className="py-6 text-lg text-[#6E685E]">
-                Your {targetMeta.name} translation will appear here in large print.
+                {t("text.outputPlaceholder", { lang: targetName })}
               </p>
             )}
           </div>
@@ -547,17 +564,17 @@ export function DirectTextView({
               type="button"
               disabled={!result?.translatedText || isSpeaking}
               onClick={() => void handleSpeak()}
-              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-[#0D5C4B] px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#094538] disabled:opacity-40"
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-[#0D5C4B] px-5 py-2.5 text-sm font-semibold text-white shrink-0 transition-colors hover:bg-[#094538] disabled:opacity-40"
             >
               {isSpeaking ? (
                 <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>Speaking...</span>
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
+                  <span>{t("text.speaking")}</span>
                 </>
               ) : (
                 <>
-                  <Volume2 className="h-4 w-4" aria-hidden="true" />
-                  <span>Read Aloud</span>
+                  <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{t("text.readAloud")}</span>
                 </>
               )}
             </button>
@@ -566,17 +583,17 @@ export function DirectTextView({
               type="button"
               disabled={!result?.translatedText}
               onClick={() => void handleCopy()}
-              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] shrink-0 transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
             >
               {copied ? (
                 <>
-                  <Check className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-                  <span>Copied</span>
+                  <Check className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+                  <span>{t("text.copied")}</span>
                 </>
               ) : (
                 <>
-                  <Copy className="h-4 w-4" aria-hidden="true" />
-                  <span>Copy</span>
+                  <Copy className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{t("text.copy")}</span>
                 </>
               )}
             </button>
@@ -585,10 +602,10 @@ export function DirectTextView({
               type="button"
               disabled={!result?.translatedText || !sourceText.trim()}
               onClick={handleSave}
-              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-[#181613]/12 bg-white px-4 py-2.5 text-sm font-semibold text-[#181613] shrink-0 transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
             >
-              <Save className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-              <span>Save</span>
+              <Save className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+              <span>{t("text.save")}</span>
             </button>
           </div>
         </div>

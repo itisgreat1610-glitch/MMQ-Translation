@@ -133,6 +133,22 @@
     scroll-behavior: smooth;
   }
 
+  html[lang="km"] body {
+    line-height: 1.5;
+  }
+
+  html[lang="km"] button,
+  html[lang="km"] label,
+  html[lang="km"] select,
+  html[lang="km"] input,
+  html[lang="km"] h1,
+  html[lang="km"] h2,
+  html[lang="km"] h3,
+  html[lang="km"] h4 {
+    line-height: 1.45;
+    letter-spacing: 0;
+  }
+
   h1, h2, h3, h4 {
     font-family: var(--font-display);
     letter-spacing: -0.02em;

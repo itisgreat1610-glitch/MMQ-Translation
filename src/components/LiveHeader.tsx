@@ -2,9 +2,10 @@ import { memo, useEffect, useRef } from "react";
 import { Mic, MicOff } from "lucide-react";
 import { AnimatePresence, useReducedMotion } from "motion/react";
 import * as m from "motion/react-m";
-import { LANGUAGES, type LangCode, type TranslationDirection } from "../utils/languagePairs";
+import { type LangCode, type TranslationDirection } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
 import { registerEnergyTarget } from "../utils/voiceEnergy";
+import { translateLanguageName, translateMessage, type UiLang } from "../i18n";
 
 const EASE_OUT_QUINT = [0.22, 1, 0.36, 1] as const;
 
@@ -43,25 +44,26 @@ export function resolveHeadlineState(flags: {
 
 export function headlineText(
   state: HeadlineState,
-  direction: TranslationDirection
+  direction: TranslationDirection,
+  uiLang: UiLang = "en"
 ): string {
-  const source = LANGUAGES[direction.source].name;
-  const target = LANGUAGES[direction.target].name;
+  const source = translateLanguageName(uiLang, direction.source);
+  const target = translateLanguageName(uiLang, direction.target);
   switch (state) {
     case "connecting":
-      return "Connecting…";
+      return translateMessage(uiLang, "live.headline.connecting");
     case "reconnecting":
-      return "Reconnecting…";
+      return translateMessage(uiLang, "live.headline.reconnecting");
     case "paused":
-      return "Microphone paused";
+      return translateMessage(uiLang, "live.headline.paused");
     case "listening":
-      return `Listening in ${source}`;
+      return translateMessage(uiLang, "live.headline.listening", { lang: source });
     case "translating":
-      return `Translating into ${target}`;
+      return translateMessage(uiLang, "live.headline.translating", { lang: target });
     case "speaking":
-      return `Speaking ${target}`;
+      return translateMessage(uiLang, "live.headline.speaking", { lang: target });
     default:
-      return "Ready when you are";
+      return translateMessage(uiLang, "live.headline.idle");
   }
 }
 

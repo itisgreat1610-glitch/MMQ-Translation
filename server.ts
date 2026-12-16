@@ -546,7 +546,7 @@ function createRateLimitMiddleware(limiter: SlidingWindowRateLimiter): express.R
     const result = limiter.check(ip);
     if (!result.allowed) {
       res.setHeader("Retry-After", String(result.retryAfterSec));
-      res.status(429).json({ error: RATE_LIMIT_ERROR_MSG });
+      res.status(429).json({ error: RATE_LIMIT_ERROR_MSG, code: "RATE_LIMITED" });
       return;
     }
     next();
@@ -1863,7 +1863,9 @@ async function startServer(): Promise<void> {
       })
       .catch((err) => {
         logUpstreamError("auth:requireAuth", err);
-        res.status(500).json({ error: "Authentication check failed." });
+        res
+          .status(500)
+          .json({ error: "Authentication check failed.", code: "AUTH_CHECK_FAILED" });
       });
   };
 
@@ -1987,7 +1989,10 @@ async function startServer(): Promise<void> {
     }
     if (isShuttingDown) {
       res.setHeader("Connection", "close");
-      res.status(503).json({ error: "Server is restarting. Please retry shortly." });
+      res.status(503).json({
+        error: "Server is restarting. Please retry shortly.",
+        code: "SERVER_RESTARTING",
+      });
       return;
     }
     next();
@@ -2021,7 +2026,10 @@ async function startServer(): Promise<void> {
           originAllowed = false;
         }
         if (!originAllowed) {
-          res.status(403).json({ error: "Cross-origin API request rejected." });
+          res.status(403).json({
+            error: "Cross-origin API request rejected.",
+            code: "CROSS_ORIGIN_REJECTED",
+          });
           return;
         }
       }
@@ -2081,7 +2089,9 @@ async function startServer(): Promise<void> {
       });
     } catch (err) {
       logUpstreamError("api:auth:me", err);
-      res.status(500).json({ error: "Could not verify sign-in status." });
+      res
+        .status(500)
+        .json({ error: "Could not verify sign-in status.", code: "AUTH_CHECK_FAILED" });
     }
   });
 
@@ -2090,7 +2100,9 @@ async function startServer(): Promise<void> {
     createRateLimitMiddleware(authLoginRateLimiter),
     async (req, res) => {
       if (!authRuntime.enabled || !authRuntime.store) {
-        res.status(404).json({ error: "Authentication is not enabled." });
+        res
+          .status(404)
+          .json({ error: "Authentication is not enabled.", code: "AUTH_NOT_ENABLED" });
         return;
       }
       try {
@@ -2098,28 +2110,32 @@ async function startServer(): Promise<void> {
         const password =
           typeof req.body?.password === "string" ? req.body.password : "";
         if (!email || !password) {
-          res
-            .status(400)
-            .json({ error: "Please enter both email/username and password." });
+          res.status(400).json({
+            error: "Please enter both email/username and password.",
+            code: "AUTH_MISSING_CREDENTIALS",
+          });
           return;
         }
         const userRecord = await authRuntime.store.getUserByEmail(email);
         if (!userRecord) {
-          res
-            .status(401)
-            .json({ error: "Invalid email/username or password." });
+          res.status(401).json({
+            error: "Invalid email/username or password.",
+            code: "AUTH_INVALID_CREDENTIALS",
+          });
           return;
         }
         const valid = await verifyPassword(password, userRecord.passwordHash);
         if (!valid) {
-          res
-            .status(401)
-            .json({ error: "Invalid email/username or password." });
+          res.status(401).json({
+            error: "Invalid email/username or password.",
+            code: "AUTH_INVALID_CREDENTIALS",
+          });
           return;
         }
         if (!userRecord.active) {
           res.status(403).json({
             error: "This account has been disabled by the administrator.",
+            code: "AUTH_ACCOUNT_DISABLED",
           });
           return;
         }
@@ -2156,7 +2172,9 @@ async function startServer(): Promise<void> {
         });
       } catch (err) {
         logUpstreamError("api:auth:login", err);
-        res.status(500).json({ error: "Sign-in failed. Please try again." });
+        res
+          .status(500)
+          .json({ error: "Sign-in failed. Please try again.", code: "AUTH_LOGIN_FAILED" });
       }
     }
   );
@@ -2554,6 +2572,7 @@ async function startServer(): Promise<void> {
       if (rooms.size >= MAX_ROOMS && !evictOldestEmptyRoom()) {
         res.status(503).json({
           error: "Maximum active room capacity reached. Please try again shortly.",
+          code: "ROOM_CAPACITY_REACHED",
         });
         return;
       }
@@ -2637,9 +2656,10 @@ async function startServer(): Promise<void> {
       const code = normalizeRoomCode(String(req.params.code ?? ""));
       const room = code ? rooms.get(code) : undefined;
       if (!room) {
-        res
-          .status(404)
-          .json({ error: `Room "${code}" was not found or has ended.` });
+        res.status(404).json({
+          error: `Room "${code}" was not found or has ended.`,
+          code: "ROOM_NOT_FOUND",
+        });
         return;
       }
       res.json({ room: serializeRoomPublicInfo(room) });
@@ -2655,7 +2675,7 @@ async function startServer(): Promise<void> {
       const { controller, cleanup } = createRequestAbortController(res);
       try {
         if (!hasConfiguredApiKey()) {
-          res.status(503).json({ error: API_KEY_MISSING_MSG });
+          res.status(503).json({ error: API_KEY_MISSING_MSG, code: "API_KEY_MISSING" });
           return;
         }
         const {
@@ -2668,12 +2688,15 @@ async function startServer(): Promise<void> {
         } = req.body ?? {};
 
         if (typeof text !== "string" || text.trim().length === 0) {
-          res.status(400).json({ error: "Please enter text to translate." });
+          res
+            .status(400)
+            .json({ error: "Please enter text to translate.", code: "TEXT_REQUIRED" });
           return;
         }
         if (text.length > 8000) {
           res.status(400).json({
             error: "Text exceeds the 8,000-character direct translation limit.",
+            code: "TEXT_TOO_LONG",
           });
           return;
         }
@@ -2681,6 +2704,7 @@ async function startServer(): Promise<void> {
         if (!ALLOWED_DIRECTIONS.has(directionKey)) {
           res.status(400).json({
             error: `Unsupported translation direction: ${directionKey}. Allowed pairs: Khmer-Vietnamese, Khmer-English, Khmer-Chinese, Chinese-English.`,
+            code: "UNSUPPORTED_DIRECTION",
           });
           return;
         }
@@ -2777,6 +2801,7 @@ async function startServer(): Promise<void> {
         } catch {
           res.status(502).json({
             error: "Translation model returned malformed output. Please retry.",
+            code: "MALFORMED_TRANSLATION_OUTPUT",
           });
           return;
         }
@@ -2832,7 +2857,7 @@ async function startServer(): Promise<void> {
         }
         logUpstreamError("api:translate", err);
         const { status, message } = extractErrorMessage(err);
-        res.status(status).json({ error: message });
+        res.status(status).json({ error: message, code: "UPSTREAM_ERROR" });
       } finally {
         cleanup();
       }
@@ -2850,7 +2875,7 @@ async function startServer(): Promise<void> {
       const { controller, cleanup } = createRequestAbortController(res);
       try {
         if (!hasConfiguredApiKey()) {
-          res.status(503).json({ error: API_KEY_MISSING_MSG });
+          res.status(503).json({ error: API_KEY_MISSING_MSG, code: "API_KEY_MISSING" });
           return;
         }
         const {
@@ -2865,27 +2890,33 @@ async function startServer(): Promise<void> {
         } = req.body ?? {};
 
         if (typeof audioBase64 !== "string" || audioBase64.length < 100) {
-          res
-            .status(400)
-            .json({ error: "Captured audio clip is empty or too short." });
+          res.status(400).json({
+            error: "Captured audio clip is empty or too short.",
+            code: "AUDIO_EMPTY",
+          });
           return;
         }
         if (audioBase64.length > MAX_AUDIO_BASE64_HTTP) {
           res.status(413).json({
             error: "Captured audio clip exceeds the maximum allowed payload size.",
+            code: "AUDIO_TOO_LARGE",
           });
           return;
         }
 
         if (!isAllowedAudioMimeType(mimeType)) {
-          res.status(400).json({ error: "Invalid or unsupported audio mimeType." });
+          res.status(400).json({
+            error: "Invalid or unsupported audio mimeType.",
+            code: "AUDIO_INVALID_MIME",
+          });
           return;
         }
 
         if (!isValidLang(sourceLang) || !isValidLang(targetLang)) {
-          res
-            .status(400)
-            .json({ error: "Invalid source or target language code." });
+          res.status(400).json({
+            error: "Invalid source or target language code.",
+            code: "INVALID_LANGUAGE",
+          });
           return;
         }
 
@@ -2893,6 +2924,7 @@ async function startServer(): Promise<void> {
         if (!ALLOWED_DIRECTIONS.has(directionKey)) {
           res.status(400).json({
             error: `Unsupported translation direction: ${directionKey}.`,
+            code: "UNSUPPORTED_DIRECTION",
           });
           return;
         }
@@ -2979,7 +3011,7 @@ async function startServer(): Promise<void> {
         }
         logUpstreamError("api:translate-audio", err);
         const { status, message } = extractErrorMessage(err);
-        res.status(status).json({ error: message });
+        res.status(status).json({ error: message, code: "UPSTREAM_ERROR" });
       } finally {
         cleanup();
       }
@@ -2995,24 +3027,28 @@ async function startServer(): Promise<void> {
       const { controller, cleanup } = createRequestAbortController(res);
       try {
         if (!hasConfiguredApiKey()) {
-          res.status(503).json({ error: API_KEY_MISSING_MSG });
+          res.status(503).json({ error: API_KEY_MISSING_MSG, code: "API_KEY_MISSING" });
           return;
         }
         const { text, voiceName = "Kore", targetLang = "en" } = req.body ?? {};
         if (typeof text !== "string" || text.trim().length === 0) {
-          res
-            .status(400)
-            .json({ error: "Text is required for speech synthesis." });
+          res.status(400).json({
+            error: "Text is required for speech synthesis.",
+            code: "TTS_TEXT_REQUIRED",
+          });
           return;
         }
         if (text.length > MAX_TTS_TEXT_LENGTH) {
           res.status(400).json({
             error: `Text exceeds the ${MAX_TTS_TEXT_LENGTH}-character speech synthesis limit.`,
+            code: "TTS_TEXT_TOO_LONG",
           });
           return;
         }
         if (!isValidLang(targetLang)) {
-          res.status(400).json({ error: "Invalid target language code." });
+          res
+            .status(400)
+            .json({ error: "Invalid target language code.", code: "INVALID_LANGUAGE" });
           return;
         }
         const tts = await synthesizeSpeechWav(text, targetLang, voiceName, {
@@ -3041,7 +3077,7 @@ async function startServer(): Promise<void> {
         }
         logUpstreamError("api:tts", err);
         const { status, message } = extractErrorMessage(err);
-        res.status(status).json({ error: message });
+        res.status(status).json({ error: message, code: "UPSTREAM_ERROR" });
       } finally {
         cleanup();
       }
@@ -3049,10 +3085,10 @@ async function startServer(): Promise<void> {
   );
 
   app.all("/api", (_req, res) => {
-    res.status(404).json({ error: "API endpoint not found." });
+    res.status(404).json({ error: "API endpoint not found.", code: "API_NOT_FOUND" });
   });
   app.all("/api/*", (_req, res) => {
-    res.status(404).json({ error: "API endpoint not found." });
+    res.status(404).json({ error: "API endpoint not found.", code: "API_NOT_FOUND" });
   });
 
   // Catch-all JSON error handler for /api (including body-parser 400 and 413)
@@ -3069,16 +3105,22 @@ async function startServer(): Promise<void> {
         const errObj = err as { type?: string; status?: number; statusCode?: number };
         const status = errObj.status ?? errObj.statusCode;
         if (errObj.type === "entity.parse.failed") {
-          res.status(400).json({ error: "Invalid JSON request body." });
+          res
+            .status(400)
+            .json({ error: "Invalid JSON request body.", code: "INVALID_JSON" });
           return;
         }
         if (errObj.type === "entity.too.large" || status === 413) {
-          res.status(413).json({ error: "Request payload is too large." });
+          res
+            .status(413)
+            .json({ error: "Request payload is too large.", code: "PAYLOAD_TOO_LARGE" });
           return;
         }
       }
       logUpstreamError("api:unhandled", err);
-      res.status(500).json({ error: "Unexpected server error." });
+      res
+        .status(500)
+        .json({ error: "Unexpected server error.", code: "UNEXPECTED_SERVER_ERROR" });
     }
   );
 
@@ -3265,6 +3307,7 @@ async function startServer(): Promise<void> {
       sendJson(clientWs, {
         type: "error",
         message: API_KEY_MISSING_MSG,
+        code: "API_KEY_MISSING",
       });
       clientWs.close(1013, "API key not configured");
       return;
@@ -3285,6 +3328,7 @@ async function startServer(): Promise<void> {
       sendJson(clientWs, {
         type: "error",
         message: `Unsupported live translation direction: ${directionKey}.`,
+        code: "UNSUPPORTED_DIRECTION",
       });
       clientWs.close(1008, "Invalid language direction");
       return;
@@ -3326,6 +3370,7 @@ async function startServer(): Promise<void> {
         type: "error",
         message:
           "Live interpreter session reached the 65-minute maximum duration. Start a new session to continue.",
+        code: "LIVE_SESSION_MAX_DURATION",
       });
       clientWs.close(1000, "Maximum live session duration reached");
     }, LIVE_SESSION_TTL_MS);
@@ -3509,7 +3554,7 @@ async function startServer(): Promise<void> {
             onerror: (event: unknown) => {
               logUpstreamError("ws:live:upstream", event);
               const { message } = extractErrorMessage(event);
-              sendJson(clientWs, { type: "error", message });
+              sendJson(clientWs, { type: "error", message, code: "UPSTREAM_ERROR" });
             },
             onclose: (event) => {
               if (stableResetTimer) {
@@ -3542,6 +3587,7 @@ async function startServer(): Promise<void> {
                     closeCode === 1000
                       ? "Live interpreter upstream session closed."
                       : "Live interpreter upstream rejected the session. Please restart.",
+                  code: "LIVE_UPSTREAM_ENDED",
                 });
                 clientWs.close(closeCode === 1000 ? 1000 : 1011, "Upstream closed");
                 return;
@@ -3569,6 +3615,7 @@ async function startServer(): Promise<void> {
                   type: "error",
                   message:
                     "Live interpreter upstream session ended. Please start again.",
+                  code: "LIVE_UPSTREAM_ENDED",
                 });
                 clientWs.close(1011, "Upstream reconnect limit reached");
               }
@@ -3656,7 +3703,7 @@ async function startServer(): Promise<void> {
         if (!closedByClient && clientWs.readyState === WebSocket.OPEN) {
           logUpstreamError("ws:live:connect", err);
           const { message } = extractErrorMessage(err);
-          sendJson(clientWs, { type: "error", message });
+          sendJson(clientWs, { type: "error", message, code: "UPSTREAM_ERROR" });
           clientWs.close(1011, "Upstream live connection failed");
         }
       }
@@ -3692,6 +3739,7 @@ async function startServer(): Promise<void> {
       sendJson(ws, {
         type: "room:error",
         message: `Room "${roomCode}" does not exist or has expired.`,
+        code: "ROOM_NOT_FOUND",
       });
       ws.close(1008, "Room not found");
       return;
@@ -3701,6 +3749,7 @@ async function startServer(): Promise<void> {
       sendJson(ws, {
         type: "room:error",
         message: `Room "${roomCode}" is full (maximum ${MAX_PARTICIPANTS_PER_ROOM} participants).`,
+        code: "ROOM_FULL",
       });
       ws.close(4008, "Room is full");
       return;
@@ -3843,7 +3892,11 @@ async function startServer(): Promise<void> {
 
       if (!hasConfiguredApiKey()) {
         releaseDialogueFloorIfOwned();
-        sendJson(ws, { type: "room:error", message: API_KEY_MISSING_MSG });
+        sendJson(ws, {
+          type: "room:error",
+          message: API_KEY_MISSING_MSG,
+          code: "API_KEY_MISSING",
+        });
         return;
       }
 
@@ -3991,7 +4044,7 @@ async function startServer(): Promise<void> {
         const { message } = extractErrorMessage(err);
         releaseDialogueFloorIfOwned();
         broadcastToRoom(room, { type: "room:translating_done" });
-        sendJson(ws, { type: "room:error", message });
+        sendJson(ws, { type: "room:error", message, code: "UPSTREAM_ERROR" });
       }
     };
 
@@ -4007,6 +4060,7 @@ async function startServer(): Promise<void> {
         sendJson(ws, {
           type: "room:error",
           message: "Listeners cannot broadcast audio in Broadcast mode.",
+          code: "ROOM_LISTENER_CANNOT_SPEAK",
         });
         return;
       }
@@ -4017,6 +4071,7 @@ async function startServer(): Promise<void> {
           sendJson(ws, {
             type: "room:error",
             message: `${holder?.name ?? "Another participant"} currently has the microphone.`,
+            code: "ROOM_FLOOR_TAKEN",
           });
           return;
         }
@@ -4025,6 +4080,7 @@ async function startServer(): Promise<void> {
             type: "room:error",
             message:
               "A translation turn is already in progress. Please wait a moment.",
+            code: "ROOM_TURN_IN_PROGRESS",
           });
           return;
         }
@@ -4040,6 +4096,7 @@ async function startServer(): Promise<void> {
         sendJson(ws, {
           type: "room:error",
           message: "Speech queue is temporarily full. Please pause briefly.",
+          code: "ROOM_QUEUE_FULL",
         });
         return;
       }
@@ -4108,6 +4165,7 @@ async function startServer(): Promise<void> {
               sendJson(ws, {
                 type: "room:error",
                 message: "Only the main speaker can broadcast in this room.",
+                code: "ROOM_ONLY_SPEAKER_CAN_BROADCAST",
               });
             }
             return;
@@ -4117,6 +4175,7 @@ async function startServer(): Promise<void> {
             sendJson(ws, {
               type: "room:error",
               message: `${holder?.name ?? "Someone"} is currently speaking. Wait for them to finish.`,
+              code: "ROOM_SPEAKER_BUSY",
             });
             return;
           }
@@ -4155,6 +4214,7 @@ async function startServer(): Promise<void> {
             sendJson(ws, {
               type: "room:error",
               message: "Audio clip exceeds the maximum size for room translation.",
+              code: "ROOM_AUDIO_TOO_LARGE",
             });
             return;
           }
@@ -4392,11 +4452,15 @@ async function startServer(): Promise<void> {
         const errObj = err as { type?: string; status?: number; statusCode?: number };
         const status = errObj.status ?? errObj.statusCode;
         if (errObj.type === "entity.parse.failed") {
-          res.status(400).json({ error: "Invalid JSON request body." });
+          res
+            .status(400)
+            .json({ error: "Invalid JSON request body.", code: "INVALID_JSON" });
           return;
         }
         if (errObj.type === "entity.too.large" || status === 413) {
-          res.status(413).json({ error: "Request payload is too large." });
+          res
+            .status(413)
+            .json({ error: "Request payload is too large.", code: "PAYLOAD_TOO_LARGE" });
           return;
         }
       }

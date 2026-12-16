@@ -20,7 +20,6 @@ import {
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
 import {
-  LANGUAGES,
   type LangCode,
   type TranslationDirection,
 } from "../utils/languagePairs";
@@ -82,6 +81,8 @@ import {
 } from "./LiveHeader";
 import { publishPlayback } from "../utils/playbackProgress";
 import type { DemoOverrideState } from "../dev/demoState";
+import { useI18n } from "../i18n/context";
+import type { MessageKey } from "../i18n";
 
 interface LiveInterpreterViewProps {
   direction: TranslationDirection;
@@ -98,26 +99,31 @@ type LiveEngineMode = "precision" | "stream";
 export type VoiceOutputMode = "speaker" | "earphones" | "captions";
 
 const MAX_SESSION_SECONDS = 3600; // 1 hour per session
-// Status notes that merely repeat the headline are replaced by the instruction line.
-const HEADLINE_ECHO = /^(Listening in|Translating into|Speaking)\b/;
+type LiveStatusNoteState =
+  | null
+  | { kind: "starting_mic" }
+  | { kind: "preparing_voice"; lang: LangCode }
+  | { kind: "limit_reached" }
+  | { kind: "reconnecting" }
+  | { kind: "finishing_last" };
 const WAVEFORM_BAR_COUNT = 44;
 const IDLE_WAVEFORM_LEVELS: readonly number[] = new Array<number>(
   WAVEFORM_BAR_COUNT
 ).fill(0);
 
-const VOICE_OPTIONS = [
-  { value: "Kore", label: "Kore (Clear & natural)" },
-  { value: "Puck", label: "Puck (Warm & friendly)" },
-  { value: "Zephyr", label: "Zephyr (Calm & steady)" },
-  { value: "Charon", label: "Charon (Deep & formal)" },
-  { value: "Fenrir", label: "Fenrir (Crisp & bright)" },
-  { value: "mirror", label: "Match speaker (Stream)" },
+const VOICE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
+  { value: "Kore", labelKey: "live.settings.voice.kore" },
+  { value: "Puck", labelKey: "live.settings.voice.puck" },
+  { value: "Zephyr", labelKey: "live.settings.voice.zephyr" },
+  { value: "Charon", labelKey: "live.settings.voice.charon" },
+  { value: "Fenrir", labelKey: "live.settings.voice.fenrir" },
+  { value: "mirror", labelKey: "live.settings.voice.mirror" },
 ];
 
-const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
-  { id: "off", label: "Off" },
-  { id: "balanced", label: "Normal" },
-  { id: "strong", label: "Strong" },
+const NOISE_OPTIONS: { id: NoiseReductionLevel; labelKey: MessageKey }[] = [
+  { id: "off", labelKey: "live.settings.noiseOff" },
+  { id: "balanced", labelKey: "live.settings.noiseNormal" },
+  { id: "strong", labelKey: "live.settings.noiseStrong" },
 ];
 
 interface SessionTimerBarProps {
@@ -184,7 +190,9 @@ const SessionTimerBar = memo(function SessionTimerBar({
           style={{ width: `${progressPct}%` }}
         />
       </div>
-      <span className="text-xs font-medium text-[#635D54]">60m max</span>
+      <span className="font-mono text-xs font-medium tabular-nums text-[#635D54]">
+        {formatClock(maxSeconds)}
+      </span>
     </div>
   );
 });
@@ -198,13 +206,16 @@ export function LiveInterpreterView({
   onOpenDirectText,
   onOpenMicCheck,
 }: LiveInterpreterViewProps) {
+  const { uiLang, localeTag, t, tLang, tServerError, tCaptureHealth, tMicError } =
+    useI18n();
   const [engineMode, setEngineMode] = useState<LiveEngineMode>("precision");
   const [noiseReduction, setNoiseReduction] =
     useState<NoiseReductionLevel>("balanced");
   const [audioInputs, setAudioInputs] = useState<AudioInputOption[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
   const [status, setStatus] = useState<ConnectionState>("idle");
-  const [statusNote, setStatusNote] = useState<string>("");
+  const [statusNoteState, setStatusNoteState] =
+    useState<LiveStatusNoteState>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [captureHealthError, setCaptureHealthError] = useState<string | null>(null);
   const [noSpeechNotice, setNoSpeechNotice] = useState<string | null>(null);
@@ -617,9 +628,7 @@ export function LiveInterpreterView({
     if (ctx.state !== "running") {
       void ctx.resume().catch(() => {
         if (isMountedRef.current) {
-          setAudioNotice(
-            "Audio output was paused by the browser. Tap Sound On to resume voice."
-          );
+          setAudioNotice(t("live.notice.playbackBlocked"));
         }
       });
     }
@@ -696,9 +705,9 @@ export function LiveInterpreterView({
           setAudioNotice(null);
         }
       },
-      onError: (reason) => {
+      onError: () => {
         if (isMountedRef.current) {
-          setAudioNotice(reason);
+          setAudioNotice(t("live.notice.playbackFailed"));
         }
       },
       onProgress: segmentId
@@ -768,16 +777,19 @@ export function LiveInterpreterView({
             voiceName: currentVoice === "mirror" ? "Kore" : currentVoice,
           }),
         });
-        const data = (await response.json()) as {
+        const data = (await response.json().catch(() => ({}))) as {
           audioBase64?: string;
           mimeType?: string;
           error?: string;
+          code?: string;
         };
         if (controller.signal.aborted || !isMountedRef.current) {
           return;
         }
         if (!response.ok || !data.audioBase64) {
-          throw new Error(data.error ?? "Could not play voice replay.");
+          throw new Error(
+            tServerError(data.code, data.error, "live.notice.replayFailed")
+          );
         }
 
         setSpeakingBack(true);
@@ -791,9 +803,9 @@ export function LiveInterpreterView({
               setAudioNotice(null);
             }
           },
-          onError: (reason) => {
+          onError: () => {
             if (isMountedRef.current) {
-              setAudioNotice(reason);
+              setAudioNotice(t("live.notice.playbackFailed"));
             }
           },
           onProgress: (progress) => {
@@ -819,7 +831,9 @@ export function LiveInterpreterView({
           return;
         }
         setErrorMsg(
-          err instanceof Error ? err.message : "Could not replay voice."
+          err instanceof Error && err.message
+            ? err.message
+            : t("live.notice.replayFailed")
         );
       } finally {
         if (replayAbortRef.current === controller) {
@@ -833,7 +847,7 @@ export function LiveInterpreterView({
         }
       }
     },
-    [setSpeakingBack, stopScheduledAudio]
+    [setSpeakingBack, stopScheduledAudio, t, tServerError]
   );
 
   const commitDraftSegment = useCallback(() => {
@@ -879,7 +893,7 @@ export function LiveInterpreterView({
       ttsAbortRef.current = ttsController;
 
       if (sessionActiveRef.current) {
-        setStatusNote(`Preparing ${LANGUAGES[targetLang].name} voice...`);
+        setStatusNoteState({ kind: "preparing_voice", lang: targetLang });
       }
 
       try {
@@ -898,6 +912,7 @@ export function LiveInterpreterView({
           audioBase64?: string;
           mimeType?: string;
           error?: string;
+          code?: string;
         };
         if (
           ttsController.signal.aborted ||
@@ -910,9 +925,7 @@ export function LiveInterpreterView({
         if (ttsRes.ok && ttsData.audioBase64) {
           setAudioNotice(null);
           if (sessionActiveRef.current) {
-            setStatusNote(
-              `Speaking ${LANGUAGES[targetLang].name} translation...`
-            );
+            setStatusNoteState(null);
           }
           // Pause mic & show Speaker-paused badge ONLY while audio is actually playing
           setPlaying(true);
@@ -928,8 +941,11 @@ export function LiveInterpreterView({
           }
         } else {
           setAudioNotice(
-            ttsData.error ??
-              "Voice could not be synthesized for this sentence — tap Hear Again to retry."
+            tServerError(
+              ttsData.code,
+              ttsData.error,
+              "live.notice.voicePlaybackUnavailable"
+            )
           );
         }
       } catch (ttsErr) {
@@ -939,9 +955,7 @@ export function LiveInterpreterView({
           isMountedRef.current &&
           coordinator.isCurrent(gen)
         ) {
-          setAudioNotice(
-            "Voice synthesis failed or timed out — tap Hear Again on any caption to play sound."
-          );
+          setAudioNotice(t("live.notice.voicePlaybackUnavailable"));
         }
       } finally {
         if (ttsAbortRef.current === ttsController) {
@@ -967,7 +981,7 @@ export function LiveInterpreterView({
       const controller = new AbortController();
       translateAbortRef.current = controller;
 
-      setStatusNote(`Translating into ${LANGUAGES[dir.target].name}...`);
+      setStatusNoteState(null);
 
       try {
         const recentContext = segmentsRef.current.slice(-3).map((seg) => ({
@@ -1000,6 +1014,7 @@ export function LiveInterpreterView({
           mimeType?: string;
           ttsError?: string | null;
           error?: string;
+          code?: string;
         };
 
         if (
@@ -1012,7 +1027,7 @@ export function LiveInterpreterView({
 
         if (!res.ok) {
           throw new Error(
-            data.error ?? `Audio translation failed (HTTP ${res.status}).`
+            tServerError(data.code, data.error, "live.notice.translateFailed")
           );
         }
 
@@ -1022,7 +1037,7 @@ export function LiveInterpreterView({
           const newSegment: TranscriptSegment = {
             id: segmentId,
             offsetSeconds: offsetAtTurn,
-            sourceText: data.sourceTranscript || "(Spoken audio)",
+            sourceText: data.sourceTranscript || "…",
             translatedText: data.translatedText || "",
             phoneticGuide: data.phoneticGuide || undefined,
             sourceLang: dir.source,
@@ -1042,9 +1057,7 @@ export function LiveInterpreterView({
           }
         } else {
           // Never fail silently when server returns hasSpeech: false
-          setNoSpeechNotice(
-            "No clear speech was detected in that clip. Speak closer to the mic or tap Translate Now after speaking."
-          );
+          setNoSpeechNotice(t("live.notice.noSpeech"));
         }
 
         if (
@@ -1052,9 +1065,7 @@ export function LiveInterpreterView({
           sessionActiveRef.current &&
           coordinator.isCurrent(turnGen)
         ) {
-          setStatusNote(
-            `Listening in ${LANGUAGES[dir.source].name} — speak naturally and pause after each sentence.`
-          );
+          setStatusNoteState(null);
         }
       } catch (err) {
         if (
@@ -1066,9 +1077,9 @@ export function LiveInterpreterView({
           return;
         }
         setErrorMsg(
-          err instanceof Error
+          err instanceof Error && err.message
             ? err.message
-            : "Could not translate spoken phrase. Please try again."
+            : t("live.notice.translateFailed")
         );
       } finally {
         if (translateAbortRef.current === controller) {
@@ -1204,13 +1215,7 @@ export function LiveInterpreterView({
       setHasBufferedSpeech(false);
       setIsTranslatingTurn(false);
       setIsFinishingStop(false);
-      if (sessionActiveRef.current) {
-        setStatusNote(
-          `Listening in ${LANGUAGES[directionRef.current.source].name} — speak naturally and pause after each sentence.`
-        );
-      } else {
-        setStatusNote("");
-      }
+      setStatusNoteState(null);
     }
   }, [stopScheduledAudio]);
 
@@ -1231,7 +1236,7 @@ export function LiveInterpreterView({
         setIsFinishingStop(false);
         if (keepIdle) {
           setStatus("idle");
-          setStatusNote("");
+          setStatusNoteState(null);
         }
       }
     },
@@ -1249,7 +1254,7 @@ export function LiveInterpreterView({
       ? createPrecisionTurnTask(buffered, getElapsedSeconds(), directionRef.current)
       : undefined;
     void coordinator.stopAndDrain(finalTask);
-    setStatusNote("Reached 60-minute limit. Save your conversation below.");
+    setStatusNoteState({ kind: "limit_reached" });
   }, [getCoordinator, getElapsedSeconds, stopCaptureOnly]);
 
   useEffect(() => {
@@ -1355,7 +1360,7 @@ export function LiveInterpreterView({
     setSavedNotice(null);
     setIsFinishingStop(false);
     setStatus("connecting");
-    setStatusNote("Turning on microphone...");
+    setStatusNoteState({ kind: "starting_mic" });
 
     try {
       sessionActiveRef.current = true;
@@ -1395,11 +1400,12 @@ export function LiveInterpreterView({
           if (!isMountedRef.current || activeCaptureId !== captureSessionIdRef.current) {
             return;
           }
-          setCaptureHealthError(issue.message);
+          const localizedIssue = tCaptureHealth(issue.code);
+          setCaptureHealthError(localizedIssue);
           if (issue.fatal && sessionActiveRef.current) {
             stopCaptureOnly(true);
             setStatus("error");
-            setErrorMsg(issue.message);
+            setErrorMsg(localizedIssue);
           }
         },
         onHealthRecovered: () => {
@@ -1439,9 +1445,7 @@ export function LiveInterpreterView({
               lastHasSpeechRef.current = true;
               if (isMountedRef.current) {
                 setQuietMicWarning(false);
-                setStatusNote(
-                  `Hearing ${LANGUAGES[directionRef.current.source].name}...`
-                );
+                setStatusNoteState(null);
               }
             }
 
@@ -1492,9 +1496,7 @@ export function LiveInterpreterView({
 
       if (activeMode === "precision") {
         setStatus("live");
-        setStatusNote(
-          `Listening in ${LANGUAGES[directionRef.current.source].name} — speak naturally and pause after each sentence.`
-        );
+        setStatusNoteState(null);
       } else {
         if (!streamOutputCtx) {
           streamOutputCtx = new AudioContext({ sampleRate: 24000 });
@@ -1551,19 +1553,16 @@ export function LiveInterpreterView({
               text?: string;
               data?: string;
               message?: string;
+              code?: string;
               reason?: string;
             };
 
             if (msg.type === "ready") {
               setStatus("live");
-              setStatusNote(
-                `Live stream active: ${LANGUAGES[directionRef.current.source].name} → ${LANGUAGES[directionRef.current.target].name}`
-              );
+              setStatusNoteState(null);
             } else if (msg.type === "reconnecting") {
               setStatus("reconnecting");
-              setStatusNote(
-                msg.reason ?? "Refreshing live audio connection..."
-              );
+              setStatusNoteState({ kind: "reconnecting" });
             } else if (msg.type === "inputTranscript" && msg.text) {
               inputDraftRef.current = `${inputDraftRef.current}${msg.text}`;
               setLiveInputDraft(inputDraftRef.current);
@@ -1579,7 +1578,11 @@ export function LiveInterpreterView({
               commitDraftSegment();
             } else if (msg.type === "error") {
               setErrorMsg(
-                msg.message ?? "Live translation session encountered an error."
+                tServerError(
+                  msg.code,
+                  msg.message,
+                  "live.notice.streamDisconnected"
+                )
               );
               abortSession(false);
               setStatus("error");
@@ -1591,9 +1594,7 @@ export function LiveInterpreterView({
 
         ws.onerror = () => {
           if (wsRef.current !== ws || !isMountedRef.current) return;
-          setErrorMsg(
-            "Unable to maintain live WebSocket connection with the translation server."
-          );
+          setErrorMsg(t("live.notice.streamDisconnected"));
           abortSession(false);
           setStatus("error");
         };
@@ -1633,23 +1634,7 @@ export function LiveInterpreterView({
       if (isMountedRef.current && activeCaptureId === captureSessionIdRef.current) {
         stopCaptureOnly(false);
         setStatus("error");
-        const errName =
-          err instanceof Error
-            ? err.name
-            : typeof err === "object" && err !== null && "name" in err
-              ? String((err as { name?: unknown }).name)
-              : "";
-        const baseMsg =
-          err instanceof Error
-            ? err.message
-            : "Could not start microphone capture for live translation.";
-        const friendlyMsg =
-          errName === "NotAllowedError"
-            ? `Microphone permission was blocked (${errName}). Allow microphone access in your browser settings, then tap Retry.`
-            : errName === "NotFoundError"
-              ? `No microphone was found on this device (${errName}). Connect a mic and tap Retry.`
-              : baseMsg;
-        setErrorMsg(friendlyMsg);
+        setErrorMsg(tMicError(err));
       }
     } finally {
       isStartingRef.current = false;
@@ -1689,18 +1674,18 @@ export function LiveInterpreterView({
 
     if (hasPendingWork) {
       setIsFinishingStop(true);
-      setStatusNote("Finishing translation of your last sentence...");
+      setStatusNoteState({ kind: "finishing_last" });
       const drainGen = coordinator.getGeneration();
       void coordinator.stopAndDrain(finalTask).finally(() => {
         if (isMountedRef.current && coordinator.isCurrent(drainGen)) {
           setIsFinishingStop(false);
           if (!sessionActiveRef.current) {
-            setStatusNote("");
+            setStatusNoteState(null);
           }
         }
       });
     } else {
-      setStatusNote("");
+      setStatusNoteState(null);
     }
   };
 
@@ -1741,7 +1726,7 @@ export function LiveInterpreterView({
     const now = new Date();
     const session: TranslationSession = {
       id: `session-${Date.now()}`,
-      title: `${LANGUAGES[direction.source].name} → ${LANGUAGES[direction.target].name} (${now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`,
+      title: `${tLang(direction.source)} → ${tLang(direction.target)} (${now.toLocaleTimeString(localeTag, { hour: "2-digit", minute: "2-digit" })})`,
       mode: "live",
       pairId: direction.pairId,
       sourceLang: direction.source,
@@ -1751,12 +1736,11 @@ export function LiveInterpreterView({
       segments,
     };
     onSaveSession(session);
-    setSavedNotice("Saved to Saved Notes");
+    setSavedNotice(t("live.notice.saved"));
   };
 
   const isDemoActive = import.meta.env.DEV && demoOverride !== null;
   const viewStatus = isDemoActive ? demoOverride.status : status;
-  const viewStatusNote = isDemoActive ? demoOverride.statusNote : statusNote;
   const viewIsMicPaused = isDemoActive ? demoOverride.isMicPaused : isMicPaused;
   const viewIsTranslatingTurn = isDemoActive
     ? demoOverride.isTranslatingTurn
@@ -1792,8 +1776,37 @@ export function LiveInterpreterView({
     viewStatus === "live" ||
     viewStatus === "connecting" ||
     viewStatus === "reconnecting";
-  const sourceMeta = LANGUAGES[direction.source];
-  const targetMeta = LANGUAGES[direction.target];
+  const sourceName = tLang(direction.source);
+  const targetName = tLang(direction.target);
+
+  const resolvedSubtitle = (() => {
+    if (statusNoteState) {
+      switch (statusNoteState.kind) {
+        case "starting_mic":
+          return t("live.status.startingMic");
+        case "preparing_voice":
+          return t("live.status.preparingVoice", {
+            lang: tLang(statusNoteState.lang),
+          });
+        case "limit_reached":
+          return t("live.status.limitReached");
+        case "reconnecting":
+          return t("live.status.reconnecting");
+        case "finishing_last":
+          return t("live.status.finishingLast");
+      }
+    }
+    if (viewStatus === "live" && viewIsMicPaused) {
+      return t("live.status.paused");
+    }
+    if (isRunning) {
+      return t("live.instruction.running");
+    }
+    return t("live.instruction.idle", {
+      source: sourceName,
+      target: targetName,
+    });
+  })();
 
   return (
     <div className="space-y-6">
@@ -1807,7 +1820,7 @@ export function LiveInterpreterView({
 
       {/* Hero Voice Stage */}
       <section
-        aria-label="Voice interpreter controls"
+        aria-label={t("live.controlsAria")}
         className="surface-card relative isolate rounded-[28px] p-6 sm:p-8"
       >
         <GhostGreeting target={direction.target} />
@@ -1825,37 +1838,35 @@ export function LiveInterpreterView({
                 >
                   <span
                     aria-hidden="true"
-                    className="inline-flex h-2.5 w-2.5 rounded-full"
+                    className="inline-flex h-2.5 w-2.5 shrink-0 rounded-full"
                     style={{ backgroundColor: sourceInk }}
                   />
-                  {viewIsMicPaused ? "Microphone Paused" : "Listening Live"}
+                  {viewIsMicPaused
+                    ? t("live.badge.paused")
+                    : t("live.badge.listening")}
                 </span>
               )}
               {viewStatus === "connecting" && (
                 <span className="inline-flex items-center gap-2 rounded-full bg-[#FAF8F4] px-3.5 py-1 text-sm font-semibold text-[#524E46]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#0D5C4B]" aria-hidden="true" />
-                  Starting microphone...
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+                  {t("live.badge.startingMic")}
                 </span>
               )}
               {viewStatus === "reconnecting" && (
                 <span className="inline-flex items-center gap-2 rounded-full bg-amber-50 px-3.5 py-1 text-sm font-semibold text-[#B45309]">
-                  <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Reconnecting...
+                  <RefreshCw className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
+                  {t("live.badge.reconnecting")}
                 </span>
               )}
             </div>
 
             <div className="flex items-center gap-4">
               {viewStatus === "live" && <LiveOrb paused={viewIsMicPaused} />}
-              <StateHeadline text={headlineText(headlineState, direction)} />
+              <StateHeadline text={headlineText(headlineState, direction, uiLang)} />
             </div>
 
             <p className="text-base leading-relaxed text-[#181613]/65">
-              {viewStatusNote && !HEADLINE_ECHO.test(viewStatusNote)
-                ? viewStatusNote
-                : isRunning
-                  ? "Speak naturally and pause after each sentence."
-                  : `Speak naturally in ${sourceMeta.name} and pause after each sentence. We show large captions and speak the ${targetMeta.name} translation aloud.`}
+              {resolvedSubtitle}
             </p>
           </div>
 
@@ -1866,7 +1877,7 @@ export function LiveInterpreterView({
                 type="button"
                 whileTap={{ scale: 0.97 }}
                 onClick={handleStartLive}
-                className="inline-flex min-h-[64px] items-center justify-center gap-3 rounded-full bg-[#0D5C4B] pl-4 pr-8 py-3 text-lg font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                className="inline-flex min-h-[64px] max-w-full items-center justify-center gap-3 rounded-full bg-[#0D5C4B] pl-4 pr-7 py-3 text-lg font-semibold text-white shadow-soft transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
               >
                 <span
                   aria-hidden="true"
@@ -1874,7 +1885,7 @@ export function LiveInterpreterView({
                 >
                   <SpeakWavesSymbol className="h-5 w-5" />
                 </span>
-                <span>Start Speaking</span>
+                <span>{t("live.btn.startSpeaking")}</span>
               </m.button>
             ) : (
               <>
@@ -1885,17 +1896,17 @@ export function LiveInterpreterView({
                     disabled={!viewHasBufferedSpeech}
                     onClick={() => flushPrecisionTurn({ manual: true })}
                     data-testid="translate-now-btn"
-                    className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#094538] disabled:opacity-45"
+                    className="inline-flex min-h-[56px] max-w-full items-center justify-center gap-2.5 rounded-full bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-soft transition-colors hover:bg-[#094538] disabled:opacity-45"
                   >
                     {viewIsTranslatingTurn ? (
                       <>
-                        <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-                        <span>Translate Now</span>
+                        <Loader2 className="h-5 w-5 animate-spin shrink-0" aria-hidden="true" />
+                        <span>{t("live.btn.translateNow")}</span>
                       </>
                     ) : (
                       <>
-                        <Send className="h-5 w-5" aria-hidden="true" />
-                        <span>Translate Now</span>
+                        <Send className="h-5 w-5 shrink-0" aria-hidden="true" />
+                        <span>{t("live.btn.translateNow")}</span>
                       </>
                     )}
                   </m.button>
@@ -1905,17 +1916,17 @@ export function LiveInterpreterView({
                   type="button"
                   whileTap={{ scale: 0.97 }}
                   onClick={() => setIsMicPaused((p) => !p)}
-                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC]"
+                  className="inline-flex min-h-[56px] max-w-full items-center justify-center gap-2.5 rounded-full border border-[#181613]/12 bg-white px-5 py-3.5 text-base font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC]"
                 >
                   {viewIsMicPaused ? (
                     <>
-                      <Mic className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
-                      <span>Resume Mic</span>
+                      <Mic className="h-5 w-5 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+                      <span>{t("live.btn.resumeMic")}</span>
                     </>
                   ) : (
                     <>
-                      <MicOff className="h-5 w-5 text-[#B45309]" aria-hidden="true" />
-                      <span>Pause Mic</span>
+                      <MicOff className="h-5 w-5 shrink-0 text-[#B45309]" aria-hidden="true" />
+                      <span>{t("live.btn.pauseMic")}</span>
                     </>
                   )}
                 </m.button>
@@ -1924,10 +1935,10 @@ export function LiveInterpreterView({
                   type="button"
                   whileTap={{ scale: 0.97 }}
                   onClick={handleStopLive}
-                  className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full bg-[#C92A2A] px-6 py-3.5 text-base font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#A61E1E]"
+                  className="inline-flex min-h-[56px] max-w-full items-center justify-center gap-2.5 rounded-full bg-[#C92A2A] px-6 py-3.5 text-base font-semibold text-white shadow-soft transition-colors hover:bg-[#A61E1E]"
                 >
-                  <Square className="h-5 w-5 fill-current" aria-hidden="true" />
-                  <span>Stop</span>
+                  <Square className="h-5 w-5 shrink-0 fill-current" aria-hidden="true" />
+                  <span>{t("live.btn.stop")}</span>
                 </m.button>
               </>
             )}
@@ -1937,10 +1948,10 @@ export function LiveInterpreterView({
               onClick={handleToggleMute}
               aria-label={
                 isOutputMuted
-                  ? "Sound Muted — turn voice sound on"
-                  : "Sound On — mute voice sound"
+                  ? t("live.btn.soundMutedAria")
+                  : t("live.btn.soundOnAria")
               }
-              className={`inline-flex min-h-[56px] items-center justify-center gap-2 rounded-full border px-5 py-3.5 text-base font-semibold whitespace-nowrap transition-colors ${
+              className={`inline-flex min-h-[56px] max-w-full items-center justify-center gap-2 rounded-full border px-5 py-3.5 text-base font-semibold transition-colors ${
                 isOutputMuted
                   ? "border-[#181613]/12 bg-[#FAF8F4] text-[#635D54]"
                   : "border-[#181613]/12 bg-white text-[#181613] hover:bg-[#F6F3EC]"
@@ -1948,13 +1959,13 @@ export function LiveInterpreterView({
             >
               {isOutputMuted ? (
                 <>
-                  <VolumeX className="h-5 w-5" aria-hidden="true" />
-                  <span>Sound Muted</span>
+                  <VolumeX className="h-5 w-5 shrink-0" aria-hidden="true" />
+                  <span>{t("live.btn.soundMuted")}</span>
                 </>
               ) : (
                 <>
-                  <Volume2 className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
-                  <span>Sound On</span>
+                  <Volume2 className="h-5 w-5 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+                  <span>{t("live.btn.soundOn")}</span>
                 </>
               )}
             </button>
@@ -1967,11 +1978,11 @@ export function LiveInterpreterView({
                 const next = speeds[(idx + 1) % speeds.length];
                 setSpeechRate(next);
               }}
-              aria-label={`Voice speed ${speechRate}x — tap to change`}
-              title="Tap to change voice playback speed"
-              className="inline-flex min-h-[56px] items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-4 py-3.5 text-sm font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC]"
+              aria-label={t("live.btn.speedAria", { rate: speechRate })}
+              title={t("live.btn.speedTitle")}
+              className="inline-flex min-h-[56px] items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-4 py-3.5 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC]"
             >
-              <VoiceSpeedSymbol className="h-5 w-5 text-[#0D5C4B]" />
+              <VoiceSpeedSymbol className="h-5 w-5 shrink-0 text-[#0D5C4B]" />
               <span className="font-mono tabular-nums">{speechRate}×</span>
             </button>
           </div>
@@ -1981,13 +1992,15 @@ export function LiveInterpreterView({
         <div className="mt-5 rounded-2xl border border-[#181613]/[0.07] bg-[#FAF8F4] p-3.5 sm:p-4">
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-[#181613]">Voice</span>
+              <span className="text-sm font-semibold text-[#181613]">
+                {t("live.voice.label")}
+              </span>
               {isRunning && voiceMode === "speaker" && viewIsSpeakingBack && (
                 <span
                   data-testid="speaker-paused-badge"
                   className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-950"
                 >
-                  Listening paused while voice plays
+                  {t("live.voice.pausedWhilePlaying")}
                 </span>
               )}
               {isFinishingStop && (
@@ -1995,68 +2008,74 @@ export function LiveInterpreterView({
                   role="status"
                   className="inline-flex items-center gap-1.5 rounded-full bg-[#0D5C4B]/12 px-2.5 py-0.5 text-xs font-semibold text-[#0D5C4B]"
                 >
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                  Finishing last sentence…
+                  <Loader2 className="h-3 w-3 animate-spin shrink-0" aria-hidden="true" />
+                  {t("live.voice.finishingLast")}
                 </span>
               )}
             </div>
 
             <div
               role="group"
-              aria-label="Voice playback mode"
+              aria-label={t("live.voice.groupAria")}
               data-testid="voice-mode-group"
-              className="grid grid-cols-3 gap-1 rounded-xl border border-[#181613]/[0.08] bg-white p-1"
+              className="grid grid-cols-1 gap-1 rounded-xl border border-[#181613]/[0.08] bg-white p-1 min-[360px]:grid-cols-3"
             >
               <button
                 type="button"
                 aria-pressed={voiceMode === "speaker"}
                 data-testid="voice-mode-speaker"
                 onClick={() => handleSelectVoiceMode("speaker")}
-                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs sm:text-sm font-semibold text-center leading-[1.35] transition-colors ${
                   voiceMode === "speaker"
                     ? "bg-[#0D5C4B] text-white"
                     : "text-[#524E46] hover:text-[#181613]"
                 }`}
               >
                 <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Speaker</span>
+                <span className="break-words">{t("live.voice.speaker")}</span>
               </button>
               <button
                 type="button"
                 aria-pressed={voiceMode === "earphones"}
                 data-testid="voice-mode-earphones"
                 onClick={() => handleSelectVoiceMode("earphones")}
-                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs sm:text-sm font-semibold text-center leading-[1.35] transition-colors ${
                   voiceMode === "earphones"
                     ? "bg-[#0D5C4B] text-white"
                     : "text-[#524E46] hover:text-[#181613]"
                 }`}
               >
                 <Headphones className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Earphones</span>
+                <span className="break-words">{t("live.voice.earphones")}</span>
               </button>
               <button
                 type="button"
                 aria-pressed={voiceMode === "captions"}
                 data-testid="voice-mode-captions"
                 onClick={() => handleSelectVoiceMode("captions")}
-                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs sm:text-sm font-semibold text-center leading-[1.35] transition-colors ${
                   voiceMode === "captions"
                     ? "bg-[#0D5C4B] text-white"
                     : "text-[#524E46] hover:text-[#181613]"
                 }`}
               >
                 <Subtitles className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Captions only</span>
+                <span className="break-words">{t("live.voice.captions")}</span>
               </button>
             </div>
           </div>
 
           {voiceMode === "speaker" && (
             <p className="mt-2 text-xs leading-relaxed text-[#524E46]">
-              Speaker mode pauses listening while the translated voice plays (words spoken during playback will be missed). For lectures, choose{" "}
-              <strong className="font-semibold text-[#181613]">Earphones</strong> or{" "}
-              <strong className="font-semibold text-[#181613]">Captions only</strong>.
+              {t("live.voice.speakerHintBefore")}{" "}
+              <strong className="font-semibold text-[#181613]">
+                {t("live.voice.earphones")}
+              </strong>{" "}
+              {t("live.voice.speakerHintOr")}{" "}
+              <strong className="font-semibold text-[#181613]">
+                {t("live.voice.captions")}
+              </strong>
+              {t("live.voice.speakerHintAfter")}
             </p>
           )}
           {voiceMode === "earphones" && (
@@ -2065,12 +2084,12 @@ export function LiveInterpreterView({
               data-testid="earphones-warning"
               className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed font-medium text-amber-950"
             >
-              Earphones mode keeps listening while voice plays so lecture words are not missed. Wear earphones — without earphones, the app will hear and translate itself.
+              {t("live.voice.earphonesWarning")}
             </p>
           )}
           {voiceMode === "captions" && (
             <p className="mt-2 text-xs leading-relaxed text-[#524E46]">
-              Captions only keeps listening continuously and displays large text with no spoken voice.
+              {t("live.voice.captionsHint")}
             </p>
           )}
         </div>
@@ -2094,7 +2113,7 @@ export function LiveInterpreterView({
               onClick={() => void handleStartLive()}
               className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[#C92A2A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#A61E1E] shrink-0"
             >
-              Retry Mic
+              {t("live.btn.retryMic")}
             </button>
           </div>
         )}
@@ -2110,8 +2129,11 @@ export function LiveInterpreterView({
               aria-hidden="true"
             />
             <span>
-              Listening, but no clear voice is reaching the mic yet. Speak closer, or tap{" "}
-              <strong className="font-semibold">Translate Now</strong> to send what was recorded.
+              {t("live.notice.quietMicBefore")}{" "}
+              <strong className="font-semibold">
+                {t("live.btn.translateNow")}
+              </strong>{" "}
+              {t("live.notice.quietMicAfter")}
             </span>
           </div>
         )}
@@ -2143,16 +2165,16 @@ export function LiveInterpreterView({
               <span className="shrink-0 text-xs font-semibold text-[#635D54]">
                 {isRunning
                   ? viewIsMicPaused
-                    ? "Paused"
-                    : "Mic level"
-                  : "Ready"}
+                    ? t("live.meter.paused")
+                    : t("live.meter.micLevel")
+                  : t("live.meter.ready")}
               </span>
               <canvas
                 ref={canvasRef}
                 width={261}
                 height={28}
                 data-testid="live-waveform"
-                aria-label="Microphone sound level"
+                aria-label={t("live.meter.aria")}
                 className="h-7 w-[100px] min-[380px]:w-[176px] sm:w-[261px]"
               />
             </div>
@@ -2170,12 +2192,12 @@ export function LiveInterpreterView({
             type="button"
             aria-expanded={showSettings}
             onClick={() => setShowSettings((s) => !s)}
-            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] whitespace-nowrap shrink-0 transition-colors hover:bg-[#EFECE4]"
+            className="inline-flex min-h-[44px] max-w-full items-center justify-center gap-2 rounded-full border border-[#181613]/10 bg-[#FAF8F4] px-4 py-2 text-sm font-semibold text-[#3A3731] shrink-0 transition-colors hover:bg-[#EFECE4]"
           >
-            <SlidersHorizontal className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-            <span>Voice &amp; Mic Settings</span>
+            <SlidersHorizontal className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+            <span>{t("live.settings.toggle")}</span>
             <ChevronDown
-              className={`h-4 w-4 transition-transform ${showSettings ? "rotate-180" : ""}`}
+              className={`h-4 w-4 shrink-0 transition-transform ${showSettings ? "rotate-180" : ""}`}
               aria-hidden="true"
             />
           </button>
@@ -2194,11 +2216,11 @@ export function LiveInterpreterView({
               <div className="mt-5 grid grid-cols-1 gap-4 rounded-2xl bg-[#FAF8F4] p-5 border border-[#181613]/[0.06] md:grid-cols-2 xl:grid-cols-3">
                 <div>
                   <span className="block text-sm font-semibold text-[#181613]">
-                    Translation Style
+                    {t("live.settings.style")}
                   </span>
                   <div
                     role="group"
-                    aria-label="Live speech engine"
+                    aria-label={t("live.settings.styleAria")}
                     className="mt-2 flex items-center gap-1 rounded-xl bg-white p-1 border border-[#181613]/[0.07]"
                   >
                     <button
@@ -2206,37 +2228,37 @@ export function LiveInterpreterView({
                       disabled={isRunning}
                       aria-pressed={engineMode === "precision"}
                       onClick={() => setEngineMode("precision")}
-                      className={`flex-1 min-h-[40px] rounded-lg px-2.5 py-1.5 text-sm font-semibold leading-tight transition-colors disabled:opacity-60 ${
+                      className={`flex-1 min-h-[44px] rounded-lg px-2.5 py-1.5 text-sm font-semibold leading-tight transition-colors disabled:opacity-60 ${
                         engineMode === "precision"
                           ? "bg-[#0D5C4B] text-white"
                           : "text-[#524E46] hover:text-[#181613]"
                       }`}
                     >
-                      Sentence Accuracy
+                      {t("live.settings.stylePrecision")}
                     </button>
                     <button
                       type="button"
                       disabled={isRunning}
                       aria-pressed={engineMode === "stream"}
                       onClick={() => setEngineMode("stream")}
-                      className={`flex-1 min-h-[40px] rounded-lg px-2.5 py-1.5 text-sm font-semibold leading-tight transition-colors disabled:opacity-60 ${
+                      className={`flex-1 min-h-[44px] rounded-lg px-2.5 py-1.5 text-sm font-semibold leading-tight transition-colors disabled:opacity-60 ${
                         engineMode === "stream"
                           ? "bg-[#0D5C4B] text-white"
                           : "text-[#524E46] hover:text-[#181613]"
                       }`}
                     >
-                      Instant Stream
+                      {t("live.settings.styleStream")}
                     </button>
                   </div>
                 </div>
 
                 <div>
                   <span className="block text-sm font-semibold text-[#181613]">
-                    Room Noise Filter
+                    {t("live.settings.noise")}
                   </span>
                   <div
                     role="group"
-                    aria-label="Noise reduction level"
+                    aria-label={t("live.settings.noiseAria")}
                     className="mt-2 flex items-center gap-1 rounded-xl bg-white p-1 border border-[#181613]/[0.07]"
                   >
                     {NOISE_OPTIONS.map((opt) => (
@@ -2245,13 +2267,13 @@ export function LiveInterpreterView({
                         type="button"
                         aria-pressed={noiseReduction === opt.id}
                         onClick={() => setNoiseReduction(opt.id)}
-                        className={`flex-1 min-h-[40px] rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors ${
+                        className={`flex-1 min-h-[44px] rounded-lg px-2.5 py-1.5 text-sm font-semibold transition-colors ${
                           noiseReduction === opt.id
                             ? "bg-[#0D5C4B] text-white"
                             : "text-[#524E46] hover:text-[#181613]"
                         }`}
                       >
-                        {opt.label}
+                        {t(opt.labelKey)}
                       </button>
                     ))}
                   </div>
@@ -2262,7 +2284,7 @@ export function LiveInterpreterView({
                     htmlFor="live-voice-select"
                     className="block text-sm font-semibold text-[#181613]"
                   >
-                    Voice Tone
+                    {t("live.settings.voiceTone")}
                   </label>
                   <div className="relative mt-2">
                     <select
@@ -2274,7 +2296,7 @@ export function LiveInterpreterView({
                     >
                       {VOICE_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
-                          {opt.label}
+                          {t(opt.labelKey)}
                         </option>
                       ))}
                     </select>
@@ -2290,7 +2312,7 @@ export function LiveInterpreterView({
                     htmlFor="live-mic-select"
                     className="block text-sm font-semibold text-[#181613]"
                   >
-                    Microphone Device
+                    {t("live.settings.micDevice")}
                   </label>
                   <div className="relative mt-2">
                     <select
@@ -2300,7 +2322,7 @@ export function LiveInterpreterView({
                       onChange={(e) => setSelectedDeviceId(e.target.value)}
                       className="min-h-[46px] w-full appearance-none rounded-xl border border-[#181613]/12 bg-white py-2 pl-3.5 pr-10 text-sm font-medium text-[#181613] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
                     >
-                      <option value="">Default Microphone</option>
+                      <option value="">{t("live.settings.defaultMic")}</option>
                       {audioInputs.map((d) => (
                         <option key={d.deviceId} value={d.deviceId}>
                           {d.label}
@@ -2319,7 +2341,7 @@ export function LiveInterpreterView({
                     htmlFor="live-glossary-input"
                     className="block text-sm font-semibold text-[#181613]"
                   >
-                    Special Names or Words (Optional)
+                    {t("live.settings.glossaryLabel")}
                   </label>
                   <input
                     id="live-glossary-input"
@@ -2327,17 +2349,17 @@ export function LiveInterpreterView({
                     disabled={isRunning}
                     value={glossary}
                     onChange={(e) => setGlossary(e.target.value)}
-                    placeholder="e.g., Phnom Penh, Bavet, Dr. Sok"
+                    placeholder={t("live.settings.glossaryPlaceholder")}
                     className="mt-2 min-h-[46px] w-full rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:outline-none disabled:opacity-60"
                   />
                   <p className="mt-1 text-xs text-[#635D54]">
-                    Add names of people, clinics, or places to improve accuracy.
+                    {t("live.settings.glossaryHint")}
                   </p>
                 </div>
 
                 <div className="md:col-span-2 xl:col-span-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#181613]/[0.07] pt-3">
                   <p className="text-xs text-[#635D54]">
-                    Microphone or speaker not working on this device?
+                    {t("live.settings.micCheckPrompt")}
                   </p>
                   <a
                     href="?miccheck=1"
@@ -2357,7 +2379,7 @@ export function LiveInterpreterView({
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#0D5C4B]/25 bg-white px-4 py-2 text-sm font-semibold text-[#0D5C4B] transition-colors hover:bg-[#0D5C4B]/6 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
                   >
                     <Activity className="h-4 w-4 shrink-0" aria-hidden="true" />
-                    <span>Open Mic Check</span>
+                    <span>{t("live.settings.openMicCheck")}</span>
                   </a>
                 </div>
               </div>
@@ -2389,9 +2411,9 @@ export function LiveInterpreterView({
                   void outputCtxRef.current.resume().catch(() => {});
                 }
               }}
-              className="rounded-xl bg-[#0D5C4B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#094538] shrink-0"
+              className="min-h-[44px] rounded-xl bg-[#0D5C4B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#094538] shrink-0"
             >
-              Enable Sound
+              {t("live.btn.enableSound")}
             </button>
           </div>
         )}
@@ -2407,7 +2429,7 @@ export function LiveInterpreterView({
                 aria-hidden="true"
               />
               <div className="flex-1 min-w-0">
-                <p className="font-semibold">Attention needed</p>
+                <p className="font-semibold">{t("live.notice.attention")}</p>
                 <p className="mt-0.5 break-words text-sm text-red-800">{errorMsg}</p>
               </div>
             </div>
@@ -2417,7 +2439,7 @@ export function LiveInterpreterView({
                 onClick={() => void handleStartLive()}
                 className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[#C92A2A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#A61E1E] shrink-0"
               >
-                Retry Mic
+                {t("live.btn.retryMic")}
               </button>
             )}
           </div>
@@ -2426,13 +2448,13 @@ export function LiveInterpreterView({
 
       {/* Large-Print Conversation Feed */}
       <section
-        aria-label="Live conversation transcript"
+        aria-label={t("live.transcriptAria")}
         className="surface-card rounded-[28px] overflow-hidden"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#181613]/[0.07] px-6 py-4">
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="text-lg font-bold text-[#181613]">
-              Conversation Captions
+              {t("live.captions.title")}
             </h2>
             <span className="rounded-full bg-[#F6F3EC] px-3 py-0.5 font-mono text-sm font-medium tabular-nums text-[#524E46]">
               {viewSegments.length}
@@ -2444,15 +2466,15 @@ export function LiveInterpreterView({
             )}
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               disabled={viewSegments.length === 0}
               onClick={handleSaveTranscript}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
             >
-              <Save className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
-              <span>Save Note</span>
+              <Save className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
+              <span>{t("live.btn.saveNote")}</span>
             </button>
             <button
               type="button"
@@ -2478,10 +2500,10 @@ export function LiveInterpreterView({
                 setNoSpeechNotice(null);
                 setErrorMsg(null);
               }}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#524E46] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#524E46] transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
             >
-              <Trash2 className="h-4 w-4" aria-hidden="true" />
-              <span>Clear</span>
+              <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t("live.btn.clear")}</span>
             </button>
           </div>
         </div>

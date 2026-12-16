@@ -9,6 +9,7 @@ import {
   type TranslationDirection,
 } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
+import { useI18n } from "../i18n/context";
 import {
   LanguageFlagSymbol,
   ListeningEarSymbol,
@@ -25,11 +26,11 @@ interface LanguagePairBarProps {
 
 const EASE_OUT_QUINT = [0.22, 1, 0.36, 1] as const;
 
-function formatPickerOption(code: LangCode): string {
+function formatPickerOption(code: LangCode, localizedName: string): string {
   const meta = LANGUAGES[code];
-  return meta.nativeName !== meta.name
-    ? `${meta.nativeName} — ${meta.name}`
-    : meta.name;
+  return meta.nativeName !== localizedName
+    ? `${meta.nativeName} — ${localizedName}`
+    : meta.nativeName;
 }
 
 export const LanguagePairBar = memo(function LanguagePairBar({
@@ -39,6 +40,7 @@ export const LanguagePairBar = memo(function LanguagePairBar({
   onSwap,
   disabled = false,
 }: LanguagePairBarProps) {
+  const { t, tLang } = useI18n();
   const [swapCount, setSwapCount] = useState(0);
   const prefersReducedMotion = useReducedMotion();
   const baseId = useId();
@@ -77,7 +79,7 @@ export const LanguagePairBar = memo(function LanguagePairBar({
 
   return (
     <section
-      aria-label="Choose languages"
+      aria-label={t("pairBar.sectionAria")}
       className="surface-card rounded-[28px] p-4 sm:p-5"
     >
       <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-[1fr_auto_1fr] md:gap-5">
@@ -86,11 +88,11 @@ export const LanguagePairBar = memo(function LanguagePairBar({
           <div className="flex items-center justify-between gap-2">
             <label
               htmlFor={sourceSelectId}
-              className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.14em]"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide"
               style={{ color: sourceTheme.ink }}
             >
               <SpeakingMouthSymbol className="h-4 w-4 shrink-0" />
-              <span>I speak</span>
+              <span>{t("pairBar.iSpeak")}</span>
             </label>
           </div>
 
@@ -131,7 +133,7 @@ export const LanguagePairBar = memo(function LanguagePairBar({
             <select
               id={sourceSelectId}
               data-testid="source-lang-select"
-              aria-label="I speak"
+              aria-label={t("pairBar.iSpeak")}
               disabled={disabled}
               value={direction.source}
               onChange={(e) => handleSourceChange(e.target.value as LangCode)}
@@ -139,7 +141,7 @@ export const LanguagePairBar = memo(function LanguagePairBar({
             >
               {ALL_LANGUAGES.map((code) => (
                 <option key={code} value={code}>
-                  {formatPickerOption(code)}
+                  {formatPickerOption(code, tLang(code))}
                 </option>
               ))}
             </select>
@@ -158,8 +160,11 @@ export const LanguagePairBar = memo(function LanguagePairBar({
             disabled={disabled}
             onClick={handleSwap}
             data-testid="switch-languages-btn"
-            aria-label={`Switch languages between ${sourceMeta.name} and ${targetMeta.name}`}
-            className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap shrink-0 shadow-xs transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-50"
+            aria-label={t("pairBar.switchAria", {
+              source: tLang(direction.source),
+              target: tLang(direction.target),
+            })}
+            className="inline-flex min-h-[48px] min-w-[48px] items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#181613] shrink-0 shadow-xs transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-50"
           >
             <m.span
               aria-hidden="true"
@@ -170,7 +175,7 @@ export const LanguagePairBar = memo(function LanguagePairBar({
             >
               <ArrowLeftRight className="h-4 w-4 text-[#0D5C4B]" />
             </m.span>
-            <span>Switch</span>
+            <span>{t("pairBar.switch")}</span>
           </m.button>
         </div>
 
@@ -179,10 +184,10 @@ export const LanguagePairBar = memo(function LanguagePairBar({
           <div className="flex items-center justify-between gap-2 md:justify-end">
             <label
               htmlFor={targetSelectId}
-              className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.14em]"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide"
               style={{ color: targetTheme.ink }}
             >
-              <span>They hear</span>
+              <span>{t("pairBar.theyHear")}</span>
               <ListeningEarSymbol className="h-4 w-4 shrink-0" />
             </label>
           </div>
@@ -225,7 +230,7 @@ export const LanguagePairBar = memo(function LanguagePairBar({
             <select
               id={targetSelectId}
               data-testid="target-lang-select"
-              aria-label="They hear"
+              aria-label={t("pairBar.theyHear")}
               disabled={disabled}
               value={direction.target}
               onChange={(e) => handleTargetChange(e.target.value as LangCode)}
@@ -233,7 +238,7 @@ export const LanguagePairBar = memo(function LanguagePairBar({
             >
               {ALL_LANGUAGES.map((code) => (
                 <option key={code} value={code}>
-                  {formatPickerOption(code)}
+                  {formatPickerOption(code, tLang(code))}
                 </option>
               ))}
             </select>

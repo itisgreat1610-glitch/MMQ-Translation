@@ -278,14 +278,23 @@ test("Broadcast rooms align pairId for vi/en/zh hosts, support 4 languages, enfo
   assert.equal(listenerInvalidEntry?.role, "listener");
   assert.equal(listenerInvalidEntry?.language, "km");
 
-  // Listener cannot claim floor or broadcast text
+  // Listener cannot claim floor or broadcast text (both English message and stable code returned)
   listenerZhWs.send(JSON.stringify({ type: "floor:claim" }));
   const floorErr = await nextWsMessage(listenerZhWs, (m) => m.type === "room:error");
   assert.match(String(floorErr.message ?? ""), /Only the main speaker/i);
+  assert.equal(floorErr.code, "ROOM_ONLY_SPEAKER_CAN_BROADCAST");
 
   listenerZhWs.send(JSON.stringify({ type: "room:speak_text", text: "Hello" }));
   const speakErr = await nextWsMessage(listenerZhWs, (m) => m.type === "room:error");
   assert.match(String(speakErr.message ?? ""), /Listeners cannot broadcast/i);
+  assert.equal(speakErr.code, "ROOM_LISTENER_CANNOT_SPEAK");
+
+  // Missing room lookup returns stable ROOM_NOT_FOUND code alongside English error
+  const missingRoomRes = await fetch(`${baseUrl}/api/rooms/ZZ-9999`);
+  assert.equal(missingRoomRes.status, 404);
+  const missingRoomJson = (await missingRoomRes.json()) as { error?: string; code?: string };
+  assert.equal(missingRoomJson.code, "ROOM_NOT_FOUND");
+  assert.match(String(missingRoomJson.error ?? ""), /not found/i);
 
   // Ping / pong heartbeat works
   hostWs.send(JSON.stringify({ type: "ping" }));

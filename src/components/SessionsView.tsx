@@ -1,12 +1,13 @@
 import { useMemo, useState } from "react";
 import { Download, Search, Trash2 } from "lucide-react";
-import { LANGUAGE_PAIRS, LANGUAGES, type PairId } from "../utils/languagePairs";
+import { LANGUAGE_PAIRS, type PairId } from "../utils/languagePairs";
 import {
   exportSessionToSrt,
   exportSessionToTxt,
   formatClock,
   type TranslationSession,
 } from "../utils/transcriptExport";
+import { useI18n } from "../i18n/context";
 
 interface SessionsViewProps {
   sessions: TranslationSession[];
@@ -31,6 +32,7 @@ export function SessionsView({
   onDeleteSession,
   onStartNewLive,
 }: SessionsViewProps) {
+  const { t, tLang, localeTag } = useI18n();
   const [searchQuery, setSearchQuery] = useState("");
   const [pairFilter, setPairFilter] = useState<"all" | PairId>("all");
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -60,20 +62,20 @@ export function SessionsView({
       <div className="surface-card flex flex-col gap-4 rounded-3xl px-6 py-4 xl:flex-row xl:items-center xl:justify-between">
         <div
           role="group"
-          aria-label="Filter sessions by language pair"
+          aria-label={t("saved.filterAria")}
           className="flex max-w-full flex-wrap items-center gap-1.5 rounded-2xl bg-[#F6F3EC] p-1"
         >
           <button
             type="button"
             aria-pressed={pairFilter === "all"}
             onClick={() => setPairFilter("all")}
-            className={`min-h-[44px] rounded-xl px-4 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
+            className={`min-h-[44px] max-w-full rounded-xl px-4 py-1.5 text-sm font-semibold transition-colors ${
               pairFilter === "all"
                 ? "bg-white text-[#181613] shadow-xs"
                 : "text-[#524E46] hover:text-[#181613]"
             }`}
           >
-            All Notes
+            {t("saved.allNotes")}
           </button>
           {LANGUAGE_PAIRS.map((p) => (
             <button
@@ -81,13 +83,13 @@ export function SessionsView({
               type="button"
               aria-pressed={pairFilter === p.id}
               onClick={() => setPairFilter(p.id)}
-              className={`min-h-[44px] rounded-xl px-3.5 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
+              className={`min-h-[44px] max-w-full rounded-xl px-3.5 py-1.5 text-sm font-semibold transition-colors ${
                 pairFilter === p.id
                   ? "bg-white text-[#181613] shadow-xs"
                   : "text-[#524E46] hover:text-[#181613]"
               }`}
             >
-              {p.label}
+              {tLang(p.langA)} ↔ {tLang(p.langB)}
             </button>
           ))}
         </div>
@@ -99,10 +101,10 @@ export function SessionsView({
           />
           <input
             type="search"
-            aria-label="Search saved notes"
+            aria-label={t("saved.searchAria")}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search saved notes..."
+            placeholder={t("saved.searchPlaceholder")}
             className="min-h-[46px] w-full rounded-2xl border border-[#181613]/15 bg-[#FAF8F4] py-2 pr-4 pl-10 text-base text-[#181613] placeholder:text-[#6E685E] focus:border-[#0D5C4B] focus:bg-white focus:outline-none"
           />
         </div>
@@ -111,17 +113,17 @@ export function SessionsView({
       {filtered.length === 0 ? (
         <div className="surface-card flex flex-col items-center justify-center rounded-3xl px-6 py-16 text-center">
           <p className="font-editorial text-2xl text-[#181613]">
-            No matching saved notes
+            {t("saved.emptyTitle")}
           </p>
           <p className="mt-2 max-w-md text-base text-[#524E46]">
-            Save a voice conversation or text translation to read and download it anytime here.
+            {t("saved.emptyBody")}
           </p>
           <button
             type="button"
             onClick={onStartNewLive}
             className="mt-6 min-h-[52px] rounded-2xl bg-[#0D5C4B] px-6 py-3 text-base font-semibold text-white transition-colors hover:bg-[#094538]"
           >
-            Open Speak &amp; Listen
+            {t("saved.openSpeakBtn")}
           </button>
         </div>
       ) : (
@@ -130,7 +132,7 @@ export function SessionsView({
           <div className="surface-card h-fit min-w-0 rounded-3xl overflow-hidden lg:col-span-5">
             <div className="border-b border-[#181613]/[0.07] px-6 py-4">
               <h2 className="text-base font-bold text-[#181613]">
-                Saved Conversations ({filtered.length})
+                {t("saved.listTitle", { count: filtered.length })}
               </h2>
             </div>
             <ul className="divide-y divide-[#181613]/[0.06]">
@@ -152,18 +154,18 @@ export function SessionsView({
                       </p>
                       <div className="mt-1.5 flex flex-wrap items-center gap-2 text-sm text-[#524E46]">
                         <span>
-                          {LANGUAGES[session.sourceLang].name} →{" "}
-                          {LANGUAGES[session.targetLang].name}
+                          {tLang(session.sourceLang)} →{" "}
+                          {tLang(session.targetLang)}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
                           {session.mode === "live"
                             ? formatClock(session.durationSeconds)
-                            : "Text"}
+                            : t("saved.modeText")}
                         </span>
                         {session.isSample && (
                           <span className="rounded-full bg-[#F6F3EC] px-2.5 py-0.5 text-xs font-medium text-[#635D54]">
-                            Example
+                            {t("saved.exampleBadge")}
                           </span>
                         )}
                       </div>
@@ -183,17 +185,17 @@ export function SessionsView({
                     {activeSession.title}
                   </h3>
                   <p className="mt-1.5 text-sm text-[#524E46]">
-                    {LANGUAGES[activeSession.sourceLang].name} →{" "}
-                    {LANGUAGES[activeSession.targetLang].name} ·{" "}
+                    {tLang(activeSession.sourceLang)} →{" "}
+                    {tLang(activeSession.targetLang)} ·{" "}
                     {new Date(activeSession.createdAt).toLocaleDateString(
-                      undefined,
+                      localeTag,
                       { year: "numeric", month: "short", day: "numeric" }
                     )}{" "}
                     ·{" "}
                     <span className="font-mono tabular-nums">
                       {activeSession.mode === "live"
                         ? formatClock(activeSession.durationSeconds)
-                        : "Text note"}
+                        : t("saved.modeTextNote")}
                     </span>
                   </p>
                 </div>
@@ -208,9 +210,9 @@ export function SessionsView({
                         "text/plain;charset=utf-8"
                       )
                     }
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap hover:bg-[#F6F3EC]"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-semibold text-[#181613] hover:bg-[#F6F3EC]"
                   >
-                    <Download className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+                    <Download className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
                     TXT
                   </button>
                   <button
@@ -222,9 +224,9 @@ export function SessionsView({
                         "application/x-subrip;charset=utf-8"
                       )
                     }
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap hover:bg-[#F6F3EC]"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-semibold text-[#181613] hover:bg-[#F6F3EC]"
                   >
-                    <Download className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+                    <Download className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
                     SRT
                   </button>
                   <button
@@ -236,19 +238,19 @@ export function SessionsView({
                         "application/json;charset=utf-8"
                       )
                     }
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-semibold text-[#181613] whitespace-nowrap hover:bg-[#F6F3EC]"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#181613]/12 bg-white px-3.5 py-2 text-sm font-semibold text-[#181613] hover:bg-[#F6F3EC]"
                   >
-                    <Download className="h-4 w-4 text-[#0D5C4B]" aria-hidden="true" />
+                    <Download className="h-4 w-4 shrink-0 text-[#0D5C4B]" aria-hidden="true" />
                     JSON
                   </button>
                   <button
                     type="button"
-                    aria-label={`Delete '${activeSession.title}'`}
+                    aria-label={t("saved.deleteAria", { title: activeSession.title })}
                     onClick={() => onDeleteSession(activeSession.id)}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-red-200 bg-red-50/60 px-3.5 py-2 text-sm font-semibold text-[#C92A2A] whitespace-nowrap hover:bg-red-100/70"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-red-200 bg-red-50/60 px-3.5 py-2 text-sm font-semibold text-[#C92A2A] hover:bg-red-100/70"
                   >
-                    <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    Delete
+                    <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{t("saved.delete")}</span>
                   </button>
                 </div>
               </div>
@@ -262,8 +264,8 @@ export function SessionsView({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>
-                        {LANGUAGES[seg.sourceLang].name} →{" "}
-                        {LANGUAGES[seg.targetLang].name}
+                        {tLang(seg.sourceLang)} →{" "}
+                        {tLang(seg.targetLang)}
                       </span>
                     </div>
                     <p className="break-words text-lg leading-relaxed text-[#3A3731]">
@@ -274,7 +276,7 @@ export function SessionsView({
                     </p>
                     {seg.phoneticGuide && (
                       <p className="text-sm text-[#524E46]">
-                        Pronunciation: {seg.phoneticGuide}
+                        {t("saved.pronunciationPrefix")} {seg.phoneticGuide}
                       </p>
                     )}
                   </div>

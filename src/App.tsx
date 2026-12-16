@@ -38,6 +38,10 @@ import {
 } from "./utils/transcriptExport";
 import { normalizeRoomCode } from "./utils/roomProtocol";
 import { hasMicCheckQueryParam } from "./utils/micCheck";
+import { useI18n } from "./i18n/context";
+import type { MessageKey } from "./i18n";
+import { LanguageFirstVisitPicker } from "./components/LanguageFirstVisitPicker";
+import { UiLanguageSwitcher } from "./components/UiLanguageSwitcher";
 import { LiveInterpreterView } from "./components/LiveInterpreterView";
 import { LanguageField } from "./components/LanguageField";
 import {
@@ -112,14 +116,14 @@ function ensureChineseFontLoaded(): void {
 
 const PRIMARY_NAV: {
   id: ActiveTab;
-  label: string;
-  mobileLabel: string;
+  labelKey: MessageKey;
+  mobileLabelKey: MessageKey;
   icon: typeof SpeakWavesSymbol;
 }[] = [
-  { id: "live", label: "Speak & Listen", mobileLabel: "Speak", icon: SpeakWavesSymbol },
-  { id: "rooms", label: "Group Room", mobileLabel: "Room", icon: GroupListenSymbol },
-  { id: "text", label: "Write & Read", mobileLabel: "Write", icon: WriteReadSymbol },
-  { id: "sessions", label: "Saved Notes", mobileLabel: "Saved", icon: SavedNotebookSymbol },
+  { id: "live", labelKey: "app.nav.speak", mobileLabelKey: "app.nav.speakShort", icon: SpeakWavesSymbol },
+  { id: "rooms", labelKey: "app.nav.room", mobileLabelKey: "app.nav.roomShort", icon: GroupListenSymbol },
+  { id: "text", labelKey: "app.nav.write", mobileLabelKey: "app.nav.writeShort", icon: WriteReadSymbol },
+  { id: "sessions", labelKey: "app.nav.saved", mobileLabelKey: "app.nav.savedShort", icon: SavedNotebookSymbol },
 ];
 
 function prefetchTab(tab: ActiveTab): void {
@@ -148,10 +152,11 @@ function prefetchTab(tab: ActiveTab): void {
 }
 
 function TabLoadingFallback() {
+  const { t } = useI18n();
   return (
     <div
       role="status"
-      aria-label="Loading view"
+      aria-label={t("app.loadingView")}
       className="surface-card min-h-[320px] rounded-[28px] p-6 sm:p-8"
     >
       <div className="space-y-4">
@@ -207,6 +212,7 @@ function getInitialMicCheckFromUrl(): boolean {
 }
 
 export default function App() {
+  const { uiLang, needsFirstVisitPicker, setUiLang, t } = useI18n();
   const initialRoomCode = useMemo(() => getInitialRoomCodeFromUrl(), []);
   const initialMicCheck = useMemo(() => getInitialMicCheckFromUrl(), []);
   const [activeTab, setActiveTab] = useState<ActiveTab>(
@@ -306,6 +312,8 @@ export default function App() {
 
   useEffect(() => {
     if (
+      uiLang === "zh" ||
+      needsFirstVisitPicker ||
       direction.source === "zh" ||
       direction.target === "zh" ||
       activeTab === "rooms" ||
@@ -315,7 +323,7 @@ export default function App() {
     ) {
       ensureChineseFontLoaded();
     }
-  }, [direction.source, direction.target, activeTab]);
+  }, [uiLang, needsFirstVisitPicker, direction.source, direction.target, activeTab]);
 
   useEffect(() => {
     if (!didMountRef.current) {
@@ -326,9 +334,7 @@ export default function App() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions));
       setStorageWarning(null);
     } catch {
-      setStorageWarning(
-        "Browser storage is full — recent notes are kept for this session only. Export or delete older notes to free space."
-      );
+      setStorageWarning("storage_full");
     }
   }, [sessions]);
 
@@ -441,10 +447,15 @@ export default function App() {
           <LanguageField />
           <div aria-hidden="true" className="page-grain" />
 
-          {!authReady ? (
+          {needsFirstVisitPicker ? (
+            <LanguageFirstVisitPicker
+              suggestedLang={uiLang}
+              onSelect={setUiLang}
+            />
+          ) : !authReady ? (
             <div className="relative z-10 flex min-h-dvh items-center justify-center px-4">
               <div className="surface-card rounded-full px-5 py-3 text-sm font-medium text-[#524E46]">
-                Loading MMQTranslator...
+                {t("app.loading")}
               </div>
             </div>
           ) : authEnabled && !authUser ? (
@@ -453,29 +464,29 @@ export default function App() {
             <>
           {/* Floating Liquid-Glass Navigation Bar */}
           <header className="pwa-header sticky top-0 z-30">
-            <div className="liquid-glass mx-auto flex max-w-6xl items-center justify-between gap-3 rounded-full px-3 py-2 sm:px-5">
+            <div className="liquid-glass mx-auto flex max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full px-3 py-2 sm:px-5">
               {/* Brand */}
               <button
                 type="button"
                 onClick={() => setActiveTab("live")}
-                className="flex items-center gap-2.5 rounded-full py-1 pl-1 pr-2 text-left transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                className="flex min-w-0 items-center gap-2 sm:gap-2.5 rounded-full py-1 pl-1 pr-2 text-left transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
               >
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0D5C4B] text-white shadow-xs">
                   <Languages className="h-4 w-4" aria-hidden="true" />
                 </span>
-                <span className="flex flex-col leading-none">
-                  <span className="font-display text-base font-bold tracking-tight text-[#181613]">
+                <span className="flex min-w-0 flex-col leading-none">
+                  <span className="truncate font-display text-sm sm:text-base font-bold tracking-tight text-[#181613]">
                     MMQTranslator
                   </span>
                   <span className="mt-0.5 text-[11px] font-medium text-[#635D54] hidden xl:inline">
-                    Direct Voice Interpreter
+                    {t("app.tagline")}
                   </span>
                 </span>
               </button>
 
               {/* Desktop Pill Nav */}
               <nav
-                aria-label="Primary navigation"
+                aria-label={t("app.primaryNavAria")}
                 className="hidden items-center gap-1 xl:flex"
               >
                 {PRIMARY_NAV.map((item) => {
@@ -489,7 +500,7 @@ export default function App() {
                       onClick={() => setActiveTab(item.id)}
                       onMouseEnter={() => prefetchTab(item.id)}
                       onFocus={() => prefetchTab(item.id)}
-                      className={`relative flex min-h-[42px] items-center gap-2 rounded-full px-4 py-2 text-sm font-semibold whitespace-nowrap transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+                      className={`relative flex min-h-[42px] items-center gap-2 rounded-full px-3.5 py-2 text-sm font-semibold transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
                         isActive
                           ? "bg-[#0D5C4B] text-white shadow-xs"
                           : "text-[#4A463F] hover:text-[#181613]"
@@ -499,7 +510,9 @@ export default function App() {
                         className="relative z-10 h-4 w-4 shrink-0"
                         aria-hidden="true"
                       />
-                      <span className="relative z-10">{item.label}</span>
+                      <span className="relative z-10 leading-[1.4]">
+                        {t(item.labelKey)}
+                      </span>
                       {item.id === "sessions" && sessions.length > 0 && (
                         <span
                           className={`relative z-10 rounded-full px-2 py-0.5 font-mono text-xs tabular-nums ${
@@ -516,8 +529,10 @@ export default function App() {
                 })}
               </nav>
 
-              {/* Secondary Controls: Admin, Hosting & Cost, Sign Out */}
+              {/* Secondary Controls: Globe Language Switcher, Admin, Hosting & Cost, Sign Out */}
               <div className="flex items-center gap-1.5 shrink-0">
+                <UiLanguageSwitcher align="right" />
+
                 {authUser?.role === "admin" && (
                   <button
                     type="button"
@@ -533,7 +548,7 @@ export default function App() {
                     }`}
                   >
                     <Shield className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="hidden min-[400px]:inline">Admin</span>
+                    <span className="hidden min-[440px]:inline">Admin</span>
                   </button>
                 )}
 
@@ -559,13 +574,13 @@ export default function App() {
                 {authEnabled && authUser && (
                   <button
                     type="button"
-                    aria-label="Sign out"
-                    title={`Sign out (${authUser.email})`}
+                    aria-label={t("app.signOut")}
+                    title={t("app.signOutWithEmail", { email: authUser.email })}
                     onClick={() => void handleSignOut()}
                     className="flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border border-[#181613]/10 bg-white/80 px-3 py-1.5 text-xs font-semibold text-[#524E46] hover:bg-white hover:text-[#181613] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
                   >
                     <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="hidden md:inline">Sign Out</span>
+                    <span className="hidden md:inline">{t("app.signOut")}</span>
                   </button>
                 )}
               </div>
@@ -584,13 +599,17 @@ export default function App() {
                   <span>
                     {authUser?.role === "admin" ? (
                       <>
-                        <strong className="font-semibold">Translation is paused for users.</strong>{" "}
-                        You can still test as Admin or resume access anytime.
+                        <strong className="font-semibold">
+                          {t("app.banner.pausedAdminTitle")}
+                        </strong>{" "}
+                        {t("app.banner.pausedAdminBody")}
                       </>
                     ) : (
                       <>
-                        <strong className="font-semibold">Translation paused:</strong>{" "}
-                        The administrator has temporarily paused translation.
+                        <strong className="font-semibold">
+                          {t("app.banner.pausedUserTitle")}
+                        </strong>{" "}
+                        {t("app.banner.pausedUserBody")}
                       </>
                     )}
                   </span>
@@ -601,7 +620,7 @@ export default function App() {
                     onClick={() => setActiveTab("admin")}
                     className="rounded-xl bg-[#0D5C4B] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0A4A3C]"
                   >
-                    Open Admin
+                    {t("app.banner.openAdmin")}
                   </button>
                 )}
               </div>
@@ -617,36 +636,39 @@ export default function App() {
                   <span>
                     {authUser?.role === "admin" ? (
                       <>
-                        <strong className="font-semibold">Gemini API key needed:</strong>{" "}
-                        Paste your Gemini API key in the{" "}
+                        <strong className="font-semibold">
+                          {t("app.banner.keyNeededAdminTitle")}
+                        </strong>{" "}
+                        {t("app.banner.keyNeededAdminBefore")}{" "}
                         <button
                           type="button"
                           onClick={() => setActiveTab("admin")}
                           className="font-semibold underline underline-offset-2 hover:text-[#0D5C4B]"
                         >
-                          Admin Panel
+                          {t("app.banner.keyNeededAdminLink")}
                         </button>{" "}
-                        to enable live translation.
+                        {t("app.banner.keyNeededAdminAfter")}
                       </>
                     ) : authEnabled ? (
                       <>
-                        <strong className="font-semibold">Setup in progress:</strong>{" "}
-                        The administrator has not configured the Gemini API key yet. Please check back shortly.
+                        <strong className="font-semibold">
+                          {t("app.banner.setupInProgressTitle")}
+                        </strong>{" "}
+                        {t("app.banner.setupInProgressBody")}
                       </>
                     ) : (
                       <>
-                        <strong className="font-semibold">Preview mode:</strong> The web app is running without a Gemini API key yet. Add{" "}
-                        <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs">
-                          GEMINI_API_KEY
-                        </code>{" "}
-                        in your host Environment settings when you are ready to translate.
+                        <strong className="font-semibold">
+                          {t("app.banner.previewModeTitle")}
+                        </strong>{" "}
+                        {t("app.banner.previewModeBody")}
                       </>
                     )}
                   </span>
                 </div>
                 <button
                   type="button"
-                  aria-label="Dismiss notice"
+                  aria-label={t("app.banner.dismissNotice")}
                   onClick={() => setBannerDismissed(true)}
                   className="rounded-lg p-1 text-amber-900/70 hover:bg-amber-100 hover:text-amber-950"
                 >
@@ -662,11 +684,11 @@ export default function App() {
               >
                 <div className="flex items-start gap-2.5">
                   <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
-                  <span>{storageWarning}</span>
+                  <span>{t("app.banner.storageFull")}</span>
                 </div>
                 <button
                   type="button"
-                  aria-label="Dismiss storage notice"
+                  aria-label={t("app.banner.dismissStorageNotice")}
                   onClick={() => setStorageWarning(null)}
                   className="rounded-lg p-1 text-amber-900/70 hover:bg-amber-100 hover:text-amber-950"
                 >
@@ -746,7 +768,7 @@ export default function App() {
 
           {/* Mobile & Tablet Bottom Thumb Dock (Elder-friendly large touch targets) */}
           <nav
-            aria-label="Mobile navigation"
+            aria-label={t("app.mobileNavAria")}
             className="pwa-dock fixed z-40 xl:hidden"
           >
             <div className="liquid-glass-dock mx-auto grid max-w-lg grid-cols-4 gap-1 rounded-2xl p-1.5">
@@ -757,18 +779,21 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
+                    data-nav-tab={item.id}
                     aria-current={isActive ? "page" : undefined}
                     onClick={() => setActiveTab(item.id)}
                     onMouseEnter={() => prefetchTab(item.id)}
                     onFocus={() => prefetchTab(item.id)}
-                    className={`flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-semibold transition-colors ${
+                    className={`flex min-h-[54px] flex-col items-center justify-center gap-1 rounded-xl px-1.5 py-1.5 text-xs font-semibold leading-[1.35] text-center transition-colors ${
                       isActive
                         ? "bg-[#0D5C4B] text-white shadow-xs"
                         : "text-[#4A463F] hover:bg-[#EFECE4]/70"
                     }`}
                   >
                     <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
-                    <span>{item.mobileLabel}</span>
+                    <span className="max-w-full break-words">
+                      {t(item.mobileLabelKey)}
+                    </span>
                   </button>
                 );
               })}

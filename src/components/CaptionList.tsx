@@ -3,13 +3,13 @@ import { ArrowDown, ArrowRight } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import * as m from "motion/react-m";
 import {
-  LANGUAGES,
   type TranslationDirection,
 } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
 import { EXAMPLE_PHRASES } from "../utils/examplePhrases";
 import { formatClock, type TranscriptSegment } from "../utils/transcriptExport";
 import { useAutoScroll } from "../utils/autoScroll";
+import { useI18n } from "../i18n/context";
 import { GlyphDecode } from "./GlyphDecode";
 import { TranslatedText } from "./TranslatedText";
 import {
@@ -68,6 +68,7 @@ const SegmentBlock = memo(function SegmentBlock({
   onReplay: (segment: TranscriptSegment) => void;
 }) {
   const reduce = useReducedMotion();
+  const { t, tLang } = useI18n();
   const animate = isNew && !reduce;
   return (
     <m.article
@@ -84,7 +85,7 @@ const SegmentBlock = memo(function SegmentBlock({
           className="h-3.5 w-3.5"
         />
         <MicroLabel ink={LANGUAGE_THEME[segment.sourceLang].ink}>
-          {formatClock(segment.offsetSeconds)} · {LANGUAGES[segment.sourceLang].name}
+          {formatClock(segment.offsetSeconds)} · {tLang(segment.sourceLang)}
         </MicroLabel>
       </div>
       <p
@@ -103,27 +104,27 @@ const SegmentBlock = memo(function SegmentBlock({
             <LanguageFlagSymbol lang={segment.targetLang} className="h-4 w-4" />
             <ListeningEarSymbol className="h-3.5 w-3.5" />
             <MicroLabel ink={LANGUAGE_THEME[segment.targetLang].ink}>
-              {LANGUAGES[segment.targetLang].name}
+              {tLang(segment.targetLang)}
             </MicroLabel>
           </div>
           <button
             type="button"
             disabled={isPlaying}
             onClick={() => onReplay(segment)}
-            className="inline-flex min-h-[46px] items-center gap-2 rounded-full border border-[#0D5C4B]/20 bg-white px-4 py-1.5 text-sm font-semibold text-[#0D5C4B] whitespace-nowrap shrink-0 transition-colors hover:bg-[#E8F3EF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
+            className="inline-flex min-h-[46px] max-w-full items-center gap-2 rounded-full border border-[#0D5C4B]/20 bg-white px-4 py-1.5 text-sm font-semibold text-[#0D5C4B] shrink-0 transition-colors hover:bg-[#E8F3EF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
           >
             {isPlaying ? (
               <>
                 <span
                   aria-hidden="true"
-                  className="inline-block h-2.5 w-2.5 rounded-full bg-[#0D5C4B]"
+                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-full bg-[#0D5C4B]"
                 />
-                <span>Playing</span>
+                <span>{t("live.captions.playing")}</span>
               </>
             ) : (
               <>
-                <ReplayVoiceSymbol className="h-4 w-4" />
-                <span>Hear Again</span>
+                <ReplayVoiceSymbol className="h-4 w-4 shrink-0" />
+                <span>{t("live.captions.hearAgain")}</span>
               </>
             )}
           </button>
@@ -154,12 +155,13 @@ function DraftBlock({
   input: string;
   output: string;
 }) {
+  const { t, tLang } = useI18n();
   const sourceTheme = LANGUAGE_THEME[direction.source];
   const targetTheme = LANGUAGE_THEME[direction.target];
   return (
     <article className="px-6 py-7 sm:px-10" data-testid="caption-draft">
       <MicroLabel ink={sourceTheme.ink}>
-        Listening… · {LANGUAGES[direction.source].name}
+        {t("live.captions.listeningPrefix")} · {tLang(direction.source)}
       </MicroLabel>
       <p
         className="mt-1.5 break-words text-lg leading-[1.55] text-[#181613]/65"
@@ -172,7 +174,7 @@ function DraftBlock({
         style={{ backgroundColor: PANEL_TINT }}
       >
         <MicroLabel ink={targetTheme.ink}>
-          {LANGUAGES[direction.target].name}
+          {tLang(direction.target)}
         </MicroLabel>
         <p
           className="mt-2 break-words text-2xl font-semibold leading-[1.5] text-[#181613] sm:text-[28px]"
@@ -196,20 +198,20 @@ function EmptyState({
   direction: TranslationDirection;
   onOpenDirectText: () => void;
 }) {
-  const sourceMeta = LANGUAGES[direction.source];
-  const targetMeta = LANGUAGES[direction.target];
+  const { t, tLang } = useI18n();
+  const sourceName = tLang(direction.source);
+  const targetName = tLang(direction.target);
 
   if (isRunning) {
     return (
       <div className="mx-auto max-w-xl px-6 py-14 text-center sm:px-10">
         <p className="font-editorial text-2xl text-[#181613] sm:text-3xl">
           {isMicPaused
-            ? "Microphone is paused — tap Resume Mic to continue"
-            : `Listening in ${sourceMeta.name}...`}
+            ? t("live.captions.emptyPaused")
+            : t("live.captions.emptyListening", { lang: sourceName })}
         </p>
         <p className="mt-2.5 text-base leading-relaxed text-[#181613]/65">
-          Speak clearly and pause for one second when you finish a sentence. Your{" "}
-          {targetMeta.name} translation will appear here in large print.
+          {t("live.captions.emptyHint", { lang: targetName })}
         </p>
       </div>
     );
@@ -219,7 +221,7 @@ function EmptyState({
     <div className="mx-auto max-w-2xl px-6 py-12 sm:px-10 sm:py-14">
       {/* Ghost conversation: a quiet, accessible example of what will appear here. */}
       <div aria-hidden="true" className="select-none opacity-65">
-        <MicroLabel ink="#181613">Example</MicroLabel>
+        <MicroLabel ink="#181613">{t("live.captions.exampleLabel")}</MicroLabel>
         <p
           className="mt-2 text-lg leading-[1.55] text-[#181613]"
           lang={direction.source}
@@ -253,7 +255,7 @@ function EmptyState({
               1
             </p>
             <p className="text-sm font-semibold text-[#181613]">
-              Pick Languages
+              {t("live.captions.step1")}
             </p>
           </div>
         </div>
@@ -272,7 +274,7 @@ function EmptyState({
               2
             </p>
             <p className="text-sm font-semibold text-[#181613]">
-              Tap Green &amp; Speak
+              {t("live.captions.step2")}
             </p>
           </div>
         </div>
@@ -291,7 +293,7 @@ function EmptyState({
               3
             </p>
             <p className="text-sm font-semibold text-[#181613]">
-              Read &amp; Hear Aloud
+              {t("live.captions.step3")}
             </p>
           </div>
         </div>
@@ -301,10 +303,10 @@ function EmptyState({
         <button
           type="button"
           onClick={onOpenDirectText}
-          className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-5 py-2.5 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+          className="inline-flex min-h-[48px] max-w-full items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-5 py-2.5 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
         >
-          <WriteReadSymbol className="h-4 w-4 text-[#0D5C4B]" />
-          <span>Or type text instead</span>
+          <WriteReadSymbol className="h-4 w-4 shrink-0 text-[#0D5C4B]" />
+          <span>{t("live.captions.typeInstead")}</span>
         </button>
       </div>
     </div>
@@ -323,6 +325,7 @@ export function CaptionList({
   onReplay,
   onOpenDirectText,
 }: CaptionListProps) {
+  const { t } = useI18n();
   // Segments present on first render do not replay their entrance animation.
   const initialIds = useRef<Set<string>>(new Set(segments.map((s) => s.id)));
   const hasDraft = Boolean(liveInputDraft || liveOutputDraft);
@@ -393,7 +396,11 @@ export function CaptionList({
             className="pointer-events-auto inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#0D5C4B] px-4 py-2 text-sm font-semibold text-white shadow-md transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
           >
             <ArrowDown className="h-4 w-4" aria-hidden="true" />
-            <span>{hasUnseenUpdate ? "New Translation · Jump to Live" : "Jump to Live"}</span>
+            <span>
+              {hasUnseenUpdate
+                ? t("live.captions.newJumpToLive")
+                : t("live.captions.jumpToLive")}
+            </span>
           </button>
         </div>
       )}
