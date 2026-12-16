@@ -217,6 +217,7 @@ export interface MicCheckAudioContextResult {
   stateAfterGetUserMedia: string | null;
   stateAfterResume: string | null;
   sampleRate: number | null;
+  processorMode?: string | null;
   stateTransitions: string[];
   resumeError: string | null;
 }
@@ -419,6 +420,7 @@ export function formatMicCheckReport(data: MicCheckReportData): string {
     `State after getUserMedia: ${fmtOpt(data.audioContext.stateAfterGetUserMedia)}`,
     `State after resume(): ${fmtOpt(data.audioContext.stateAfterResume)}`,
     `Sample Rate: ${data.audioContext.sampleRate !== null ? `${data.audioContext.sampleRate} Hz` : "n/a"}`,
+    `Capture Processor: ${fmtOpt(data.audioContext.processorMode)}`,
     `State changes during check: ${
       data.audioContext.stateTransitions.length > 0
         ? data.audioContext.stateTransitions.join(" -> ")

@@ -1,5 +1,9 @@
 import { subscribePlayback, trackAudioPlayback } from "./playbackProgress";
 
+export const PLAYBACK_SAFETY_MARGIN_MS = 2000;
+const DEFAULT_FALLBACK_DURATION_SEC = 2;
+const DEFAULT_INTERRUPT_GRACE_MS = 300;
+
 export interface ActiveAudioPlayback {
   finished: Promise<void>;
   cancel: () => void;
@@ -13,11 +17,62 @@ export interface PlayBase64AudioOptions {
   onProgress?: (progress: number) => void;
   onError?: (reason: string) => void;
   tailMs?: number;
+  /** Safety margin added to expected duration before forcing settlement (default 2000ms). */
+  safetyMarginMs?: number;
+  /** Grace window before settling when AudioContext enters suspended/interrupted (default 300ms). */
+  interruptGraceMs?: number;
 }
 
 export function clampPlaybackRate(rate: number | undefined): number {
   if (typeof rate !== "number" || !Number.isFinite(rate)) return 1;
   return Math.min(1.5, Math.max(0.75, Math.round(rate * 100) / 100));
+}
+
+/**
+ * Computes the maximum time to wait before settling playback when no end event
+ * arrives: expected playback duration + 2 seconds (configurable for tests).
+ */
+export function computePlaybackSafetyTimeoutMs(
+  expectedDurationSec: number,
+  safetyMarginMs = PLAYBACK_SAFETY_MARGIN_MS
+): number {
+  const safeMargin =
+    typeof safetyMarginMs === "number" && Number.isFinite(safetyMarginMs) && safetyMarginMs >= 0
+      ? safetyMarginMs
+      : PLAYBACK_SAFETY_MARGIN_MS;
+  const durationMs =
+    typeof expectedDurationSec === "number" &&
+    Number.isFinite(expectedDurationSec) &&
+    expectedDurationSec > 0
+      ? Math.ceil(expectedDurationSec * 1000)
+      : DEFAULT_FALLBACK_DURATION_SEC * 1000;
+  return durationMs + safeMargin;
+}
+
+/**
+ * Estimates audio duration in seconds from a RIFF WAV header or raw PCM16 byte length.
+ */
+export function estimateAudioDurationSec(
+  bytes: Uint8Array,
+  mimeType?: string
+): number | null {
+  if (bytes.byteLength === 0) return null;
+  if (hasRiffHeader(bytes) && bytes.byteLength >= 44) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, 44);
+    const byteRate = view.getUint32(28, true);
+    if (byteRate > 0) {
+      const dataBytes = Math.max(0, bytes.byteLength - 44);
+      const sec = dataBytes / byteRate;
+      return Number.isFinite(sec) && sec > 0 ? sec : null;
+    }
+  }
+  if (/audio\/(l16|pcm)\b/i.test(mimeType ?? "")) {
+    const sampleRate = parsePcmSampleRate(mimeType, 24_000);
+    const samples = Math.floor(bytes.byteLength / 2);
+    const sec = samples / sampleRate;
+    return Number.isFinite(sec) && sec > 0 ? sec : null;
+  }
+  return null;
 }
 
 function parsePcmSampleRate(mimeType: string | undefined, fallback = 24_000): number {
@@ -148,6 +203,8 @@ export function playBase64Audio(
   let rafId: number | null = null;
   let tailTimer: ReturnType<typeof setTimeout> | null = null;
   let resumeTimer: ReturnType<typeof setTimeout> | null = null;
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+  let interruptGraceTimer: ReturnType<typeof setTimeout> | null = null;
   let stopTracking: (() => void) | null = null;
   let stopProgressSub: (() => void) | null = null;
   let removeStateChange: (() => void) | null = null;
@@ -175,6 +232,32 @@ export function playBase64Audio(
     }
   };
 
+  const clearSafetyTimer = () => {
+    if (safetyTimer !== null) {
+      clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
+  };
+
+  const clearInterruptGraceTimer = () => {
+    if (interruptGraceTimer !== null) {
+      clearTimeout(interruptGraceTimer);
+      interruptGraceTimer = null;
+    }
+  };
+
+  const armSafetyTimer = (expectedDurationSec: number) => {
+    clearSafetyTimer();
+    const timeoutMs = computePlaybackSafetyTimeoutMs(
+      expectedDurationSec,
+      options.safetyMarginMs
+    );
+    safetyTimer = setTimeout(() => {
+      safetyTimer = null;
+      settle();
+    }, timeoutMs);
+  };
+
   const revokeBlobUrl = () => {
     if (blobUrl) {
       try {
@@ -189,6 +272,8 @@ export function playBase64Audio(
   const cleanupPlaybackResources = () => {
     clearRaf();
     clearResumeTimer();
+    clearSafetyTimer();
+    clearInterruptGraceTimer();
 
     if (removeStateChange) {
       removeStateChange();
@@ -229,6 +314,7 @@ export function playBase64Audio(
       audio.onended = null;
       audio.onerror = null;
       audio.onpause = null;
+      audio.onloadedmetadata = null;
       try {
         audio.pause();
       } catch {
@@ -349,9 +435,44 @@ export function playBase64Audio(
           source.connect(ctx.destination);
           activeSource = source;
 
+          const interruptGraceMs =
+            typeof options.interruptGraceMs === "number" &&
+            Number.isFinite(options.interruptGraceMs) &&
+            options.interruptGraceMs >= 0
+              ? options.interruptGraceMs
+              : DEFAULT_INTERRUPT_GRACE_MS;
+
           const onContextStateChange = () => {
-            if (ctx.state === "closed") {
+            if (cancelled || settled || playbackEnded) return;
+            const state = String(ctx.state);
+            if (state === "closed") {
               settle();
+              return;
+            }
+            if (state === "running") {
+              clearInterruptGraceTimer();
+              return;
+            }
+            if (state === "suspended" || state === "interrupted") {
+              if (state === "suspended") {
+                try {
+                  void ctx.resume().catch(() => {});
+                } catch {
+                  // Ignore resume error; grace timer will settle cleanly
+                }
+              }
+              if (interruptGraceTimer === null) {
+                interruptGraceTimer = setTimeout(() => {
+                  interruptGraceTimer = null;
+                  if (cancelled || settled || playbackEnded) return;
+                  if (String(ctx.state) !== "running") {
+                    options.onError?.(
+                      "Browser paused or interrupted sound playback. Tap Enable Sound or Hear Again."
+                    );
+                    settle();
+                  }
+                }, interruptGraceMs);
+              }
             }
           };
           ctx.addEventListener?.("statechange", onContextStateChange);
@@ -367,6 +488,7 @@ export function playBase64Audio(
           };
 
           source.start(0);
+          armSafetyTimer(duration);
           options.onStart?.(null, duration);
 
           if (
@@ -418,10 +540,29 @@ export function playBase64Audio(
       });
       blobUrl = URL.createObjectURL(blob);
 
+      const rate = clampPlaybackRate(options.playbackRate);
       const audio = new Audio(blobUrl);
-      audio.playbackRate = clampPlaybackRate(options.playbackRate);
+      audio.playbackRate = rate;
       activeAudio = audio;
 
+      const estimatedRawSec = estimateAudioDurationSec(bytes, options.mimeType);
+      const resolveExpectedSec = () => {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          return audio.duration / rate;
+        }
+        if (estimatedRawSec !== null && estimatedRawSec > 0) {
+          return estimatedRawSec / rate;
+        }
+        return DEFAULT_FALLBACK_DURATION_SEC;
+      };
+
+      audio.onloadedmetadata = () => {
+        if (!cancelled && !settled && !playbackEnded) {
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            armSafetyTimer(audio.duration / rate);
+          }
+        }
+      };
       audio.onended = () => {
         finishNaturally();
       };
@@ -458,9 +599,10 @@ export function playBase64Audio(
         return;
       }
 
+      armSafetyTimer(resolveExpectedSec());
       options.onStart?.(
         audio,
-        Number.isFinite(audio.duration) ? audio.duration : 0
+        Number.isFinite(audio.duration) ? audio.duration : (estimatedRawSec ?? 0)
       );
     } catch (err) {
       const msg =

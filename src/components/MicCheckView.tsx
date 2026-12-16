@@ -21,6 +21,7 @@ import {
   type NoiseReductionLevel,
 } from "../utils/audioPcm";
 import {
+  createTapAudioContext,
   startNoiseReducedCapture,
   type CaptureDiagnosticEvent,
   type NoiseReducedCapture,
@@ -122,6 +123,7 @@ function createInitialAudioContext(): MicCheckAudioContextResult {
     stateAfterGetUserMedia: null,
     stateAfterResume: null,
     sampleRate: null,
+    processorMode: null,
     stateTransitions: [],
     resumeError: null,
   };
@@ -662,16 +664,15 @@ export function MicCheckView({
     let captureCtx: AudioContext | undefined;
     let initialCtxState: string = "unavailable";
     let initialCtxRate: number | null = null;
-    if (typeof AudioContext !== "undefined") {
-      try {
-        captureCtx = new AudioContext();
+    try {
+      captureCtx = createTapAudioContext();
+      if (captureCtx) {
         initialCtxState = captureCtx.state;
         initialCtxRate = captureCtx.sampleRate;
-        void captureCtx.resume().catch(() => {});
-      } catch (err) {
-        initialCtxState =
-          err instanceof Error ? `error (${err.name})` : "error";
       }
+    } catch (err) {
+      initialCtxState =
+        err instanceof Error ? `error (${err.name})` : "error";
     }
 
     // Reset step states
@@ -797,6 +798,11 @@ export function MicCheckView({
           sampleRate: event.sampleRate ?? prev.sampleRate,
           resumeError: errText || "AudioContext.resume() failed.",
         }));
+      } else if (event.stage === "processor-ready") {
+        setAudioContext((prev) => ({
+          ...prev,
+          processorMode: event.processorMode ?? prev.processorMode ?? null,
+        }));
       }
     };
 
@@ -913,6 +919,7 @@ export function MicCheckView({
         const capture = await startNoiseReducedCapture({
           noiseReduction: NOISE_REDUCTION,
           context: captureCtx,
+          requireRunningContext: false,
           onDiagnostics: handleDiagnostics,
           onAudioFrame: (frame) => {
             if (runId !== runIdRef.current || !isCollectingFramesRef.current) {
@@ -1698,6 +1705,12 @@ export function MicCheckView({
                 {audioContext.sampleRate !== null
                   ? `${audioContext.sampleRate} Hz`
                   : "—"}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-[#524E46]">Capture processor</dt>
+              <dd className="font-mono font-semibold text-[#181613]">
+                {audioContext.processorMode ?? "—"}
               </dd>
             </div>
             {audioContext.stateTransitions.length > 0 && (

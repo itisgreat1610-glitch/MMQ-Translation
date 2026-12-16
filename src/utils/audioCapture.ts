@@ -5,6 +5,17 @@ import {
   type NoiseGateResult,
   type NoiseReductionLevel,
 } from "./audioPcm";
+import {
+  CaptureHealthTracker,
+  type CaptureHealthIssue,
+} from "./captureHealth";
+
+export type { CaptureHealthIssue, CaptureHealthIssueCode } from "./captureHealth";
+
+export const PCM_CAPTURE_WORKLET_URL = "/pcm-capture-worklet.js";
+export const PCM_CAPTURE_WORKLET_NAME = "mmq-pcm-capture-processor";
+
+export type CaptureProcessorMode = "worklet" | "script-processor";
 
 export interface AudioInputOption {
   deviceId: string;
@@ -17,9 +28,11 @@ export interface CaptureDiagnosticEvent {
     | "getUserMedia-error"
     | "after-getUserMedia"
     | "after-resume"
-    | "resume-error";
+    | "resume-error"
+    | "processor-ready";
   contextState: AudioContextState | "not-provided" | "unavailable";
   sampleRate: number | null;
+  processorMode?: CaptureProcessorMode;
   errorName?: string;
   errorMessage?: string;
 }
@@ -28,8 +41,45 @@ export interface NoiseReducedCapture {
   context: AudioContext;
   stream: MediaStream;
   analyser: AnalyserNode;
+  processorMode: CaptureProcessorMode;
   setNoiseReduction: (level: NoiseReductionLevel) => void;
   stop: () => void;
+}
+
+export class AudioContextNotRunningError extends Error {
+  readonly contextState: string;
+
+  constructor(state: string) {
+    super(
+      `Microphone audio is paused by the browser (AudioContext state: ${state}). Please tap again to start.`
+    );
+    this.name = "AudioContextNotRunningError";
+    this.contextState = state;
+  }
+}
+
+function getAudioContextCtor(): (typeof AudioContext) | null {
+  if (typeof globalThis === "undefined") return null;
+  const g = globalThis as typeof globalThis & {
+    webkitAudioContext?: typeof AudioContext;
+  };
+  return g.AudioContext ?? g.webkitAudioContext ?? null;
+}
+
+/**
+ * Creates an AudioContext and synchronously kicks off resume() inside a user
+ * tap gesture (required for Safari/iOS). Safe when AudioContext is unavailable.
+ */
+export function createTapAudioContext(): AudioContext | undefined {
+  const Ctor = getAudioContextCtor();
+  if (!Ctor) return undefined;
+  const ctx = new Ctor();
+  try {
+    void ctx.resume().catch(() => {});
+  } catch {
+    // Ignore synchronous resume rejection; startNoiseReducedCapture checks state
+  }
+  return ctx;
 }
 
 export async function listAudioInputDevices(): Promise<AudioInputOption[]> {
@@ -47,12 +97,34 @@ export async function listAudioInputDevices(): Promise<AudioInputOption[]> {
   }
 }
 
+async function resumeContextWithTimeout(
+  context: AudioContext,
+  timeoutMs: number
+): Promise<void> {
+  if (context.state === "running") return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      context.resume(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 /**
  * Opens a microphone (including Bluetooth clip-on mics via deviceId),
  * builds a hardware-friendly Web Audio DSP chain (high-pass rumble filter,
  * voice low-pass anti-alias filter, dynamics compressor, adaptive noise gate),
- * resamples to exact 16,000 Hz, and routes through a zero-gain sink so raw mic
- * audio never echoes back through local speakers.
+ * captures PCM frames via AudioWorklet (with ScriptProcessorNode fallback),
+ * resamples to exact 16,000 Hz, monitors capture health (context state, track
+ * mute/end, 2s no-frames, 3s silent zeros), and routes through a zero-gain sink
+ * so raw mic audio never echoes back through local speakers.
  */
 export async function startNoiseReducedCapture(options: {
   deviceId?: string;
@@ -61,7 +133,18 @@ export async function startNoiseReducedCapture(options: {
   context?: AudioContext;
   onFallbackToDefault?: () => void;
   onDiagnostics?: (event: CaptureDiagnosticEvent) => void;
+  onHealthIssue?: (issue: CaptureHealthIssue) => void;
+  onHealthRecovered?: () => void;
+  /**
+   * When true (default), throws AudioContextNotRunningError if context.state
+   * is not "running" after resume(). Set false for raw diagnostic inspection.
+   */
+  requireRunningContext?: boolean;
+  workletUrl?: string;
 }): Promise<NoiseReducedCapture> {
+  const requireRunning = options.requireRunningContext ?? true;
+  const workletUrl = options.workletUrl ?? PCM_CAPTURE_WORKLET_URL;
+
   options.onDiagnostics?.({
     stage: "before-getUserMedia",
     contextState: options.context ? options.context.state : "not-provided",
@@ -145,7 +228,22 @@ export async function startNoiseReducedCapture(options: {
     }
   }
 
-  const context = options.context ?? new AudioContext();
+  const cleanupOnSetupFail = (ctx: AudioContext | null) => {
+    for (const track of stream.getTracks()) {
+      track.stop();
+    }
+    if (ctx && ctx.state !== "closed") {
+      void ctx.close().catch(() => {});
+    }
+  };
+
+  const Ctor = getAudioContextCtor();
+  const context = options.context ?? (Ctor ? new Ctor() : null);
+  if (!context) {
+    cleanupOnSetupFail(null);
+    throw new Error("Web Audio API (AudioContext) is unavailable in this browser.");
+  }
+
   options.onDiagnostics?.({
     stage: "after-getUserMedia",
     contextState: context.state,
@@ -154,7 +252,11 @@ export async function startNoiseReducedCapture(options: {
 
   try {
     if (context.state !== "running") {
-      await context.resume();
+      if (requireRunning) {
+        await resumeContextWithTimeout(context, 3500);
+      } else {
+        await context.resume();
+      }
     }
     options.onDiagnostics?.({
       stage: "after-resume",
@@ -169,13 +271,14 @@ export async function startNoiseReducedCapture(options: {
       errorName: err instanceof Error ? err.name : "Error",
       errorMessage: err instanceof Error ? err.message : String(err),
     });
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
-    if (context.state !== "closed") {
-      void context.close().catch(() => {});
-    }
+    cleanupOnSetupFail(context);
     throw err;
+  }
+
+  if (requireRunning && context.state !== "running") {
+    const state = String(context.state);
+    cleanupOnSetupFail(context);
+    throw new AudioContextNotRunningError(state);
   }
 
   const source = context.createMediaStreamSource(stream);
@@ -220,8 +323,6 @@ export async function startNoiseReducedCapture(options: {
   const analyser = context.createAnalyser();
   analyser.fftSize = 256;
 
-  const processor = context.createScriptProcessor(4096, 1, 1);
-
   const zeroGain = context.createGain();
   zeroGain.gain.value = 0;
 
@@ -229,32 +330,193 @@ export async function startNoiseReducedCapture(options: {
   highPass.connect(lowPass);
   lowPass.connect(compressor);
   compressor.connect(analyser);
-  analyser.connect(processor);
-  processor.connect(zeroGain);
-  zeroGain.connect(context.destination);
 
-  processor.onaudioprocess = (event) => {
-    const rawChannel = event.inputBuffer.getChannelData(0);
+  let stopped = false;
+  const healthTracker = new CaptureHealthTracker(Date.now());
+
+  const processRawChannel = (rawChannel: Float32Array) => {
+    if (stopped || rawChannel.length === 0) return;
     const samples16k =
       context.sampleRate === 16000
         ? new Float32Array(rawChannel)
         : resampleTo16k(rawChannel, context.sampleRate);
     const gated = applyNoiseGate(samples16k, currentLevel, gateState);
+
+    const healthUpdate = healthTracker.onFrame(gated.rawRms, Date.now());
+    if (healthUpdate.issue) {
+      options.onHealthIssue?.(healthUpdate.issue);
+    } else if (healthUpdate.recovered) {
+      options.onHealthRecovered?.();
+    }
+
     options.onAudioFrame(gated);
   };
+
+  let processorMode: CaptureProcessorMode = "script-processor";
+  let workletNode: AudioWorkletNode | null = null;
+  let scriptProcessor: ScriptProcessorNode | null = null;
+
+  // Prefer AudioWorklet; fall back cleanly to ScriptProcessorNode when unavailable or failing.
+  const canUseWorklet =
+    typeof AudioWorkletNode !== "undefined" &&
+    typeof context.audioWorklet?.addModule === "function";
+
+  if (canUseWorklet) {
+    try {
+      await context.audioWorklet.addModule(workletUrl);
+      workletNode = new AudioWorkletNode(context, PCM_CAPTURE_WORKLET_NAME, {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+      });
+      workletNode.port.onmessage = (event: MessageEvent) => {
+        const data = event.data;
+        if (data instanceof Float32Array) {
+          processRawChannel(data);
+        } else if (ArrayBuffer.isView(data)) {
+          processRawChannel(
+            new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4)
+          );
+        }
+      };
+      analyser.connect(workletNode);
+      workletNode.connect(zeroGain);
+      zeroGain.connect(context.destination);
+      processorMode = "worklet";
+    } catch {
+      if (workletNode) {
+        try {
+          workletNode.port.onmessage = null;
+          workletNode.disconnect();
+        } catch {
+          // Ignore partial worklet cleanup errors
+        }
+        workletNode = null;
+      }
+    }
+  }
+
+  if (!workletNode) {
+    scriptProcessor = context.createScriptProcessor(4096, 1, 1);
+    scriptProcessor.onaudioprocess = (event) => {
+      processRawChannel(event.inputBuffer.getChannelData(0));
+    };
+    analyser.connect(scriptProcessor);
+    scriptProcessor.connect(zeroGain);
+    zeroGain.connect(context.destination);
+    processorMode = "script-processor";
+  }
+
+  options.onDiagnostics?.({
+    stage: "processor-ready",
+    contextState: context.state,
+    sampleRate: context.sampleRate,
+    processorMode,
+  });
+
+  // Watch AudioContext state changes and track mute / ended
+  const audioTrack = stream.getAudioTracks()[0] ?? null;
+
+  const onContextStateChange = () => {
+    if (stopped) return;
+    const state = String(context.state);
+    if (state === "suspended") {
+      void context.resume().catch(() => {});
+    }
+    const update = healthTracker.onContextStateChange(state);
+    if (update.issue) {
+      options.onHealthIssue?.(update.issue);
+    } else if (update.recovered) {
+      options.onHealthRecovered?.();
+    }
+  };
+
+  const onTrackMute = () => {
+    if (stopped) return;
+    const issue = healthTracker.onTrackMute();
+    if (issue) {
+      options.onHealthIssue?.(issue);
+    }
+  };
+
+  const onTrackUnmute = () => {
+    if (stopped) return;
+    if (healthTracker.onTrackUnmute()) {
+      options.onHealthRecovered?.();
+    }
+  };
+
+  const onTrackEnded = () => {
+    if (stopped) return;
+    const issue = healthTracker.onTrackEnded();
+    if (issue) {
+      options.onHealthIssue?.(issue);
+    }
+  };
+
+  context.addEventListener?.("statechange", onContextStateChange);
+  audioTrack?.addEventListener?.("mute", onTrackMute);
+  audioTrack?.addEventListener?.("unmute", onTrackUnmute);
+  audioTrack?.addEventListener?.("ended", onTrackEnded);
+
+  // If the track already started muted, report it right away
+  if (audioTrack?.muted) {
+    onTrackMute();
+  }
+
+  // Periodic health watchdog: flags 2s no-frames or 3s all-zero frames
+  const healthTimer = setInterval(() => {
+    if (stopped) return;
+    const issue = healthTracker.checkTimers(Date.now());
+    if (issue) {
+      options.onHealthIssue?.(issue);
+    }
+  }, 500);
 
   return {
     context,
     stream,
     analyser,
+    processorMode,
     setNoiseReduction(level: NoiseReductionLevel) {
       currentLevel = level;
       applyFilterTuning(level);
     },
     stop() {
-      processor.onaudioprocess = null;
+      if (stopped) return;
+      stopped = true;
+      clearInterval(healthTimer);
+      context.removeEventListener?.("statechange", onContextStateChange);
+      audioTrack?.removeEventListener?.("mute", onTrackMute);
+      audioTrack?.removeEventListener?.("unmute", onTrackUnmute);
+      audioTrack?.removeEventListener?.("ended", onTrackEnded);
+
+      if (workletNode) {
+        workletNode.port.onmessage = null;
+        try {
+          workletNode.port.postMessage({ type: "stop" });
+        } catch {
+          // Ignore port errors on teardown
+        }
+        try {
+          workletNode.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+        workletNode = null;
+      }
+
+      if (scriptProcessor) {
+        scriptProcessor.onaudioprocess = null;
+        try {
+          scriptProcessor.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+        scriptProcessor = null;
+      }
+
       try {
-        processor.disconnect();
         zeroGain.disconnect();
         analyser.disconnect();
         compressor.disconnect();

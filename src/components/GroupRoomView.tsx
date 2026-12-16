@@ -37,16 +37,22 @@ import {
 import { LANGUAGE_THEME } from "../utils/languageTheme";
 import { useAutoScroll } from "../utils/autoScroll";
 import {
-  concatFloat32Arrays,
   encodeFloat32ToWavBase64,
   type NoiseReductionLevel,
 } from "../utils/audioPcm";
 import {
+  createTapAudioContext,
   listAudioInputDevices,
   startNoiseReducedCapture,
   type AudioInputOption,
   type NoiseReducedCapture,
 } from "../utils/audioCapture";
+import {
+  MIN_SEND_SAMPLES,
+  MIN_STOP_DRAIN_SAMPLES,
+  ROOM_MAX_BUFFER_SECONDS,
+  TurnAudioBuffer,
+} from "../utils/turnBuffer";
 import {
   playBase64Audio,
   unlockSharedAudioPlayback,
@@ -86,9 +92,6 @@ const NOISE_OPTIONS: { id: NoiseReductionLevel; label: string }[] = [
   { id: "strong", label: "Strong" },
 ];
 
-const SILENCE_FLUSH_MS = 1150;
-const MAX_TURN_MS = 14000;
-const MIN_TURN_SAMPLES = 16000 * 0.4;
 const ROOM_WAVEFORM_BAR_COUNT = 32;
 
 interface QueuedRoomAudio {
@@ -318,6 +321,9 @@ export function GroupRoomView({
   const [wsConnected, setWsConnected] = useState(false);
   const [translatingNotice, setTranslatingNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [captureHealthError, setCaptureHealthError] = useState<string | null>(null);
+  const [quietMicWarning, setQuietMicWarning] = useState(false);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -375,11 +381,11 @@ export function GroupRoomView({
   const roomRef = useRef<RoomSnapshot | null>(room);
   const isCapturingMicRef = useRef(isCapturingMic);
   const onRoomFieldChangeRef = useRef(onRoomFieldChange);
-  const preRollRef = useRef<Float32Array[]>([]);
-  const turnChunksRef = useRef<Float32Array[]>([]);
-  const speechActiveRef = useRef(false);
-  const speechStartRef = useRef(0);
-  const lastSpeechRef = useRef(0);
+  const turnBufferRef = useRef<TurnAudioBuffer>(
+    new TurnAudioBuffer({ maxBufferSeconds: ROOM_MAX_BUFFER_SECONDS })
+  );
+  const lastCanManualSendRef = useRef(false);
+  const lastQuietWarnRef = useRef(false);
 
   const roomMsgCount = room?.messages.length ?? 0;
   const lastRoomMsgId = room?.messages[roomMsgCount - 1]?.id ?? "";
@@ -665,6 +671,16 @@ export function GroupRoomView({
       mimeType: nextItem.mimeType ?? "audio/wav",
       playbackRate: myLanguageRef.current === "km" ? 1.15 : 1.0,
       tailMs: 180,
+      onStart: () => {
+        if (isMountedRef.current) {
+          setAudioNotice(null);
+        }
+      },
+      onError: (reason) => {
+        if (isMountedRef.current) {
+          setAudioNotice(reason);
+        }
+      },
     });
     activePlaybackRef.current = playback;
 
@@ -698,36 +714,42 @@ export function GroupRoomView({
     [drainAudioQueue]
   );
 
-  const sendTurnToRoom = useCallback((force = false): boolean => {
-    const chunks = turnChunksRef.current;
-    if (chunks.length === 0) return false;
+  const sendTurnToRoom = useCallback(
+    (force = false, minSamplesOverride?: number): boolean => {
+      const merged = turnBufferRef.current.takeAudio({
+        minSamples:
+          minSamplesOverride ??
+          (force ? MIN_STOP_DRAIN_SAMPLES : MIN_SEND_SAMPLES),
+        resetBelowMin: !force,
+      });
+      lastCanManualSendRef.current = false;
+      lastQuietWarnRef.current = false;
+      if (isMountedRef.current) {
+        setHasBufferedSpeech(false);
+        setQuietMicWarning(false);
+      }
 
-    const merged = concatFloat32Arrays(chunks);
-    turnChunksRef.current = [];
-    speechActiveRef.current = false;
-    if (isMountedRef.current) {
-      setHasBufferedSpeech(false);
-    }
+      if (!merged) return false;
 
-    if (!force && merged.length < MIN_TURN_SAMPLES) return false;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
 
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      const audioBase64 = encodeFloat32ToWavBase64(merged, 16000);
+      if (audioBase64.length < 100) return false;
 
-    const audioBase64 = encodeFloat32ToWavBase64(merged, 16000);
-    if (audioBase64.length < 100) return false;
-
-    ws.send(
-      JSON.stringify({
-        type: "room:speak_audio",
-        audioBase64,
-        mimeType: "audio/wav",
-        voiceName: "Kore",
-      })
-    );
-    claimedFloorRef.current = false;
-    return true;
-  }, []);
+      ws.send(
+        JSON.stringify({
+          type: "room:speak_audio",
+          audioBase64,
+          mimeType: "audio/wav",
+          voiceName: "Kore",
+        })
+      );
+      claimedFloorRef.current = false;
+      return true;
+    },
+    []
+  );
 
   const stopMicCapture = useCallback(
     (
@@ -738,8 +760,8 @@ export function GroupRoomView({
       captureAttemptIdRef.current += 1;
 
       let sentTurn = false;
-      if (sendRemaining && turnChunksRef.current.length > 0) {
-        sentTurn = sendTurnToRoom(true);
+      if (sendRemaining && turnBufferRef.current.getTotalSamples() > 0) {
+        sentTurn = sendTurnToRoom(true, MIN_STOP_DRAIN_SAMPLES);
       }
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
@@ -749,13 +771,15 @@ export function GroupRoomView({
         captureRef.current.stop();
         captureRef.current = null;
       }
-      preRollRef.current = [];
-      turnChunksRef.current = [];
-      speechActiveRef.current = false;
+      turnBufferRef.current.clear();
+      lastCanManualSendRef.current = false;
+      lastQuietWarnRef.current = false;
       isCapturingMicRef.current = false;
 
       if (!isUnmounting && isMountedRef.current) {
         setHasBufferedSpeech(false);
+        setQuietMicWarning(false);
+        setCaptureHealthError(null);
         setIsCapturingMic(false);
         drawIdleRoomWaveform();
       }
@@ -785,6 +809,8 @@ export function GroupRoomView({
     if (isStartingMicRef.current || isCapturingMicRef.current) return;
     unlockSharedAudioPlayback();
     setErrorMsg(null);
+    setCaptureHealthError(null);
+    setQuietMicWarning(false);
 
     const currentRoom = roomRef.current;
     const ws = wsRef.current;
@@ -806,14 +832,11 @@ export function GroupRoomView({
     let captureCtx: AudioContext | undefined;
 
     try {
-      preRollRef.current = [];
-      turnChunksRef.current = [];
-      speechActiveRef.current = false;
+      turnBufferRef.current.clear();
+      lastCanManualSendRef.current = false;
+      lastQuietWarnRef.current = false;
 
-      if (typeof AudioContext !== "undefined") {
-        captureCtx = new AudioContext();
-        void captureCtx.resume().catch(() => {});
-      }
+      captureCtx = createTapAudioContext();
 
       const capture = await startNoiseReducedCapture({
         deviceId: selectedDeviceId || undefined,
@@ -824,6 +847,22 @@ export function GroupRoomView({
             setSelectedDeviceId("");
           }
         },
+        onHealthIssue: (issue) => {
+          if (!isMountedRef.current || attemptId !== captureAttemptIdRef.current) {
+            return;
+          }
+          setCaptureHealthError(issue.message);
+          if (issue.fatal && isCapturingMicRef.current) {
+            stopMicCapture(false);
+            setErrorMsg(issue.message);
+          }
+        },
+        onHealthRecovered: () => {
+          if (!isMountedRef.current || attemptId !== captureAttemptIdRef.current) {
+            return;
+          }
+          setCaptureHealthError(null);
+        },
         onAudioFrame: (frame) => {
           if (
             attemptId !== captureAttemptIdRef.current ||
@@ -833,32 +872,33 @@ export function GroupRoomView({
             return;
           }
 
-          const now = Date.now();
-          if (!speechActiveRef.current) {
-            preRollRef.current.push(frame.processed);
-            if (preRollRef.current.length > 3) {
-              preRollRef.current.shift();
+          const update = turnBufferRef.current.pushFrame(
+            frame.processed,
+            frame.gateOpen,
+            Date.now()
+          );
+
+          if (update.canManualSend !== lastCanManualSendRef.current) {
+            lastCanManualSendRef.current = update.canManualSend;
+            if (isMountedRef.current) {
+              setHasBufferedSpeech(update.canManualSend);
             }
-            if (frame.gateOpen) {
-              speechActiveRef.current = true;
-              speechStartRef.current = now;
-              lastSpeechRef.current = now;
-              turnChunksRef.current = [...preRollRef.current];
-              preRollRef.current = [];
-              setHasBufferedSpeech(true);
+          }
+
+          if (update.isQuietWarning !== lastQuietWarnRef.current) {
+            lastQuietWarnRef.current = update.isQuietWarning;
+            if (isMountedRef.current) {
+              setQuietMicWarning(update.isQuietWarning);
             }
-          } else {
-            turnChunksRef.current.push(frame.processed);
-            if (frame.gateOpen) {
-              lastSpeechRef.current = now;
-            }
-            const silenceMs = now - lastSpeechRef.current;
-            const totalMs = now - speechStartRef.current;
-            if (silenceMs >= SILENCE_FLUSH_MS || totalMs >= MAX_TURN_MS) {
-              const sent = sendTurnToRoom(false);
-              if (roomRef.current?.mode === "dialogue") {
-                stopMicCapture(false, { skipFloorRelease: sent });
-              }
+          }
+
+          if (update.autoFlushReason !== null) {
+            const sent = sendTurnToRoom(
+              update.autoFlushReason === "max_cap",
+              MIN_SEND_SAMPLES
+            );
+            if (roomRef.current?.mode === "dialogue") {
+              stopMicCapture(false, { skipFloorRelease: sent });
             }
           }
         },
@@ -2014,7 +2054,7 @@ export function GroupRoomView({
                           whileTap={{ scale: 0.98 }}
                           disabled={!hasBufferedSpeech}
                           onClick={() => {
-                            const sent = sendTurnToRoom(true);
+                            const sent = sendTurnToRoom(true, MIN_SEND_SAMPLES);
                             if (room.mode === "dialogue") {
                               stopMicCapture(false, { skipFloorRelease: sent });
                             }
@@ -2057,6 +2097,74 @@ export function GroupRoomView({
                 </button>
               </div>
             </div>
+
+            {audioNotice && (
+              <div
+                role="status"
+                data-testid="room-audio-notice"
+                className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-sm text-amber-950"
+              >
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <Volume2
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+                    aria-hidden="true"
+                  />
+                  <span>{audioNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAudioNotice(null);
+                    unlockSharedAudioPlayback();
+                  }}
+                  className="min-h-[44px] rounded-xl bg-[#0D5C4B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#094538] shrink-0"
+                >
+                  Enable Sound
+                </button>
+              </div>
+            )}
+
+            {captureHealthError && (
+              <div
+                role="alert"
+                data-testid="room-capture-health-error"
+                className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-red-50/90 px-4 py-3 text-sm text-red-900"
+              >
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[#C92A2A]"
+                    aria-hidden="true"
+                  />
+                  <span className="break-words">{captureHealthError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopMicCapture(false);
+                    void startMicCapture();
+                  }}
+                  className="min-h-[44px] rounded-xl bg-[#C92A2A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#A61E1E] shrink-0"
+                >
+                  Retry Mic
+                </button>
+              </div>
+            )}
+
+            {quietMicWarning && isCapturingMic && !captureHealthError && (
+              <div
+                role="status"
+                className="mt-4 flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-sm text-amber-950"
+              >
+                <AlertCircle
+                  className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+                  aria-hidden="true"
+                />
+                <span>
+                  Listening, but no clear voice is reaching the mic yet. Speak closer or tap{" "}
+                  <strong className="font-semibold">Send Now</strong>.
+                </span>
+              </div>
+            )}
 
             {/* Language Selector + Settings Toggle */}
             <div className="mt-5 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-5 sm:flex-row sm:items-end sm:justify-between">

@@ -14,6 +14,8 @@ import {
   SlidersHorizontal,
   ChevronDown,
   Activity,
+  Headphones,
+  Subtitles,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
@@ -29,7 +31,6 @@ import {
 } from "../utils/transcriptExport";
 import {
   base64ToPcm16,
-  concatFloat32Arrays,
   encodeFloat32ToWavBase64,
   float32ToPcm16,
   pcm16ToBase64,
@@ -37,11 +38,19 @@ import {
   type NoiseReductionLevel,
 } from "../utils/audioPcm";
 import {
+  createTapAudioContext,
   listAudioInputDevices,
   startNoiseReducedCapture,
   type AudioInputOption,
   type NoiseReducedCapture,
 } from "../utils/audioCapture";
+import {
+  LIVE_MAX_BUFFER_SECONDS,
+  MIN_SEND_SAMPLES,
+  MIN_STOP_DRAIN_SAMPLES,
+  TurnAudioBuffer,
+} from "../utils/turnBuffer";
+import { VoiceSessionCoordinator } from "../utils/voiceSessionQueue";
 import {
   playBase64Audio,
   unlockSharedAudioPlayback,
@@ -85,12 +94,9 @@ interface LiveInterpreterViewProps {
 
 type ConnectionState = "idle" | "connecting" | "live" | "reconnecting" | "error";
 type LiveEngineMode = "precision" | "stream";
+export type VoiceOutputMode = "speaker" | "earphones" | "captions";
 
 const MAX_SESSION_SECONDS = 3600; // 1 hour per session
-
-const SILENCE_FLUSH_MS = 1150;
-const MAX_TURN_MS = 14000;
-const MIN_TURN_SAMPLES = 16000 * 0.45; // >= 450ms of speech
 // Status notes that merely repeat the headline are replaced by the instruction line.
 const HEADLINE_ECHO = /^(Listening in|Translating into|Speaking)\b/;
 const WAVEFORM_BAR_COUNT = 44;
@@ -198,9 +204,13 @@ export function LiveInterpreterView({
   const [status, setStatus] = useState<ConnectionState>("idle");
   const [statusNote, setStatusNote] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [captureHealthError, setCaptureHealthError] = useState<string | null>(null);
+  const [noSpeechNotice, setNoSpeechNotice] = useState<string | null>(null);
+  const [quietMicWarning, setQuietMicWarning] = useState(false);
   const [audioNotice, setAudioNotice] = useState<string | null>(null);
   const [isMicPaused, setIsMicPaused] = useState(false);
-  const [isOutputMuted, setIsOutputMuted] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<VoiceOutputMode>("speaker");
+  const isOutputMuted = voiceMode === "captions";
   const [speechRate, setSpeechRate] = useState<number>(() =>
     direction.target === "km" ? 1.15 : 1.0
   );
@@ -212,6 +222,7 @@ export function LiveInterpreterView({
   const [liveInputDraft, setLiveInputDraft] = useState("");
   const [liveOutputDraft, setLiveOutputDraft] = useState("");
   const [isTranslatingTurn, setIsTranslatingTurn] = useState(false);
+  const [isFinishingStop, setIsFinishingStop] = useState(false);
   const [hasBufferedSpeech, setHasBufferedSpeech] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -229,6 +240,7 @@ export function LiveInterpreterView({
   const nextStartTimeRef = useRef<number>(0);
   const activePlaybackRef = useRef<ActiveAudioPlayback | null>(null);
   const translateAbortRef = useRef<AbortController | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const replayAbortRef = useRef<AbortController | null>(null);
   const rafRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -255,6 +267,8 @@ export function LiveInterpreterView({
 
   // Refs synced for audio callbacks to avoid stale closures
   const isMicPausedRef = useRef(false);
+  const voiceModeRef = useRef<VoiceOutputMode>("speaker");
+  const lastSpokenVoiceModeRef = useRef<"speaker" | "earphones">("speaker");
   const isOutputMutedRef = useRef(false);
   const speechRateRef = useRef<number>(direction.target === "km" ? 1.15 : 1.0);
   const isSpeakingBackRef = useRef(false);
@@ -271,15 +285,16 @@ export function LiveInterpreterView({
   const voiceRef = useRef(voice);
   const glossaryRef = useRef(glossary);
   const engineModeRef = useRef<LiveEngineMode>(engineMode);
-  const sessionIdRef = useRef(0);
+  const captureSessionIdRef = useRef(0);
 
-  // Precision-mode VAD turn buffers
-  const preRollChunksRef = useRef<Float32Array[]>([]);
-  const turnChunksRef = useRef<Float32Array[]>([]);
-  const isSpeechActiveRef = useRef(false);
-  const speechStartedAtRef = useRef<number>(0);
-  const lastSpeechAtRef = useRef<number>(0);
-  const pendingQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Precision-mode turn buffer (keeps all audio since last send up to 45s cap)
+  const turnBufferRef = useRef<TurnAudioBuffer>(
+    new TurnAudioBuffer({ maxBufferSeconds: LIVE_MAX_BUFFER_SECONDS })
+  );
+  const lastCanManualSendRef = useRef(false);
+  const lastHasSpeechRef = useRef(false);
+  const lastQuietWarnRef = useRef(false);
+  const coordinatorRef = useRef<VoiceSessionCoordinator | null>(null);
   const sessionActiveRef = useRef(false);
 
   const getElapsedSeconds = useCallback(() => {
@@ -318,8 +333,12 @@ export function LiveInterpreterView({
   }, [segments]);
 
   useEffect(() => {
-    isOutputMutedRef.current = isOutputMuted;
-  }, [isOutputMuted]);
+    voiceModeRef.current = voiceMode;
+    isOutputMutedRef.current = voiceMode === "captions";
+    if (voiceMode !== "captions") {
+      lastSpokenVoiceModeRef.current = voiceMode;
+    }
+  }, [voiceMode]);
 
   useEffect(() => {
     speechRateRef.current = speechRate;
@@ -442,11 +461,13 @@ export function LiveInterpreterView({
 
   const drawWaveform = useCallback(() => {
     const analyser = captureRef.current?.analyser;
+    const pausedForSpeakerPlayback =
+      isSpeakingBackRef.current && voiceModeRef.current === "speaker";
     const isLiveListening =
       Boolean(analyser) &&
       sessionActiveRef.current &&
       !isMicPausedRef.current &&
-      !isSpeakingBackRef.current;
+      !pausedForSpeakerPlayback;
 
     if (!isLiveListening) {
       const nextEnergy = smoothVoiceEnergy(energyRef.current, 0);
@@ -504,12 +525,14 @@ export function LiveInterpreterView({
   drawWaveformRef.current = drawWaveform;
 
   const ensureWaveformLoop = useCallback(() => {
+    const pausedForSpeakerPlayback =
+      isSpeakingBackRef.current && voiceModeRef.current === "speaker";
     if (
       rafRef.current === null &&
       sessionActiveRef.current &&
       captureRef.current?.analyser &&
       !isMicPausedRef.current &&
-      !isSpeakingBackRef.current
+      !pausedForSpeakerPlayback
     ) {
       rafRef.current = requestAnimationFrame(drawWaveformRef.current);
     }
@@ -643,14 +666,15 @@ export function LiveInterpreterView({
 
   const playWavReply = (
     base64Wav: string,
-    turnSessionId: number,
+    turnGen: number,
     segmentId?: string,
     mimeType?: string
   ): Promise<void> => {
+    const coord = coordinatorRef.current;
     if (
       !isMountedRef.current ||
       isOutputMutedRef.current ||
-      turnSessionId !== sessionIdRef.current
+      (coord && !coord.isCurrent(turnGen))
     ) {
       return Promise.resolve();
     }
@@ -660,7 +684,6 @@ export function LiveInterpreterView({
       activePlaybackRef.current = null;
     }
 
-    setSpeakingBack(true);
     const playback = playBase64Audio({
       audioBase64: base64Wav,
       mimeType: mimeType ?? "audio/wav",
@@ -690,10 +713,32 @@ export function LiveInterpreterView({
       }
       if (activePlaybackRef.current === playback) {
         activePlaybackRef.current = null;
-        setSpeakingBack(false);
       }
     });
   };
+
+  const getCoordinator = useCallback((): VoiceSessionCoordinator => {
+    if (!coordinatorRef.current) {
+      coordinatorRef.current = new VoiceSessionCoordinator({
+        onTranslatingChange: (translating) => {
+          if (isMountedRef.current) {
+            setIsTranslatingTurn(translating);
+          }
+        },
+        onSpeakingChange: (speaking) => {
+          setSpeakingBack(speaking);
+        },
+        onAbortResources: () => {
+          translateAbortRef.current?.abort();
+          translateAbortRef.current = null;
+          ttsAbortRef.current?.abort();
+          ttsAbortRef.current = null;
+          stopScheduledAudio();
+        },
+      });
+    }
+    return coordinatorRef.current;
+  }, [setSpeakingBack, stopScheduledAudio]);
 
   const handleReplaySegment = useCallback(
     async (seg: TranscriptSegment) => {
@@ -726,11 +771,7 @@ export function LiveInterpreterView({
           mimeType?: string;
           error?: string;
         };
-        if (
-          controller.signal.aborted ||
-          !isMountedRef.current ||
-          isOutputMutedRef.current
-        ) {
+        if (controller.signal.aborted || !isMountedRef.current) {
           return;
         }
         if (!response.ok || !data.audioBase64) {
@@ -743,6 +784,16 @@ export function LiveInterpreterView({
           mimeType: data.mimeType ?? "audio/wav",
           playbackRate: speechRateRef.current,
           tailMs: 220,
+          onStart: () => {
+            if (isMountedRef.current) {
+              setAudioNotice(null);
+            }
+          },
+          onError: (reason) => {
+            if (isMountedRef.current) {
+              setAudioNotice(reason);
+            }
+          },
           onProgress: (progress) => {
             publishPlayback(seg.id, progress, true);
           },
@@ -806,39 +857,108 @@ export function LiveInterpreterView({
     }
   }, [getElapsedSeconds]);
 
-  const flushPrecisionTurn = (force = false) => {
-    const chunks = turnChunksRef.current;
-    if (chunks.length === 0) return;
-
-    const merged = concatFloat32Arrays(chunks);
-    turnChunksRef.current = [];
-    isSpeechActiveRef.current = false;
-    if (isMountedRef.current) {
-      setHasBufferedSpeech(false);
-    }
-
-    if (!force && merged.length < MIN_TURN_SAMPLES) {
-      return;
-    }
-
-    const offsetAtTurn = getElapsedSeconds();
-    const dir = directionRef.current;
-    const wavBase64 = encodeFloat32ToWavBase64(merged, 16000);
-    const turnSessionId = sessionIdRef.current;
-
-    pendingQueueRef.current = pendingQueueRef.current.then(async () => {
+  const enqueueVoiceReply = (
+    translatedText: string,
+    targetLang: TranslationDirection["target"],
+    segmentId: string,
+    turnGen: number
+  ) => {
+    const coordinator = getCoordinator();
+    void coordinator.enqueueVoice(async (gen) => {
       if (
         !isMountedRef.current ||
-        turnSessionId !== sessionIdRef.current ||
-        (!sessionActiveRef.current && !force)
+        !coordinator.isCurrent(gen) ||
+        isOutputMutedRef.current
       ) {
+        return;
+      }
+
+      const ttsController = new AbortController();
+      ttsAbortRef.current = ttsController;
+
+      if (sessionActiveRef.current) {
+        setStatusNote(`Preparing ${LANGUAGES[targetLang].name} voice...`);
+      }
+
+      try {
+        const ttsRes = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: ttsController.signal,
+          body: JSON.stringify({
+            text: translatedText,
+            targetLang,
+            voiceName:
+              voiceRef.current === "mirror" ? "Kore" : voiceRef.current,
+          }),
+        });
+        const ttsData = (await ttsRes.json().catch(() => ({}))) as {
+          audioBase64?: string;
+          mimeType?: string;
+          error?: string;
+        };
+        if (
+          ttsController.signal.aborted ||
+          !isMountedRef.current ||
+          !coordinator.isCurrent(gen) ||
+          isOutputMutedRef.current
+        ) {
+          return;
+        }
+        if (ttsRes.ok && ttsData.audioBase64) {
+          setAudioNotice(null);
+          if (sessionActiveRef.current) {
+            setStatusNote(
+              `Speaking ${LANGUAGES[targetLang].name} translation...`
+            );
+          }
+          await playWavReply(
+            ttsData.audioBase64,
+            gen,
+            segmentId,
+            ttsData.mimeType
+          );
+        } else {
+          setAudioNotice(
+            ttsData.error ??
+              "Voice could not be synthesized for this sentence — tap Hear Again to retry."
+          );
+        }
+      } catch (ttsErr) {
+        if (
+          !ttsController.signal.aborted &&
+          !(ttsErr instanceof DOMException && ttsErr.name === "AbortError") &&
+          isMountedRef.current &&
+          coordinator.isCurrent(gen)
+        ) {
+          setAudioNotice(
+            "Voice synthesis failed or timed out — tap Hear Again on any caption to play sound."
+          );
+        }
+      } finally {
+        if (ttsAbortRef.current === ttsController) {
+          ttsAbortRef.current = null;
+        }
+      }
+    }, turnGen);
+  };
+
+  const createPrecisionTurnTask = (
+    mergedAudio: Float32Array,
+    offsetAtTurn: number,
+    dir: TranslationDirection
+  ) => {
+    const wavBase64 = encodeFloat32ToWavBase64(mergedAudio, 16000);
+    const coordinator = getCoordinator();
+
+    return async (turnGen: number) => {
+      if (!isMountedRef.current || !coordinator.isCurrent(turnGen)) {
         return;
       }
 
       const controller = new AbortController();
       translateAbortRef.current = controller;
 
-      setIsTranslatingTurn(true);
       setStatusNote(`Translating into ${LANGUAGES[dir.target].name}...`);
 
       try {
@@ -858,13 +978,12 @@ export function LiveInterpreterView({
             targetLang: dir.target,
             glossary: glossaryRef.current.trim(),
             recentContext,
-            // Decouple captions from TTS so Khmer text renders immediately (~1–2s), then speaks right away
             speakOutput: false,
             voiceName: voiceRef.current,
           }),
         });
 
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           hasSpeech?: boolean;
           sourceTranscript?: string;
           translatedText?: string;
@@ -878,101 +997,52 @@ export function LiveInterpreterView({
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          turnSessionId !== sessionIdRef.current
+          !coordinator.isCurrent(turnGen)
         ) {
           return;
         }
 
         if (!res.ok) {
           throw new Error(
-            data.error ?? `Audio translation failed (${res.status})`
+            data.error ?? `Audio translation failed (HTTP ${res.status}).`
           );
         }
 
         if (data.hasSpeech && data.translatedText) {
+          setNoSpeechNotice(null);
           const segmentId = `prec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          setSegments((prev) => [
-            ...prev,
-            {
-              id: segmentId,
-              offsetSeconds: offsetAtTurn,
-              sourceText: data.sourceTranscript || "(Spoken audio)",
-              translatedText: data.translatedText || "",
-              phoneticGuide: data.phoneticGuide || undefined,
-              sourceLang: dir.source,
-              targetLang: dir.target,
-            },
-          ]);
+          const newSegment: TranscriptSegment = {
+            id: segmentId,
+            offsetSeconds: offsetAtTurn,
+            sourceText: data.sourceTranscript || "(Spoken audio)",
+            translatedText: data.translatedText || "",
+            phoneticGuide: data.phoneticGuide || undefined,
+            sourceLang: dir.source,
+            targetLang: dir.target,
+          };
+          segmentsRef.current = [...segmentsRef.current, newSegment];
+          setSegments((prev) => [...prev, newSegment]);
 
-          if (
-            !isOutputMutedRef.current &&
-            turnSessionId === sessionIdRef.current &&
-            sessionActiveRef.current
-          ) {
-            setStatusNote(
-              `Preparing ${LANGUAGES[dir.target].name} voice...`
+          // Separate voice queue: enqueue TTS/playback without blocking next caption!
+          if (!isOutputMutedRef.current && coordinator.isCurrent(turnGen)) {
+            enqueueVoiceReply(
+              newSegment.translatedText,
+              dir.target,
+              segmentId,
+              turnGen
             );
-            try {
-              const ttsRes = await fetch("/api/tts", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                signal: controller.signal,
-                body: JSON.stringify({
-                  text: data.translatedText,
-                  targetLang: dir.target,
-                  voiceName:
-                    voiceRef.current === "mirror" ? "Kore" : voiceRef.current,
-                }),
-              });
-              const ttsData = (await ttsRes.json().catch(() => ({}))) as {
-                audioBase64?: string;
-                mimeType?: string;
-                error?: string;
-              };
-              if (
-                controller.signal.aborted ||
-                !isMountedRef.current ||
-                turnSessionId !== sessionIdRef.current ||
-                !sessionActiveRef.current ||
-                isOutputMutedRef.current
-              ) {
-                return;
-              }
-              if (ttsRes.ok && ttsData.audioBase64) {
-                setAudioNotice(null);
-                setStatusNote(
-                  `Speaking ${LANGUAGES[dir.target].name} translation...`
-                );
-                await playWavReply(
-                  ttsData.audioBase64,
-                  turnSessionId,
-                  segmentId,
-                  ttsData.mimeType
-                );
-              } else {
-                setAudioNotice(
-                  ttsData.error ??
-                    "Voice could not be synthesized for this sentence — tap Hear Again to retry."
-                );
-              }
-            } catch (ttsErr) {
-              if (
-                !controller.signal.aborted &&
-                !(ttsErr instanceof DOMException && ttsErr.name === "AbortError") &&
-                isMountedRef.current
-              ) {
-                setAudioNotice(
-                  "Voice synthesis timed out — tap Hear Again on any caption to play sound."
-                );
-              }
-            }
           }
+        } else {
+          // Never fail silently when server returns hasSpeech: false
+          setNoSpeechNotice(
+            "No clear speech was detected in that clip. Speak closer to the mic or tap Translate Now after speaking."
+          );
         }
 
         if (
           isMountedRef.current &&
           sessionActiveRef.current &&
-          turnSessionId === sessionIdRef.current
+          coordinator.isCurrent(turnGen)
         ) {
           setStatusNote(
             `Listening in ${LANGUAGES[dir.source].name} — speak naturally and pause after each sentence.`
@@ -982,7 +1052,7 @@ export function LiveInterpreterView({
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          turnSessionId !== sessionIdRef.current ||
+          !coordinator.isCurrent(turnGen) ||
           (err instanceof DOMException && err.name === "AbortError")
         ) {
           return;
@@ -990,17 +1060,46 @@ export function LiveInterpreterView({
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : "Could not translate spoken phrase."
+            : "Could not translate spoken phrase. Please try again."
         );
       } finally {
         if (translateAbortRef.current === controller) {
           translateAbortRef.current = null;
         }
-        if (isMountedRef.current && turnSessionId === sessionIdRef.current) {
-          setIsTranslatingTurn(false);
-        }
       }
+    };
+  };
+
+  const resetTurnBufferFlags = useCallback(() => {
+    lastCanManualSendRef.current = false;
+    lastHasSpeechRef.current = false;
+    lastQuietWarnRef.current = false;
+    if (isMountedRef.current) {
+      setHasBufferedSpeech(false);
+      setQuietMicWarning(false);
+    }
+  }, []);
+
+  const flushPrecisionTurn = (options?: {
+    manual?: boolean;
+    minSamples?: number;
+    resetBelowMin?: boolean;
+  }) => {
+    const merged = turnBufferRef.current.takeAudio({
+      minSamples: options?.minSamples ?? MIN_SEND_SAMPLES,
+      resetBelowMin: options?.resetBelowMin ?? !options?.manual,
     });
+    resetTurnBufferFlags();
+    if (!merged) return;
+
+    if (options?.manual) {
+      setNoSpeechNotice(null);
+    }
+    const offsetAtTurn = getElapsedSeconds();
+    const dir = directionRef.current;
+    const coordinator = getCoordinator();
+    const task = createPrecisionTurnTask(merged, offsetAtTurn, dir);
+    void coordinator.enqueueTranslation(task);
   };
 
   const resetEnergy = useCallback(() => {
@@ -1009,28 +1108,25 @@ export function LiveInterpreterView({
     publishVoiceEnergy(0);
   }, []);
 
-  const cleanupSession = useCallback(
+  /**
+   * Stops microphone capture, timer, waveform, and live WS without aborting
+   * in-flight precision translations or queued voice replies (used by Stop drain).
+   */
+  const stopCaptureOnly = useCallback(
     (keepIdle = true, isUnmounting = false) => {
       sessionActiveRef.current = false;
-      sessionIdRef.current += 1;
+      captureSessionIdRef.current += 1;
 
       if (sessionStartMsRef.current !== null) {
         getElapsedSeconds();
         sessionStartMsRef.current = null;
       }
 
-      pendingQueueRef.current = Promise.resolve();
-      translateAbortRef.current?.abort();
-      translateAbortRef.current = null;
-      replayAbortRef.current?.abort();
-      replayAbortRef.current = null;
-
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
       resetEnergy();
-      stopScheduledAudio();
 
       if (captureRef.current) {
         captureRef.current.stop();
@@ -1057,20 +1153,20 @@ export function LiveInterpreterView({
         }
       }
 
-      preRollChunksRef.current = [];
-      turnChunksRef.current = [];
-      isSpeechActiveRef.current = false;
+      turnBufferRef.current.clear();
+      lastCanManualSendRef.current = false;
+      lastHasSpeechRef.current = false;
+      lastQuietWarnRef.current = false;
 
       if (!isUnmounting && isMountedRef.current) {
         setIsTimerActive(false);
         setHasBufferedSpeech(false);
-        setIsTranslatingTurn(false);
+        setQuietMicWarning(false);
         commitDraftSegment();
         setIsMicPaused(false);
         drawIdleWaveform();
         if (keepIdle) {
           setStatus("idle");
-          setStatusNote("");
         }
       }
     },
@@ -1080,14 +1176,47 @@ export function LiveInterpreterView({
       drawIdleWaveform,
       getElapsedSeconds,
       resetEnergy,
-      stopScheduledAudio,
     ]
   );
 
+  /**
+   * Hard abort: stops capture AND cancels all in-flight translations, TTS,
+   * and audio playback immediately (used by Unmount, errors, Clear, and restart).
+   */
+  const abortSession = useCallback(
+    (keepIdle = true, isUnmounting = false) => {
+      stopCaptureOnly(keepIdle, isUnmounting);
+      coordinatorRef.current?.abort();
+      replayAbortRef.current?.abort();
+      replayAbortRef.current = null;
+      stopScheduledAudio();
+
+      if (!isUnmounting && isMountedRef.current) {
+        setIsTranslatingTurn(false);
+        setIsFinishingStop(false);
+        if (keepIdle) {
+          setStatus("idle");
+          setStatusNote("");
+        }
+      }
+    },
+    [stopCaptureOnly, stopScheduledAudio]
+  );
+
   const handleTimeLimitReached = useCallback(() => {
-    cleanupSession(true);
+    // Gracefully stop at the 60-minute limit, draining any final buffered turn
+    const buffered = turnBufferRef.current.takeAudio({
+      minSamples: MIN_STOP_DRAIN_SAMPLES,
+      resetBelowMin: true,
+    });
+    stopCaptureOnly(true);
+    const coordinator = getCoordinator();
+    const finalTask = buffered
+      ? createPrecisionTurnTask(buffered, getElapsedSeconds(), directionRef.current)
+      : undefined;
+    void coordinator.stopAndDrain(finalTask);
     setStatusNote("Reached 60-minute limit. Save your conversation below.");
-  }, [cleanupSession]);
+  }, [getCoordinator, getElapsedSeconds, stopCaptureOnly]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1114,10 +1243,10 @@ export function LiveInterpreterView({
     return () => {
       isMountedRef.current = false;
       observer?.disconnect();
-      cleanupSession(false, true);
+      abortSession(false, true);
     };
   }, [
-    cleanupSession,
+    abortSession,
     drawIdleWaveform,
     drawWaveformBars,
     refreshWaveformPalette,
@@ -1175,43 +1304,46 @@ export function LiveInterpreterView({
     isStartingRef.current = true;
 
     unlockSharedAudioPlayback();
-    cleanupSession(false);
-    const activeSessionId = sessionIdRef.current;
+    abortSession(false);
+    const activeCaptureId = captureSessionIdRef.current;
     const activeMode = engineModeRef.current;
 
     let captureCtx: AudioContext | undefined;
     let streamOutputCtx: AudioContext | null = null;
 
     setErrorMsg(null);
+    setCaptureHealthError(null);
+    setNoSpeechNotice(null);
+    setQuietMicWarning(false);
     setAudioNotice(null);
     setSavedNotice(null);
+    setIsFinishingStop(false);
     setStatus("connecting");
     setStatusNote("Turning on microphone...");
 
     try {
       sessionActiveRef.current = true;
-      preRollChunksRef.current = [];
-      turnChunksRef.current = [];
-      isSpeechActiveRef.current = false;
+      turnBufferRef.current.clear();
+      lastCanManualSendRef.current = false;
+      lastHasSpeechRef.current = false;
+      lastQuietWarnRef.current = false;
 
-      if (typeof AudioContext !== "undefined") {
-        captureCtx = new AudioContext();
-        void captureCtx.resume().catch(() => {});
-        if (activeMode === "stream") {
-          streamOutputCtx = new AudioContext({ sampleRate: 24000 });
-          streamOutputCtx.onstatechange = () => {
-            if (
-              streamOutputCtx &&
-              streamOutputCtx.state === "suspended" &&
-              sessionActiveRef.current &&
-              !isOutputMutedRef.current
-            ) {
-              void streamOutputCtx.resume().catch(() => {});
-            }
-          };
-          void streamOutputCtx.resume().catch(() => {});
-          outputCtxRef.current = streamOutputCtx;
-        }
+      // Create & resume capture AudioContext synchronously inside the user's tap
+      captureCtx = createTapAudioContext();
+      if (typeof AudioContext !== "undefined" && activeMode === "stream") {
+        streamOutputCtx = new AudioContext({ sampleRate: 24000 });
+        streamOutputCtx.onstatechange = () => {
+          if (
+            streamOutputCtx &&
+            streamOutputCtx.state === "suspended" &&
+            sessionActiveRef.current &&
+            !isOutputMutedRef.current
+          ) {
+            void streamOutputCtx.resume().catch(() => {});
+          }
+        };
+        void streamOutputCtx.resume().catch(() => {});
+        outputCtxRef.current = streamOutputCtx;
       }
 
       const capture = await startNoiseReducedCapture({
@@ -1223,47 +1355,73 @@ export function LiveInterpreterView({
             setSelectedDeviceId("");
           }
         },
+        onHealthIssue: (issue) => {
+          if (!isMountedRef.current || activeCaptureId !== captureSessionIdRef.current) {
+            return;
+          }
+          setCaptureHealthError(issue.message);
+          if (issue.fatal && sessionActiveRef.current) {
+            stopCaptureOnly(true);
+            setStatus("error");
+            setErrorMsg(issue.message);
+          }
+        },
+        onHealthRecovered: () => {
+          if (!isMountedRef.current || activeCaptureId !== captureSessionIdRef.current) {
+            return;
+          }
+          setCaptureHealthError(null);
+        },
         onAudioFrame: (frame) => {
+          const pausedForSpeakerVoice =
+            isSpeakingBackRef.current && voiceModeRef.current === "speaker";
           if (
             !sessionActiveRef.current ||
             isMicPausedRef.current ||
-            isSpeakingBackRef.current ||
-            activeSessionId !== sessionIdRef.current
+            pausedForSpeakerVoice ||
+            activeCaptureId !== captureSessionIdRef.current
           ) {
             return;
           }
 
           if (engineModeRef.current === "precision") {
             const now = Date.now();
-            if (!isSpeechActiveRef.current) {
-              preRollChunksRef.current.push(frame.processed);
-              if (preRollChunksRef.current.length > 3) {
-                preRollChunksRef.current.shift();
+            const update = turnBufferRef.current.pushFrame(
+              frame.processed,
+              frame.gateOpen,
+              now
+            );
+
+            if (update.canManualSend !== lastCanManualSendRef.current) {
+              lastCanManualSendRef.current = update.canManualSend;
+              if (isMountedRef.current) {
+                setHasBufferedSpeech(update.canManualSend);
               }
-              if (frame.gateOpen) {
-                isSpeechActiveRef.current = true;
-                speechStartedAtRef.current = now;
-                lastSpeechAtRef.current = now;
-                turnChunksRef.current = [...preRollChunksRef.current];
-                preRollChunksRef.current = [];
-                setHasBufferedSpeech(true);
+            }
+
+            if (update.hasSpeech && !lastHasSpeechRef.current) {
+              lastHasSpeechRef.current = true;
+              if (isMountedRef.current) {
+                setQuietMicWarning(false);
                 setStatusNote(
                   `Hearing ${LANGUAGES[directionRef.current.source].name}...`
                 );
               }
-            } else {
-              turnChunksRef.current.push(frame.processed);
-              if (frame.gateOpen) {
-                lastSpeechAtRef.current = now;
+            }
+
+            if (update.isQuietWarning !== lastQuietWarnRef.current) {
+              lastQuietWarnRef.current = update.isQuietWarning;
+              if (isMountedRef.current) {
+                setQuietMicWarning(update.isQuietWarning);
               }
-              const silenceDuration = now - lastSpeechAtRef.current;
-              const totalDuration = now - speechStartedAtRef.current;
-              if (
-                silenceDuration >= SILENCE_FLUSH_MS ||
-                totalDuration >= MAX_TURN_MS
-              ) {
-                flushPrecisionTurn(false);
-              }
+            }
+
+            if (update.autoFlushReason !== null) {
+              flushPrecisionTurn({
+                manual: update.autoFlushReason === "max_cap",
+                minSamples: MIN_SEND_SAMPLES,
+                resetBelowMin: true,
+              });
             }
           } else {
             const socket = wsRef.current;
@@ -1277,7 +1435,7 @@ export function LiveInterpreterView({
 
       if (
         !isMountedRef.current ||
-        activeSessionId !== sessionIdRef.current ||
+        activeCaptureId !== captureSessionIdRef.current ||
         !sessionActiveRef.current
       ) {
         capture.stop();
@@ -1310,7 +1468,7 @@ export function LiveInterpreterView({
           await streamOutputCtx.resume();
           if (
             !isMountedRef.current ||
-            activeSessionId !== sessionIdRef.current ||
+            activeCaptureId !== captureSessionIdRef.current ||
             !sessionActiveRef.current
           ) {
             capture.stop();
@@ -1387,7 +1545,7 @@ export function LiveInterpreterView({
               setErrorMsg(
                 msg.message ?? "Live translation session encountered an error."
               );
-              cleanupSession(false);
+              abortSession(false);
               setStatus("error");
             }
           } catch {
@@ -1400,7 +1558,7 @@ export function LiveInterpreterView({
           setErrorMsg(
             "Unable to maintain live WebSocket connection with the translation server."
           );
-          cleanupSession(false);
+          abortSession(false);
           setStatus("error");
         };
 
@@ -1408,7 +1566,7 @@ export function LiveInterpreterView({
           if (wsRef.current !== ws || !isMountedRef.current) return;
           clearWsPing();
           if (sessionActiveRef.current && engineModeRef.current === "stream") {
-            cleanupSession(false);
+            abortSession(false);
             setStatus((prev) => (prev === "error" ? "error" : "idle"));
           }
         };
@@ -1436,37 +1594,106 @@ export function LiveInterpreterView({
           outputCtxRef.current = null;
         }
       }
-      if (isMountedRef.current && activeSessionId === sessionIdRef.current) {
-        cleanupSession(false);
+      if (isMountedRef.current && activeCaptureId === captureSessionIdRef.current) {
+        abortSession(false);
         setStatus("error");
-        setErrorMsg(
+        const errName =
+          err instanceof Error
+            ? err.name
+            : typeof err === "object" && err !== null && "name" in err
+              ? String((err as { name?: unknown }).name)
+              : "";
+        const baseMsg =
           err instanceof Error
             ? err.message
-            : "Could not start microphone capture for live translation."
-        );
+            : "Could not start microphone capture for live translation.";
+        const friendlyMsg =
+          errName === "NotAllowedError"
+            ? `Microphone permission was blocked (${errName}). Allow microphone access in your browser settings, then tap Retry.`
+            : errName === "NotFoundError"
+              ? `No microphone was found on this device (${errName}). Connect a mic and tap Retry.`
+              : baseMsg;
+        setErrorMsg(friendlyMsg);
       }
     } finally {
       isStartingRef.current = false;
     }
   };
 
+  /**
+   * User Stop button: stops recording immediately, sends any buffered speech,
+   * and lets in-flight & queued translations finish and speak aloud.
+   */
   const handleStopLive = () => {
-    cleanupSession(true);
+    if (engineModeRef.current !== "precision") {
+      abortSession(true);
+      return;
+    }
+
+    const bufferedAudio = turnBufferRef.current.takeAudio({
+      minSamples: MIN_STOP_DRAIN_SAMPLES,
+      resetBelowMin: true,
+    });
+    const offsetAtStop = getElapsedSeconds();
+    const dir = directionRef.current;
+
+    stopCaptureOnly(true);
+    setCaptureHealthError(null);
+
+    const coordinator = getCoordinator();
+    const finalTask = bufferedAudio
+      ? createPrecisionTurnTask(bufferedAudio, offsetAtStop, dir)
+      : undefined;
+
+    const hasPendingWork =
+      Boolean(finalTask) ||
+      coordinator.getPendingTranslations() > 0 ||
+      coordinator.getPendingVoices() > 0;
+
+    if (hasPendingWork) {
+      setIsFinishingStop(true);
+      setStatusNote("Finishing translation of your last sentence...");
+      const drainGen = coordinator.getGeneration();
+      void coordinator.stopAndDrain(finalTask).finally(() => {
+        if (isMountedRef.current && coordinator.isCurrent(drainGen)) {
+          setIsFinishingStop(false);
+          setStatusNote("");
+        }
+      });
+    } else {
+      setStatusNote("");
+    }
   };
 
-  const handleToggleMute = () => {
-    const next = !isOutputMutedRef.current;
-    isOutputMutedRef.current = next;
-    setIsOutputMuted(next);
-    if (next) {
+  const handleSelectVoiceMode = (nextMode: VoiceOutputMode) => {
+    voiceModeRef.current = nextMode;
+    isOutputMutedRef.current = nextMode === "captions";
+    if (nextMode !== "captions") {
+      lastSpokenVoiceModeRef.current = nextMode;
+    }
+    setVoiceMode(nextMode);
+
+    if (nextMode === "captions") {
+      ttsAbortRef.current?.abort();
+      ttsAbortRef.current = null;
       replayAbortRef.current?.abort();
       stopScheduledAudio();
+      ensureWaveformLoop();
     } else {
       setAudioNotice(null);
       unlockSharedAudioPlayback();
       if (outputCtxRef.current && outputCtxRef.current.state !== "running") {
         void outputCtxRef.current.resume().catch(() => {});
       }
+      ensureWaveformLoop();
+    }
+  };
+
+  const handleToggleMute = () => {
+    if (voiceModeRef.current === "captions") {
+      handleSelectVoiceMode(lastSpokenVoiceModeRef.current);
+    } else {
+      handleSelectVoiceMode("captions");
     }
   };
 
@@ -1615,14 +1842,15 @@ export function LiveInterpreterView({
                   <m.button
                     type="button"
                     whileTap={{ scale: 0.97 }}
-                    disabled={!viewHasBufferedSpeech || viewIsTranslatingTurn}
-                    onClick={() => flushPrecisionTurn(true)}
+                    disabled={!viewHasBufferedSpeech}
+                    onClick={() => flushPrecisionTurn({ manual: true })}
+                    data-testid="translate-now-btn"
                     className="inline-flex min-h-[56px] items-center justify-center gap-2.5 rounded-full bg-[#0D5C4B] px-6 py-3.5 text-base font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#094538] disabled:opacity-45"
                   >
                     {viewIsTranslatingTurn ? (
                       <>
                         <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-                        <span>Translating...</span>
+                        <span>Translate Now</span>
                       </>
                     ) : (
                       <>
@@ -1708,6 +1936,159 @@ export function LiveInterpreterView({
             </button>
           </div>
         </div>
+
+        {/* Voice Output Mode Selector (Speaker / Earphones / Captions only) */}
+        <div className="mt-5 rounded-2xl border border-[#181613]/[0.07] bg-[#FAF8F4] p-3.5 sm:p-4">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-[#181613]">Voice</span>
+              {isRunning && voiceMode === "speaker" && viewIsSpeakingBack && (
+                <span
+                  data-testid="speaker-paused-badge"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-950"
+                >
+                  Listening paused while voice plays
+                </span>
+              )}
+              {isFinishingStop && (
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#0D5C4B]/12 px-2.5 py-0.5 text-xs font-semibold text-[#0D5C4B]"
+                >
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  Finishing last sentence…
+                </span>
+              )}
+            </div>
+
+            <div
+              role="group"
+              aria-label="Voice playback mode"
+              data-testid="voice-mode-group"
+              className="grid grid-cols-3 gap-1 rounded-xl border border-[#181613]/[0.08] bg-white p-1"
+            >
+              <button
+                type="button"
+                aria-pressed={voiceMode === "speaker"}
+                data-testid="voice-mode-speaker"
+                onClick={() => handleSelectVoiceMode("speaker")}
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+                  voiceMode === "speaker"
+                    ? "bg-[#0D5C4B] text-white"
+                    : "text-[#524E46] hover:text-[#181613]"
+                }`}
+              >
+                <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Speaker</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={voiceMode === "earphones"}
+                data-testid="voice-mode-earphones"
+                onClick={() => handleSelectVoiceMode("earphones")}
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+                  voiceMode === "earphones"
+                    ? "bg-[#0D5C4B] text-white"
+                    : "text-[#524E46] hover:text-[#181613]"
+                }`}
+              >
+                <Headphones className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Earphones</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={voiceMode === "captions"}
+                data-testid="voice-mode-captions"
+                onClick={() => handleSelectVoiceMode("captions")}
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+                  voiceMode === "captions"
+                    ? "bg-[#0D5C4B] text-white"
+                    : "text-[#524E46] hover:text-[#181613]"
+                }`}
+              >
+                <Subtitles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Captions only</span>
+              </button>
+            </div>
+          </div>
+
+          {voiceMode === "speaker" && (
+            <p className="mt-2 text-xs leading-relaxed text-[#524E46]">
+              Speaker mode pauses listening while the translated voice plays (words spoken during playback will be missed). For lectures, choose{" "}
+              <strong className="font-semibold text-[#181613]">Earphones</strong> or{" "}
+              <strong className="font-semibold text-[#181613]">Captions only</strong>.
+            </p>
+          )}
+          {voiceMode === "earphones" && (
+            <p
+              role="note"
+              data-testid="earphones-warning"
+              className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed font-medium text-amber-950"
+            >
+              Earphones mode keeps listening while voice plays so lecture words are not missed. Wear earphones — without earphones, the app will hear and translate itself.
+            </p>
+          )}
+          {voiceMode === "captions" && (
+            <p className="mt-2 text-xs leading-relaxed text-[#524E46]">
+              Captions only keeps listening continuously and displays large text with no spoken voice.
+            </p>
+          )}
+        </div>
+
+        {/* Plain status notices near buttons (2c: never fail silently) */}
+        {captureHealthError && !errorMsg && (
+          <div
+            role="alert"
+            data-testid="capture-health-error"
+            className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-red-50/90 px-4 py-3.5 text-sm text-red-900"
+          >
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertCircle
+                className="mt-0.5 h-4 w-4 shrink-0 text-[#C92A2A]"
+                aria-hidden="true"
+              />
+              <span className="break-words">{captureHealthError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleStartLive()}
+              className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[#C92A2A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#A61E1E] shrink-0"
+            >
+              Retry Mic
+            </button>
+          </div>
+        )}
+
+        {quietMicWarning && isRunning && !captureHealthError && !errorMsg && (
+          <div
+            role="status"
+            data-testid="quiet-mic-notice"
+            className="mt-4 flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-sm text-amber-950"
+          >
+            <AlertCircle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+              aria-hidden="true"
+            />
+            <span>
+              Listening, but no clear voice is reaching the mic yet. Speak closer, or tap{" "}
+              <strong className="font-semibold">Translate Now</strong> to send what was recorded.
+            </span>
+          </div>
+        )}
+
+        {noSpeechNotice && !errorMsg && (
+          <div
+            role="status"
+            data-testid="no-speech-notice"
+            className="mt-4 flex items-start gap-2.5 rounded-2xl border border-[#181613]/12 bg-[#FAF8F4] px-4 py-3 text-sm text-[#3A3731]"
+          >
+            <AlertCircle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[#635D54]"
+              aria-hidden="true"
+            />
+            <span>{noSpeechNotice}</span>
+          </div>
+        )}
 
         {/* Calm Audio Meter & Settings Toggle */}
         <div className="mt-6 flex flex-col gap-4 border-t border-[#181613]/[0.07] pt-5 sm:flex-row sm:items-center sm:justify-between">
@@ -1978,16 +2359,27 @@ export function LiveInterpreterView({
         {errorMsg && (
           <div
             role="alert"
-            className="mt-5 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/90 px-5 py-4 text-base text-red-900"
+            className="mt-5 flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-red-200 bg-red-50/90 px-5 py-4 text-base text-red-900"
           >
-            <AlertCircle
-              className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]"
-              aria-hidden="true"
-            />
-            <div className="flex-1 min-w-0">
-              <p className="font-semibold">Attention needed</p>
-              <p className="mt-0.5 break-words text-sm text-red-800">{errorMsg}</p>
+            <div className="flex items-start gap-3 flex-1 min-w-0">
+              <AlertCircle
+                className="mt-0.5 h-5 w-5 shrink-0 text-[#C92A2A]"
+                aria-hidden="true"
+              />
+              <div className="flex-1 min-w-0">
+                <p className="font-semibold">Attention needed</p>
+                <p className="mt-0.5 break-words text-sm text-red-800">{errorMsg}</p>
+              </div>
             </div>
+            {!isRunning && (
+              <button
+                type="button"
+                onClick={() => void handleStartLive()}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[#C92A2A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#A61E1E] shrink-0"
+              >
+                Retry Mic
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -2028,12 +2420,18 @@ export function LiveInterpreterView({
                 viewSegments.length === 0 && !viewLiveInputDraft && !viewLiveOutputDraft
               }
               onClick={() => {
+                if (sessionActiveRef.current || isFinishingStop || isTranslatingTurn || isSpeakingBack) {
+                  abortSession(true);
+                }
                 inputDraftRef.current = "";
                 outputDraftRef.current = "";
+                segmentsRef.current = [];
                 setSegments([]);
                 setLiveInputDraft("");
                 setLiveOutputDraft("");
                 setSavedNotice(null);
+                setNoSpeechNotice(null);
+                setErrorMsg(null);
               }}
               className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#181613]/12 bg-white px-4 py-2 text-sm font-semibold text-[#524E46] whitespace-nowrap transition-colors hover:bg-[#F6F3EC] disabled:opacity-40"
             >
