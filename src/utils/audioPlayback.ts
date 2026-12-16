@@ -10,7 +10,45 @@ export interface PlayBase64AudioOptions {
   mimeType?: string;
   onStart?: (audio: HTMLAudioElement | null, durationSec: number) => void;
   onProgress?: (progress: number) => void;
+  onError?: (reason: string) => void;
   tailMs?: number;
+}
+
+function parsePcmSampleRate(mimeType: string | undefined, fallback = 24_000): number {
+  if (!mimeType) return fallback;
+  const match = mimeType.match(/rate\s*=\s*(\d{4,6})/i);
+  if (!match) return fallback;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed >= 8_000 && parsed <= 96_000
+    ? parsed
+    : fallback;
+}
+
+function hasRiffHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46
+  );
+}
+
+function decodeRawPcm16ToAudioBuffer(
+  ctx: AudioContext,
+  bytes: Uint8Array,
+  sampleRate: number
+): AudioBuffer | null {
+  const sampleCount = Math.floor(bytes.byteLength / 2);
+  if (sampleCount <= 0) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+  const float32 = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    float32[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  const buffer = ctx.createBuffer(1, sampleCount, sampleRate);
+  buffer.copyToChannel(float32, 0);
+  return buffer;
 }
 
 let sharedAudioContext: AudioContext | null = null;
@@ -239,7 +277,7 @@ export function playBase64Audio(
     }
 
     // 1. Preferred path: unlocked shared Web Audio context (iOS-safe, zero Blob churn)
-    const ctx = getSharedAudioContext();
+    const ctx = getSharedAudioContext() ?? unlockSharedAudioPlayback();
     if (ctx) {
       if (ctx.state !== "running") {
         await new Promise<void>((resolve) => {
@@ -250,7 +288,7 @@ export function playBase64Audio(
             clearResumeTimer();
             resolve();
           };
-          resumeTimer = setTimeout(finish, 150);
+          resumeTimer = setTimeout(finish, 250);
           try {
             ctx.resume().then(finish, finish);
           } catch {
@@ -263,11 +301,39 @@ export function playBase64Audio(
 
       if (ctx.state === "running") {
         try {
-          const copy = bytes.buffer.slice(
-            bytes.byteOffset,
-            bytes.byteOffset + bytes.byteLength
+          const isExplicitPcm = /audio\/(l16|pcm)\b/i.test(
+            options.mimeType ?? ""
           );
-          const buffer = await ctx.decodeAudioData(copy);
+          let buffer: AudioBuffer | null = null;
+
+          if (!isExplicitPcm) {
+            try {
+              const copy = bytes.buffer.slice(
+                bytes.byteOffset,
+                bytes.byteOffset + bytes.byteLength
+              );
+              buffer = await ctx.decodeAudioData(copy);
+            } catch {
+              // Fall back to direct PCM16 decoding if the server returned headerless PCM
+              if (!hasRiffHeader(bytes)) {
+                buffer = decodeRawPcm16ToAudioBuffer(
+                  ctx,
+                  bytes,
+                  parsePcmSampleRate(options.mimeType, 24_000)
+                );
+              }
+            }
+          } else {
+            buffer = decodeRawPcm16ToAudioBuffer(
+              ctx,
+              bytes,
+              parsePcmSampleRate(options.mimeType, 24_000)
+            );
+          }
+
+          if (!buffer) {
+            throw new Error("Could not decode audio buffer");
+          }
           if (cancelled || settled) return;
 
           const source = ctx.createBufferSource();
@@ -351,6 +417,7 @@ export function playBase64Audio(
         finishNaturally();
       };
       audio.onerror = () => {
+        options.onError?.("Could not play translated audio on this device.");
         settle();
       };
       audio.onpause = () => {
@@ -386,7 +453,12 @@ export function playBase64Audio(
         audio,
         Number.isFinite(audio.duration) ? audio.duration : 0
       );
-    } catch {
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "NotAllowedError"
+          ? "Browser blocked automatic sound playback. Tap Sound On or Hear Again."
+          : "Could not play translated audio on this device.";
+      options.onError?.(msg);
       settle();
     }
   })();

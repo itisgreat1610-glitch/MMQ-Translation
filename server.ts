@@ -56,6 +56,13 @@ import {
   normalizeUsageRange,
   type UsageFeature,
 } from "./src/utils/usagePricing";
+import {
+  ensureWavAudio,
+  formatRecentContextPrompt,
+  needsKhmerScriptRepair,
+  sanitizeRecentContext,
+  type RecentContextTurn,
+} from "./src/utils/khmerAndAudio";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -955,6 +962,7 @@ interface TtsResult {
   audioBase64: string;
   mimeType: string;
   voiceName: string;
+  modelUsed?: string;
   usage?: GeminiTokenUsage;
   cached?: boolean;
 }
@@ -1033,13 +1041,90 @@ function pruneTtsCache(now = Date.now()): void {
   }
 }
 
+const KHMER_TARGET_STRICT_GUIDANCE =
+  "CRITICAL CAMBODIAN KHMER RULES: When translating into Khmer (km), write ONLY in natural, idiomatic standard Cambodian Khmer Unicode script (ភាសាខ្មែរ, U+1780–U+17FF) with accurate Khmer spelling and subscript consonants (coeng ្). NEVER output Thai characters (ก–ฮ), Lao characters (ກ–ຮ), or Thai loan-script substitutions. Use natural Cambodian vocabulary and polite phrasing.";
+
+const TTS_MODEL_FALLBACKS: ReadonlyArray<{
+  model: string;
+  useSpeechMetadata: boolean;
+}> = [
+  { model: "gemini-3.8-flash-lite-tts", useSpeechMetadata: true },
+  { model: "gemini-3.8-flash-tts", useSpeechMetadata: false },
+  { model: "gemini-3.1-flash-tts", useSpeechMetadata: false },
+];
+
+async function repairKhmerTranslation(params: {
+  sourceText: string;
+  sourceLang: LangCode;
+  draftKhmer: string;
+  glossary?: string;
+  abortSignal?: AbortSignal;
+}): Promise<{
+  translatedText: string;
+  phoneticGuide?: string;
+  usage: GeminiTokenUsage;
+} | null> {
+  const { sourceText, sourceLang, draftKhmer, glossary = "", abortSignal } = params;
+  if (abortSignal?.aborted) return null;
+
+  const sourceName = LANGUAGE_LABELS[sourceLang];
+  const cleanGlossary = sanitizeGlossary(glossary, 400);
+  const glossaryNote = cleanGlossary
+    ? ` Honor these glossary terms: <glossary>${cleanGlossary}</glossary>.`
+    : "";
+
+  try {
+    const response = await getAiClient().models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: `Source (${sourceName}): ${sourceText}\nDraft translation (contains script/language error): ${draftKhmer}\n\nRewrite strictly into clean, natural standard Cambodian Khmer Unicode script (ភាសាខ្មែរ).`,
+      config: {
+        httpOptions: { timeout: 15_000 },
+        abortSignal,
+        maxOutputTokens: 1024,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        systemInstruction:
+          `${KHMER_TARGET_STRICT_GUIDANCE} ` +
+          `Your ONLY job is to output the accurate Cambodian Khmer translation of the Source sentence in pure Khmer Unicode script (zero Thai or Lao characters).${glossaryNote}`,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            translatedText: { type: Type.STRING },
+            phoneticGuide: { type: Type.STRING },
+          },
+          required: ["translatedText", "phoneticGuide"],
+        },
+      },
+    });
+
+    const parsed = JSON.parse((response.text ?? "").trim()) as {
+      translatedText?: string;
+      phoneticGuide?: string;
+    };
+    const repaired = parsed.translatedText?.trim() ?? "";
+    if (!repaired || needsKhmerScriptRepair(repaired, sourceText)) {
+      return null;
+    }
+    return {
+      translatedText: repaired,
+      phoneticGuide: parsed.phoneticGuide?.trim() || undefined,
+      usage: extractGeminiUsage(response),
+    };
+  } catch (err) {
+    if (!isAbortError(err)) {
+      logUpstreamError("khmer:script-repair", err);
+    }
+    return null;
+  }
+}
+
 async function synthesizeSpeechWav(
   text: string,
   targetLang: LangCode,
   voiceName: string,
   options: { timeoutMs?: number; maxAttempts?: number; abortSignal?: AbortSignal } = {}
 ): Promise<TtsResult> {
-  const { timeoutMs = 10_000, maxAttempts = 3, abortSignal } = options;
+  const { timeoutMs = 12_000, maxAttempts = 2, abortSignal } = options;
   const safeVoice =
     typeof voiceName === "string" && ALLOWED_VOICES.has(voiceName) && voiceName !== "mirror"
       ? voiceName
@@ -1067,57 +1152,91 @@ async function synthesizeSpeechWav(
   let flight = inFlightTts.get(cacheKey);
   if (!flight) {
     const sharedController = new AbortController();
-    const promise = withRetry(
-      async () => {
-        const response = await getBetaAiClient().models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-          contents: [
-            {
-              role: "user",
-              parts: [
-                {
-                  text: trimmedText,
-                  speechMetadata: {
-                    style: TTS_STYLES[targetLang] ?? TTS_STYLES.en,
+    const promise = (async () => {
+      let lastErr: unknown;
+      for (const candidate of TTS_MODEL_FALLBACKS) {
+        if (sharedController.signal.aborted) {
+          throw (
+            sharedController.signal.reason ??
+            Object.assign(new Error("Request aborted"), { name: "AbortError" })
+          );
+        }
+        try {
+          const result = await withRetry(
+            async () => {
+              const contents = candidate.useSpeechMetadata
+                ? [
+                    {
+                      role: "user" as const,
+                      parts: [
+                        {
+                          text: trimmedText,
+                          speechMetadata: {
+                            style: TTS_STYLES[targetLang] ?? TTS_STYLES.en,
+                          },
+                        },
+                      ],
+                    },
+                  ]
+                : targetLang === "km"
+                  ? `Read aloud clearly in natural Cambodian Khmer (ភាសាខ្មែរ):\n${trimmedText}`
+                  : trimmedText;
+
+              const response = await getBetaAiClient().models.generateContent({
+                model: candidate.model,
+                contents,
+                config: {
+                  httpOptions: { timeout: timeoutMs },
+                  abortSignal: sharedController.signal,
+                  responseModalities: ["AUDIO"],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: safeVoice },
+                    },
                   },
                 },
-              ],
-            },
-          ],
-          config: {
-            httpOptions: { timeout: timeoutMs },
-            abortSignal: sharedController.signal,
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: safeVoice },
-              },
-            },
-          },
-        });
+              });
 
-        const audioPart = response.candidates?.[0]?.content?.parts?.find(
-          (p) => typeof p.inlineData?.data === "string" && p.inlineData.data.length > 0
-        );
-        const base64Audio = audioPart?.inlineData?.data;
-        if (!base64Audio) {
-          throw Object.assign(new Error("Speech model did not return audio."), {
-            status: 502,
-          });
+              const audioPart = response.candidates?.[0]?.content?.parts?.find(
+                (p) =>
+                  typeof p.inlineData?.data === "string" &&
+                  p.inlineData.data.length > 0
+              );
+              const base64Audio = audioPart?.inlineData?.data;
+              if (!base64Audio) {
+                throw Object.assign(
+                  new Error("Speech model did not return audio."),
+                  { status: 502 }
+                );
+              }
+
+              const normalized = ensureWavAudio(
+                base64Audio,
+                audioPart?.inlineData?.mimeType
+              );
+
+              return {
+                audioBase64: normalized.audioBase64,
+                mimeType: normalized.mimeType,
+                voiceName: safeVoice,
+                modelUsed: candidate.model,
+                usage: extractGeminiUsage(response),
+                cached: false,
+              } satisfies TtsResult;
+            },
+            { maxAttempts, abortSignal: sharedController.signal }
+          );
+
+          putCachedTts(cacheKey, result);
+          return result;
+        } catch (err) {
+          lastErr = err;
+          if (isAbortError(err)) throw err;
+          logUpstreamError(`tts:fallback:${candidate.model}`, err);
         }
-
-        const result: TtsResult = {
-          audioBase64: base64Audio,
-          mimeType: audioPart?.inlineData?.mimeType || "audio/wav",
-          voiceName: safeVoice,
-          usage: extractGeminiUsage(response),
-          cached: false,
-        };
-        putCachedTts(cacheKey, result);
-        return result;
-      },
-      { maxAttempts, abortSignal: sharedController.signal }
-    ).finally(() => {
+      }
+      throw lastErr ?? new Error("Speech synthesis failed across TTS models.");
+    })().finally(() => {
       if (inFlightTts.get(cacheKey)?.promise === promise) {
         inFlightTts.delete(cacheKey);
       }
@@ -1200,6 +1319,7 @@ async function translateAudioMultiTarget(params: {
   sourceLang: LangCode;
   targetLangs: LangCode[];
   glossary?: string;
+  recentContext?: RecentContextTurn[];
   abortSignal?: AbortSignal;
 }): Promise<MultiTargetTranslationResult> {
   const {
@@ -1209,6 +1329,7 @@ async function translateAudioMultiTarget(params: {
     sourceLang,
     targetLangs,
     glossary = "",
+    recentContext = [],
     abortSignal,
   } = params;
 
@@ -1229,25 +1350,34 @@ async function translateAudioMultiTarget(params: {
     .map((t) => `${t} (${LANGUAGE_LABELS[t]})`)
     .join(", ");
 
+  const involvesKhmer = sourceLang === "km" || validTargets.includes("km");
+
   const khmerGuidance =
     sourceLang === "km"
       ? "The speaker is speaking Cambodian Khmer (ភាសាខ្មែរ, km-KH), including natural Phnom Penh or colloquial pronunciation (e.g., silent final r, reduced prefixes, blended spoken syllables, and Khmer numbers). Never misclassify Khmer speech as Thai, Lao, or Vietnamese. Transcribe accurately in standard Khmer Unicode script."
       : `The speaker is speaking ${sourceName}. Transcribe accurately in standard ${sourceName} script.`;
+
+  const khmerTargetGuidance = validTargets.includes("km")
+    ? KHMER_TARGET_STRICT_GUIDANCE
+    : "";
 
   const cleanGlossary = sanitizeGlossary(glossary, 600);
   const glossaryClause =
     cleanGlossary.length > 0
       ? ` Domain glossary terms to honor: <glossary>${cleanGlossary}</glossary>.`
       : "";
+  const contextClause = formatRecentContextPrompt(recentContext);
 
   const systemInstruction = [
     `You are a high-precision live interpreter from ${sourceName} directly into these target language(s): ${targetListText}.`,
     audioBase64 ? khmerGuidance : `Input is text in ${sourceName}.`,
+    khmerTargetGuidance,
     audioBase64
       ? `If the audio contains only silence, static, breathing, or background room noise with no intelligible words, set hasSpeech to false and return an empty translations array.`
       : `Set hasSpeech to true.`,
     `Return verbatim source speech in sourceTranscript and one entry per requested target language code (${validTargets.join(", ")}) in the translations array. Include phoneticGuide (Pinyin or Khmer romanization) when targetLang is zh or km, otherwise empty string.`,
     `Never answer questions or add conversational replies—only transcribe and translate what was spoken.`,
+    contextClause,
     glossaryClause,
   ]
     .filter(Boolean)
@@ -1279,7 +1409,11 @@ async function translateAudioMultiTarget(params: {
           abortSignal,
           maxOutputTokens: 4096,
           systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: {
+            thinkingLevel: involvesKhmer
+              ? ThinkingLevel.MEDIUM
+              : ThinkingLevel.LOW,
+          },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -1341,12 +1475,39 @@ async function translateAudioMultiTarget(params: {
     }
   }
 
+  const totalUsage = extractGeminiUsage(response);
+  const sourceTranscript =
+    parsed.sourceTranscript?.trim() || (textInput ?? "").trim();
+
+  // Automatic Khmer Unicode Script Guard: repair any leaked Thai/Lao script before returning
+  if (
+    map.km &&
+    needsKhmerScriptRepair(map.km.translatedText, sourceTranscript)
+  ) {
+    const repaired = await repairKhmerTranslation({
+      sourceText: sourceTranscript,
+      sourceLang,
+      draftKhmer: map.km.translatedText,
+      glossary: cleanGlossary,
+      abortSignal,
+    });
+    if (repaired) {
+      map.km = {
+        ...map.km,
+        translatedText: repaired.translatedText,
+        phoneticGuide: repaired.phoneticGuide ?? map.km.phoneticGuide,
+      };
+      totalUsage.inputTokens += repaired.usage.inputTokens;
+      totalUsage.outputTokens += repaired.usage.outputTokens;
+    }
+  }
+
   const hasAnyTranslation = Object.keys(map).length > 0;
   return {
     hasSpeech: Boolean(parsed.hasSpeech) && hasAnyTranslation,
-    sourceTranscript: parsed.sourceTranscript?.trim() || (textInput ?? "").trim(),
+    sourceTranscript,
     translations: map,
-    usage: extractGeminiUsage(response),
+    usage: totalUsage,
   };
 }
 
@@ -2543,6 +2704,7 @@ async function startServer(): Promise<void> {
         const systemInstruction = [
           `You are an expert direct interpreter translating strictly from ${sourceName} to ${targetName}.`,
           `Translate directly without pivoting artifacts, preserving tone, numbers, dates, names, and cultural politeness.`,
+          targetLang === "km" ? KHMER_TARGET_STRICT_GUIDANCE : "",
           `Register: ${registerInstruction[safeRegister]}`,
           includePhonetic
             ? `Provide a clean phoneticGuide (romanization / Pinyin / pronunciation guide) for the translated text when the target language is Khmer or Chinese, or a concise pronunciation aid otherwise.`
@@ -2563,7 +2725,12 @@ async function startServer(): Promise<void> {
                 abortSignal: controller.signal,
                 maxOutputTokens: 2048,
                 systemInstruction,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                thinkingConfig: {
+                  thinkingLevel:
+                    sourceLang === "km" || targetLang === "km"
+                      ? ThinkingLevel.MEDIUM
+                      : ThinkingLevel.LOW,
+                },
                 responseMimeType: "application/json",
                 responseSchema: {
                   type: Type.OBJECT,
@@ -2608,6 +2775,34 @@ async function startServer(): Promise<void> {
         }
 
         const translateUsage = extractGeminiUsage(response);
+        let finalTranslatedText = parsed.translatedText ?? "";
+        let finalPhoneticGuide = includePhonetic
+          ? (parsed.phoneticGuide ?? "")
+          : "";
+
+        if (
+          targetLang === "km" &&
+          needsKhmerScriptRepair(finalTranslatedText, text.trim())
+        ) {
+          const repaired = await repairKhmerTranslation({
+            sourceText: text.trim(),
+            sourceLang: sourceLang as LangCode,
+            draftKhmer: finalTranslatedText,
+            glossary: cleanGlossary,
+            abortSignal: controller.signal,
+          });
+          if (repaired) {
+            finalTranslatedText = repaired.translatedText;
+            if (includePhonetic && repaired.phoneticGuide) {
+              finalPhoneticGuide = repaired.phoneticGuide;
+            }
+            translateUsage.inputTokens += repaired.usage.inputTokens;
+            translateUsage.outputTokens += repaired.usage.outputTokens;
+          }
+        }
+
+        if (controller.signal.aborted || res.writableEnded) return;
+
         recordUsage({
           user: res.locals.authUser as AuthUser | undefined,
           feature: "direct_text",
@@ -2617,8 +2812,8 @@ async function startServer(): Promise<void> {
         });
 
         res.json({
-          translatedText: parsed.translatedText ?? "",
-          phoneticGuide: includePhonetic ? (parsed.phoneticGuide ?? "") : "",
+          translatedText: finalTranslatedText,
+          phoneticGuide: finalPhoneticGuide,
           registerNotes: parsed.registerNotes ?? "",
           sourceLang,
           targetLang,
@@ -2657,6 +2852,7 @@ async function startServer(): Promise<void> {
           sourceLang = "km",
           targetLang = "zh",
           glossary = "",
+          recentContext,
           speakOutput = true,
           voiceName = "Kore",
         } = req.body ?? {};
@@ -2700,6 +2896,7 @@ async function startServer(): Promise<void> {
           sourceLang,
           targetLangs: [targetLang],
           glossary: typeof glossary === "string" ? glossary : "",
+          recentContext: sanitizeRecentContext(recentContext),
           abortSignal: controller.signal,
         });
 
@@ -2728,19 +2925,20 @@ async function startServer(): Promise<void> {
 
         let outputAudioBase64: string | null = null;
         let outputMimeType: string | null = null;
+        let ttsErrorMsg: string | null = null;
         if (speakOutput) {
           try {
             const tts = await synthesizeSpeechWav(
               primary.translatedText,
               targetLang,
               voiceName,
-              { timeoutMs: 10_000, abortSignal: controller.signal }
+              { timeoutMs: 12_000, abortSignal: controller.signal }
             );
             if (!tts.cached && tts.usage) {
               recordUsage({
                 user: res.locals.authUser as AuthUser | undefined,
                 feature: "tts",
-                model: "gemini-3.8-flash-lite-tts",
+                model: tts.modelUsed ?? "gemini-3.8-flash-lite-tts",
                 inputTokens: tts.usage.inputTokens,
                 outputTokens: tts.usage.outputTokens,
               });
@@ -2750,6 +2948,7 @@ async function startServer(): Promise<void> {
           } catch (ttsErr) {
             if (!isAbortError(ttsErr)) {
               logUpstreamError("api:translate-audio:tts", ttsErr);
+              ttsErrorMsg = extractErrorMessage(ttsErr).message;
             }
             outputAudioBase64 = null;
             outputMimeType = null;
@@ -2765,6 +2964,7 @@ async function startServer(): Promise<void> {
           phoneticGuide: primary.phoneticGuide ?? "",
           audioBase64: outputAudioBase64,
           mimeType: outputAudioBase64 ? outputMimeType ?? "audio/wav" : null,
+          ttsError: ttsErrorMsg,
         });
       } catch (err) {
         if (controller.signal.aborted || res.writableEnded || res.headersSent) {
@@ -2809,14 +3009,14 @@ async function startServer(): Promise<void> {
           return;
         }
         const tts = await synthesizeSpeechWav(text, targetLang, voiceName, {
-          timeoutMs: 10_000,
+          timeoutMs: 12_000,
           abortSignal: controller.signal,
         });
         if (!tts.cached && tts.usage) {
           recordUsage({
             user: res.locals.authUser as AuthUser | undefined,
             feature: "tts",
-            model: "gemini-3.8-flash-lite-tts",
+            model: tts.modelUsed ?? "gemini-3.8-flash-lite-tts",
             inputTokens: tts.usage.inputTokens,
             outputTokens: tts.usage.outputTokens,
           });
@@ -3156,7 +3356,9 @@ async function startServer(): Promise<void> {
 
     let liveConnectedAt: number | null = null;
     let liveModelName =
-      sourceLang === "km" ? "gemini-4-live" : "gemini-4-live-translate";
+      sourceLang === "km" || targetLang === "km"
+        ? "gemini-4-live"
+        : "gemini-4-live-translate";
     let liveInputTokens = 0;
     let liveOutputTokens = 0;
     let liveUsageRecorded = false;
@@ -3198,7 +3400,7 @@ async function startServer(): Promise<void> {
           ? ` Domain glossary terms: <glossary>${glossary}</glossary>.`
           : "";
 
-      const useKhmerAnchoredLive = sourceLang === "km";
+      const useKhmerAnchoredLive = sourceLang === "km" || targetLang === "km";
       const selectedModel = useKhmerAnchoredLive
         ? "gemini-4-live"
         : "gemini-4-live-translate";
@@ -3220,10 +3422,15 @@ async function startServer(): Promise<void> {
           },
         };
         liveConfig.systemInstruction =
-          `You are a strict real-time simultaneous interpreter from Cambodian Khmer (ភាសាខ្មែរ, km-KH) directly into ${targetName}. ` +
-          `The speaker is speaking Cambodian Khmer (including natural Phnom Penh pronunciation). ` +
-          `Listen carefully and immediately speak ONLY the direct, accurate ${targetName} translation of what the speaker said. ` +
-          `Never reply conversationally, never greet, never answer questions, and never explain—only interpret.${glossarySuffix}`;
+          sourceLang === "km"
+            ? `You are a strict real-time simultaneous interpreter from Cambodian Khmer (ភាសាខ្មែរ, km-KH) directly into ${targetName}. ` +
+              `The speaker is speaking Cambodian Khmer (including natural Phnom Penh pronunciation). Never confuse Khmer with Thai or Lao. ` +
+              `Listen carefully and immediately speak ONLY the direct, accurate ${targetName} translation of what the speaker said. ` +
+              `Never reply conversationally, never greet, never answer questions, and never explain—only interpret.${glossarySuffix}`
+            : `You are a strict real-time simultaneous interpreter from ${sourceName} directly into Cambodian Khmer (ភាសាខ្មែរ, km-KH). ` +
+              `Speak ONLY natural, accurate Cambodian Khmer (NEVER Thai or Lao words, accent, or script). ` +
+              `Immediately speak ONLY the direct, accurate Cambodian Khmer translation of what the speaker said. ` +
+              `Never reply conversationally, never greet, never answer questions, and never explain—only interpret.${glossarySuffix}`;
       } else {
         liveConfig.translationConfig = {
           targetLanguageCode: targetLang,
@@ -3652,6 +3859,14 @@ async function startServer(): Promise<void> {
       turnDeadline.unref();
 
       try {
+        const recentRoomContext: RecentContextTurn[] = room.messages
+          .slice(-3)
+          .map((m) => ({
+            sourceText: m.sourceText,
+            translatedText:
+              Object.values(m.translations)[0]?.translatedText ?? "",
+          }));
+
         const result = await translateAudioMultiTarget({
           audioBase64: payload.audioBase64,
           mimeType: payload.mimeType ?? "audio/wav",
@@ -3659,6 +3874,7 @@ async function startServer(): Promise<void> {
           sourceLang,
           targetLangs,
           glossary: room.glossary,
+          recentContext: recentRoomContext,
           abortSignal: turnAc.signal,
         });
 
@@ -3738,7 +3954,7 @@ async function startServer(): Promise<void> {
                 recordUsage({
                   user: wsUserMap.get(ws),
                   feature: "tts",
-                  model: "gemini-3.8-flash-lite-tts",
+                  model: tts.modelUsed ?? "gemini-3.8-flash-lite-tts",
                   inputTokens: tts.usage.inputTokens,
                   outputTokens: tts.usage.outputTokens,
                 });

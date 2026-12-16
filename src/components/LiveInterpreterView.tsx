@@ -191,6 +191,7 @@ export function LiveInterpreterView({
   const [status, setStatus] = useState<ConnectionState>("idle");
   const [statusNote, setStatusNote] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
   const [isMicPaused, setIsMicPaused] = useState(false);
   const [isOutputMuted, setIsOutputMuted] = useState(false);
   const [voice, setVoice] = useState("Kore");
@@ -255,6 +256,7 @@ export function LiveInterpreterView({
   const inputDraftRef = useRef("");
   const outputDraftRef = useRef("");
   const directionRef = useRef(direction);
+  const segmentsRef = useRef<TranscriptSegment[]>([]);
   const voiceRef = useRef(voice);
   const glossaryRef = useRef(glossary);
   const engineModeRef = useRef<LiveEngineMode>(engineMode);
@@ -299,6 +301,10 @@ export function LiveInterpreterView({
       mediaDevices.removeEventListener("devicechange", handleDeviceChange);
     };
   }, [refreshAudioInputs]);
+
+  useEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
 
   useEffect(() => {
     isOutputMutedRef.current = isOutputMuted;
@@ -516,7 +522,7 @@ export function LiveInterpreterView({
 
   useEffect(() => {
     directionRef.current = direction;
-    if (direction.source === "km") {
+    if (direction.source === "km" || direction.target === "km") {
       setEngineMode("precision");
     }
     refreshWaveformPalette();
@@ -565,7 +571,17 @@ export function LiveInterpreterView({
   const playPcmChunk = (base64Data: string) => {
     if (isOutputMutedRef.current) return;
     const ctx = outputCtxRef.current;
-    if (!ctx) return;
+    if (!ctx || ctx.state === "closed") return;
+
+    if (ctx.state !== "running") {
+      void ctx.resume().catch(() => {
+        if (isMountedRef.current) {
+          setAudioNotice(
+            "Audio output was paused by the browser. Tap Sound On to resume voice."
+          );
+        }
+      });
+    }
 
     const pcm16 = base64ToPcm16(base64Data);
     const float32 = pcm16ToFloat32(pcm16);
@@ -581,7 +597,7 @@ export function LiveInterpreterView({
     const wasEmpty = scheduledSourcesRef.current.length === 0;
 
     const now = ctx.currentTime;
-    const startAt = Math.max(now, nextStartTimeRef.current);
+    const startAt = Math.max(now + 0.01, nextStartTimeRef.current);
     source.start(startAt);
     nextStartTimeRef.current = startAt + audioBuffer.duration;
     scheduledSourcesRef.current.push(source);
@@ -633,6 +649,16 @@ export function LiveInterpreterView({
       audioBase64: base64Wav,
       mimeType: mimeType ?? "audio/wav",
       tailMs: 220,
+      onStart: () => {
+        if (isMountedRef.current) {
+          setAudioNotice(null);
+        }
+      },
+      onError: (reason) => {
+        if (isMountedRef.current) {
+          setAudioNotice(reason);
+        }
+      },
       onProgress: segmentId
         ? (progress) => {
             publishPlayback(segmentId, progress, true);
@@ -798,6 +824,11 @@ export function LiveInterpreterView({
       setStatusNote(`Translating into ${LANGUAGES[dir.target].name}...`);
 
       try {
+        const recentContext = segmentsRef.current.slice(-3).map((seg) => ({
+          sourceText: seg.sourceText,
+          translatedText: seg.translatedText,
+        }));
+
         const res = await fetch("/api/translate-audio", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -808,8 +839,9 @@ export function LiveInterpreterView({
             sourceLang: dir.source,
             targetLang: dir.target,
             glossary: glossaryRef.current.trim(),
-            speakOutput:
-              !isOutputMutedRef.current && sessionActiveRef.current,
+            recentContext,
+            // Decouple captions from TTS so Khmer text renders immediately (~1–2s), then speaks right away
+            speakOutput: false,
             voiceName: voiceRef.current,
           }),
         });
@@ -821,6 +853,7 @@ export function LiveInterpreterView({
           phoneticGuide?: string;
           audioBase64?: string | null;
           mimeType?: string;
+          ttsError?: string | null;
           error?: string;
         };
 
@@ -854,18 +887,67 @@ export function LiveInterpreterView({
           ]);
 
           if (
-            data.audioBase64 &&
             !isOutputMutedRef.current &&
             turnSessionId === sessionIdRef.current &&
             sessionActiveRef.current
           ) {
-            setStatusNote(`Speaking ${LANGUAGES[dir.target].name} translation...`);
-            await playWavReply(
-              data.audioBase64,
-              turnSessionId,
-              segmentId,
-              data.mimeType
+            setStatusNote(
+              `Preparing ${LANGUAGES[dir.target].name} voice...`
             );
+            try {
+              const ttsRes = await fetch("/api/tts", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                signal: controller.signal,
+                body: JSON.stringify({
+                  text: data.translatedText,
+                  targetLang: dir.target,
+                  voiceName:
+                    voiceRef.current === "mirror" ? "Kore" : voiceRef.current,
+                }),
+              });
+              const ttsData = (await ttsRes.json().catch(() => ({}))) as {
+                audioBase64?: string;
+                mimeType?: string;
+                error?: string;
+              };
+              if (
+                controller.signal.aborted ||
+                !isMountedRef.current ||
+                turnSessionId !== sessionIdRef.current ||
+                !sessionActiveRef.current ||
+                isOutputMutedRef.current
+              ) {
+                return;
+              }
+              if (ttsRes.ok && ttsData.audioBase64) {
+                setAudioNotice(null);
+                setStatusNote(
+                  `Speaking ${LANGUAGES[dir.target].name} translation...`
+                );
+                await playWavReply(
+                  ttsData.audioBase64,
+                  turnSessionId,
+                  segmentId,
+                  ttsData.mimeType
+                );
+              } else {
+                setAudioNotice(
+                  ttsData.error ??
+                    "Voice could not be synthesized for this sentence — tap Hear Again to retry."
+                );
+              }
+            } catch (ttsErr) {
+              if (
+                !controller.signal.aborted &&
+                !(ttsErr instanceof DOMException && ttsErr.name === "AbortError") &&
+                isMountedRef.current
+              ) {
+                setAudioNotice(
+                  "Voice synthesis timed out — tap Hear Again on any caption to play sound."
+                );
+              }
+            }
           }
         }
 
@@ -1083,6 +1165,7 @@ export function LiveInterpreterView({
     let streamOutputCtx: AudioContext | null = null;
 
     setErrorMsg(null);
+    setAudioNotice(null);
     setSavedNotice(null);
     setStatus("connecting");
     setStatusNote("Turning on microphone...");
@@ -1098,6 +1181,16 @@ export function LiveInterpreterView({
         void captureCtx.resume().catch(() => {});
         if (activeMode === "stream") {
           streamOutputCtx = new AudioContext({ sampleRate: 24000 });
+          streamOutputCtx.onstatechange = () => {
+            if (
+              streamOutputCtx &&
+              streamOutputCtx.state === "suspended" &&
+              sessionActiveRef.current &&
+              !isOutputMutedRef.current
+            ) {
+              void streamOutputCtx.resume().catch(() => {});
+            }
+          };
           void streamOutputCtx.resume().catch(() => {});
           outputCtxRef.current = streamOutputCtx;
         }
@@ -1351,7 +1444,11 @@ export function LiveInterpreterView({
       replayAbortRef.current?.abort();
       stopScheduledAudio();
     } else {
+      setAudioNotice(null);
       unlockSharedAudioPlayback();
+      if (outputCtxRef.current && outputCtxRef.current.state !== "running") {
+        void outputCtxRef.current.resume().catch(() => {});
+      }
     }
   };
 
@@ -1781,6 +1878,37 @@ export function LiveInterpreterView({
             </m.div>
           )}
         </AnimatePresence>
+
+        {audioNotice && !errorMsg && (
+          <div
+            role="status"
+            className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-5 py-3.5 text-sm text-amber-950"
+          >
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <Volume2
+                className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+                aria-hidden="true"
+              />
+              <span>{audioNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setAudioNotice(null);
+                unlockSharedAudioPlayback();
+                if (
+                  outputCtxRef.current &&
+                  outputCtxRef.current.state !== "running"
+                ) {
+                  void outputCtxRef.current.resume().catch(() => {});
+                }
+              }}
+              className="rounded-xl bg-[#0D5C4B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#094538] shrink-0"
+            >
+              Enable Sound
+            </button>
+          </div>
+        )}
 
         {errorMsg && (
           <div
