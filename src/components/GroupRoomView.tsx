@@ -25,6 +25,7 @@ import {
   SlidersHorizontal,
   ChevronDown,
   RefreshCw,
+  ArrowDown,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
@@ -34,6 +35,7 @@ import {
   type LangCode,
 } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
+import { useAutoScroll } from "../utils/autoScroll";
 import {
   concatFloat32Arrays,
   encodeFloat32ToWavBase64,
@@ -378,6 +380,20 @@ export function GroupRoomView({
   const speechActiveRef = useRef(false);
   const speechStartRef = useRef(0);
   const lastSpeechRef = useRef(0);
+
+  const roomMsgCount = room?.messages.length ?? 0;
+  const lastRoomMsgId = room?.messages[roomMsgCount - 1]?.id ?? "";
+  const {
+    containerRef: roomScrollContainerRef,
+    contentRef: roomScrollContentRef,
+    isPinned: isRoomScrollPinned,
+    hasUnseenUpdate: hasUnseenRoomUpdate,
+    handleScroll: handleRoomScroll,
+    scrollToBottom: scrollRoomToBottom,
+  } = useAutoScroll({
+    contentKey: `${room?.roomCode ?? ""}|${roomMsgCount}|${lastRoomMsgId}|${translatingNotice ? 1 : 0}`,
+    itemCount: roomMsgCount,
+  });
 
   const refreshAudioInputs = useCallback(() => {
     void listAudioInputDevices().then((devices) => {
@@ -2233,27 +2249,55 @@ export function GroupRoomView({
               )}
             </div>
 
-            <div className="min-h-[260px] divide-y divide-[#181613]/[0.06]">
-              {room.messages.length === 0 ? (
-                <div className="px-6 py-14 text-center">
-                  <p className="font-editorial text-2xl text-[#181613]">
-                    Room {room.roomCode} is ready
-                  </p>
-                  <p className="mx-auto mt-2 max-w-md text-base text-[#524E46]">
-                    Share the Invite Link with your group. Spoken translations will appear here in large text and play aloud.
-                  </p>
+            <div className="relative">
+              <div
+                ref={roomScrollContainerRef}
+                onScroll={handleRoomScroll}
+                className="max-h-[62dvh] min-h-[260px] overflow-y-auto overscroll-y-contain"
+              >
+                <div
+                  ref={roomScrollContentRef}
+                  className="divide-y divide-[#181613]/[0.06]"
+                >
+                  {room.messages.length === 0 ? (
+                    <div className="px-6 py-14 text-center">
+                      <p className="font-editorial text-2xl text-[#181613]">
+                        Room {room.roomCode} is ready
+                      </p>
+                      <p className="mx-auto mt-2 max-w-md text-base text-[#524E46]">
+                        Share the Invite Link with your group. Spoken translations will appear here in large text and play aloud.
+                      </p>
+                    </div>
+                  ) : (
+                    room.messages.map((msgItem) => (
+                      <RoomMessageItem
+                        key={msgItem.id}
+                        message={msgItem}
+                        selfId={selfId}
+                        myRole={myRole}
+                        myLanguage={myLanguage}
+                        roomMode={room.mode}
+                      />
+                    ))
+                  )}
                 </div>
-              ) : (
-                room.messages.map((msgItem) => (
-                  <RoomMessageItem
-                    key={msgItem.id}
-                    message={msgItem}
-                    selfId={selfId}
-                    myRole={myRole}
-                    myLanguage={myLanguage}
-                    roomMode={room.mode}
-                  />
-                ))
+              </div>
+
+              {!isRoomScrollPinned && room.messages.length > 0 && (
+                <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center px-4">
+                  <button
+                    type="button"
+                    onClick={scrollRoomToBottom}
+                    className="pointer-events-auto inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#0D5C4B] px-4 py-2 text-sm font-semibold text-white shadow-md transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                  >
+                    <ArrowDown className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {hasUnseenRoomUpdate
+                        ? "New Translation · Jump to Live"
+                        : "Jump to Live"}
+                    </span>
+                  </button>
+                </div>
               )}
             </div>
           </section>

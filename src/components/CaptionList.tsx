@@ -1,5 +1,5 @@
 import { memo, useRef } from "react";
-import { Play } from "lucide-react";
+import { ArrowDown, Play } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import * as m from "motion/react-m";
 import {
@@ -9,6 +9,7 @@ import {
 import { LANGUAGE_THEME } from "../utils/languageTheme";
 import { EXAMPLE_PHRASES } from "../utils/examplePhrases";
 import { formatClock, type TranscriptSegment } from "../utils/transcriptExport";
+import { useAutoScroll } from "../utils/autoScroll";
 import { GlyphDecode } from "./GlyphDecode";
 import { TranslatedText } from "./TranslatedText";
 
@@ -253,6 +254,19 @@ export function CaptionList({
   // Segments present on first render do not replay their entrance animation.
   const initialIds = useRef<Set<string>>(new Set(segments.map((s) => s.id)));
   const hasDraft = Boolean(liveInputDraft || liveOutputDraft);
+  const lastSegment = segments[segments.length - 1];
+  const contentKey = `${segments.length}|${lastSegment?.id ?? ""}|${liveInputDraft.length}|${liveOutputDraft.length}|${isTranslating ? 1 : 0}`;
+  const {
+    containerRef,
+    contentRef,
+    isPinned,
+    hasUnseenUpdate,
+    handleScroll,
+    scrollToBottom,
+  } = useAutoScroll({
+    contentKey,
+    itemCount: segments.length + (hasDraft ? 1 : 0) + (isTranslating ? 1 : 0),
+  });
 
   if (segments.length === 0 && !hasDraft && !isTranslating) {
     return (
@@ -268,27 +282,48 @@ export function CaptionList({
   }
 
   return (
-    <div className="min-h-[300px]">
-      {segments.map((segment) => (
-        <SegmentBlock
-          key={segment.id}
-          segment={segment}
-          isNew={!initialIds.current.has(segment.id)}
-          isPlaying={replayingId === segment.id}
-          onReplay={onReplay}
-        />
-      ))}
+    <div className="relative">
+      <div
+        ref={containerRef}
+        onScroll={handleScroll}
+        className="max-h-[62dvh] min-h-[300px] overflow-y-auto overscroll-y-contain"
+      >
+        <div ref={contentRef} className="divide-y divide-[#181613]/[0.06]">
+          {segments.map((segment) => (
+            <SegmentBlock
+              key={segment.id}
+              segment={segment}
+              isNew={!initialIds.current.has(segment.id)}
+              isPlaying={replayingId === segment.id}
+              onReplay={onReplay}
+            />
+          ))}
 
-      {isTranslating && (
-        <GlyphDecode source={direction.source} target={direction.target} />
-      )}
+          {isTranslating && (
+            <GlyphDecode source={direction.source} target={direction.target} />
+          )}
 
-      {hasDraft && (
-        <DraftBlock
-          direction={direction}
-          input={liveInputDraft}
-          output={liveOutputDraft}
-        />
+          {hasDraft && (
+            <DraftBlock
+              direction={direction}
+              input={liveInputDraft}
+              output={liveOutputDraft}
+            />
+          )}
+        </div>
+      </div>
+
+      {!isPinned && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center px-4">
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="pointer-events-auto inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#0D5C4B] px-4 py-2 text-sm font-semibold text-white shadow-md transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+          >
+            <ArrowDown className="h-4 w-4" aria-hidden="true" />
+            <span>{hasUnseenUpdate ? "New Translation · Jump to Live" : "Jump to Live"}</span>
+          </button>
+        </div>
       )}
     </div>
   );
