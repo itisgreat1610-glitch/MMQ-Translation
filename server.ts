@@ -31,6 +31,7 @@ import {
   type RoomSnapshot,
   type RoomTranslationOutput,
 } from "./src/utils/roomProtocol";
+import { startKeepAwake } from "./src/utils/keepAwake";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1437,6 +1438,7 @@ async function startServer(): Promise<void> {
   app.set("trust proxy", 1);
 
   let isShuttingDown = false;
+  let stopKeepAwake: () => void = () => {};
 
   // Rate limiters
   const translateRateLimiter = new SlidingWindowRateLimiter(60, 60_000);
@@ -3212,6 +3214,7 @@ async function startServer(): Promise<void> {
     isShuttingDown = true;
     console.log(`[server] Received ${signal}, shutting down gracefully...`);
 
+    stopKeepAwake();
     clearInterval(roomEvictionTimer);
     clearInterval(rateLimiterPruneTimer);
     clearInterval(ttsCachePruneTimer);
@@ -3269,6 +3272,9 @@ async function startServer(): Promise<void> {
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`MMQTranslator server listening on http://0.0.0.0:${PORT}`);
+    if (!isShuttingDown) {
+      stopKeepAwake = startKeepAwake();
+    }
   });
 }
 
