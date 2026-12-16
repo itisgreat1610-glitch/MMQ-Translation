@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { base64ToUint8Array, playBase64Audio } from "./audioPlayback";
+import {
+  base64ToUint8Array,
+  clampPlaybackRate,
+  playBase64Audio,
+} from "./audioPlayback";
 import { bytesToBase64 } from "./audioPcm";
 
 test("base64ToUint8Array decodes bytes accurately and handles empty input", () => {
@@ -106,4 +110,11 @@ test("playBase64Audio settles gracefully on empty or invalid base64", async () =
 
   const p2 = playBase64Audio({ audioBase64: "%%%not-valid-base64%%%" });
   await p2.finished;
+});
+
+test("clampPlaybackRate keeps speed within safe natural bounds", () => {
+  assert.equal(clampPlaybackRate(undefined), 1);
+  assert.equal(clampPlaybackRate(1.15), 1.15);
+  assert.equal(clampPlaybackRate(0.2), 0.75);
+  assert.equal(clampPlaybackRate(3.0), 1.5);
 });

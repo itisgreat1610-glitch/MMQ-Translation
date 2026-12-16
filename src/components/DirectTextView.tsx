@@ -205,7 +205,10 @@ export function DirectTextView({
         throw new Error(data.error ?? "Speech synthesis failed.");
       }
 
-      const playback = playBase64Audio({ audioBase64: data.audioBase64 });
+      const playback = playBase64Audio({
+        audioBase64: data.audioBase64,
+        playbackRate: direction.target === "km" ? 1.15 : 1.0,
+      });
       activePlaybackRef.current = playback;
       await playback.finished;
       if (activePlaybackRef.current === playback) {

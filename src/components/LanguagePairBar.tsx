@@ -9,6 +9,11 @@ import {
   type TranslationDirection,
 } from "../utils/languagePairs";
 import { LANGUAGE_THEME } from "../utils/languageTheme";
+import {
+  LanguageFlagSymbol,
+  ListeningEarSymbol,
+  SpeakingMouthSymbol,
+} from "./UniversalSymbols";
 
 interface LanguagePairBarProps {
   direction: TranslationDirection;
@@ -56,8 +61,6 @@ export const LanguagePairBar = memo(function LanguagePairBar({
         >
           {LANGUAGE_PAIRS.map((pair) => {
             const isActive = direction.pairId === pair.id;
-            const dotA = LANGUAGE_THEME[pair.langA].field;
-            const dotB = LANGUAGE_THEME[pair.langB].field;
 
             return (
               <m.button
@@ -67,27 +70,27 @@ export const LanguagePairBar = memo(function LanguagePairBar({
                 aria-pressed={isActive}
                 whileTap={prefersReducedMotion || disabled ? undefined : { scale: 0.97 }}
                 onClick={() => onSelectPair(pair.id)}
-                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4 py-2 text-[11.5px] sm:text-sm font-semibold whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-50 ${
+                className={`inline-flex min-h-[46px] items-center justify-center gap-2 rounded-full px-3 sm:px-4 py-2 text-[12px] sm:text-sm font-semibold whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-50 ${
                   isActive
-                    ? "bg-[#0D5C4B] text-white"
-                    : "bg-[#F6F3EC] text-[#181613]/80 hover:bg-[#EDE8DD] hover:text-[#181613]"
+                    ? "bg-[#0D5C4B] text-white shadow-xs"
+                    : "bg-[#F6F3EC] text-[#181613]/85 hover:bg-[#EDE8DD] hover:text-[#181613]"
                 }`}
               >
                 <span
                   aria-hidden="true"
-                  className="inline-flex shrink-0 items-center gap-0.5"
+                  className="inline-flex shrink-0 items-center -space-x-1"
                 >
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      isActive ? "ring-1 ring-white/45" : ""
+                  <LanguageFlagSymbol
+                    lang={pair.langA}
+                    className={`h-4 w-4 sm:h-[18px] sm:w-[18px] ${
+                      isActive ? "ring-white/70" : "ring-black/15"
                     }`}
-                    style={{ backgroundColor: dotA }}
                   />
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      isActive ? "ring-1 ring-white/45" : ""
+                  <LanguageFlagSymbol
+                    lang={pair.langB}
+                    className={`h-4 w-4 sm:h-[18px] sm:w-[18px] ${
+                      isActive ? "ring-white/70" : "ring-black/15"
                     }`}
-                    style={{ backgroundColor: dotB }}
                   />
                 </span>
                 <span>{pair.label}</span>
@@ -101,10 +104,11 @@ export const LanguagePairBar = memo(function LanguagePairBar({
           {/* Speaking side */}
           <div className="min-w-0">
             <span
-              className="block font-mono text-[11px] font-medium uppercase tracking-[0.15em]"
+              className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium uppercase tracking-[0.15em]"
               style={{ color: sourceTheme.ink }}
             >
-              Speaking
+              <SpeakingMouthSymbol className="h-4 w-4" />
+              <span>Speaking</span>
             </span>
             <div className="relative overflow-hidden py-1 -my-1">
               <AnimatePresence mode="popLayout" initial={false}>
@@ -125,8 +129,12 @@ export const LanguagePairBar = memo(function LanguagePairBar({
                   transition={slideTransition}
                   className="min-w-0"
                 >
-                  <span className="block text-[17px] min-[360px]:text-[20px] sm:text-[22px] font-semibold leading-[1.45] text-[#181613] whitespace-nowrap">
-                    {sourceMeta.nativeName}
+                  <span className="inline-flex items-center gap-2 text-[17px] min-[360px]:text-[20px] sm:text-[22px] font-semibold leading-[1.45] text-[#181613] whitespace-nowrap">
+                    <LanguageFlagSymbol
+                      lang={direction.source}
+                      className="h-5 w-5 sm:h-6 sm:w-6"
+                    />
+                    <span>{sourceMeta.nativeName}</span>
                   </span>
                   <span className="block font-mono text-[10px] min-[360px]:text-[11px] uppercase tracking-[0.08em] min-[360px]:tracking-[0.15em] text-[#181613]/65">
                     {sourceMeta.name}
@@ -160,10 +168,11 @@ export const LanguagePairBar = memo(function LanguagePairBar({
           {/* Hearing side */}
           <div className="min-w-0 text-right">
             <span
-              className="block font-mono text-[11px] font-medium uppercase tracking-[0.15em]"
+              className="inline-flex items-center justify-end gap-1.5 font-mono text-[11px] font-medium uppercase tracking-[0.15em]"
               style={{ color: targetTheme.ink }}
             >
-              Hearing
+              <span>Hearing</span>
+              <ListeningEarSymbol className="h-4 w-4" />
             </span>
             <div className="relative overflow-hidden py-1 -my-1">
               <AnimatePresence mode="popLayout" initial={false}>
@@ -185,10 +194,14 @@ export const LanguagePairBar = memo(function LanguagePairBar({
                   className="min-w-0"
                 >
                   <span
-                    className="block text-[17px] min-[360px]:text-[20px] sm:text-[22px] font-semibold leading-[1.45] whitespace-nowrap"
+                    className="inline-flex items-center justify-end gap-2 text-[17px] min-[360px]:text-[20px] sm:text-[22px] font-semibold leading-[1.45] whitespace-nowrap"
                     style={{ color: targetTheme.ink }}
                   >
-                    {targetMeta.nativeName}
+                    <span>{targetMeta.nativeName}</span>
+                    <LanguageFlagSymbol
+                      lang={direction.target}
+                      className="h-5 w-5 sm:h-6 sm:w-6"
+                    />
                   </span>
                   <span className="block font-mono text-[10px] min-[360px]:text-[11px] uppercase tracking-[0.08em] min-[360px]:tracking-[0.15em] text-[#181613]/65">
                     {targetMeta.name}

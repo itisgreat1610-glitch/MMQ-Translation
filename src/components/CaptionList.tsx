@@ -1,5 +1,5 @@
 import { memo, useRef } from "react";
-import { ArrowDown, Play } from "lucide-react";
+import { ArrowDown, ArrowRight } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import * as m from "motion/react-m";
 import {
@@ -12,6 +12,14 @@ import { formatClock, type TranscriptSegment } from "../utils/transcriptExport";
 import { useAutoScroll } from "../utils/autoScroll";
 import { GlyphDecode } from "./GlyphDecode";
 import { TranslatedText } from "./TranslatedText";
+import {
+  LanguageFlagSymbol,
+  ListeningEarSymbol,
+  ReplayVoiceSymbol,
+  SpeakingMouthSymbol,
+  SpeakWavesSymbol,
+  WriteReadSymbol,
+} from "./UniversalSymbols";
 
 const EASE_OUT_QUINT = [0.22, 1, 0.36, 1] as const;
 
@@ -71,6 +79,10 @@ const SegmentBlock = memo(function SegmentBlock({
       data-segment-id={segment.id}
     >
       <div className="flex items-center gap-2">
+        <LanguageFlagSymbol lang={segment.sourceLang} className="h-4 w-4" />
+        <SpeakingMouthSymbol
+          className="h-3.5 w-3.5"
+        />
         <MicroLabel ink={LANGUAGE_THEME[segment.sourceLang].ink}>
           {formatClock(segment.offsetSeconds)} · {LANGUAGES[segment.sourceLang].name}
         </MicroLabel>
@@ -87,26 +99,30 @@ const SegmentBlock = memo(function SegmentBlock({
         style={{ backgroundColor: PANEL_TINT }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <MicroLabel ink={LANGUAGE_THEME[segment.targetLang].ink}>
-            {LANGUAGES[segment.targetLang].name}
-          </MicroLabel>
+          <div className="flex items-center gap-2">
+            <LanguageFlagSymbol lang={segment.targetLang} className="h-4 w-4" />
+            <ListeningEarSymbol className="h-3.5 w-3.5" />
+            <MicroLabel ink={LANGUAGE_THEME[segment.targetLang].ink}>
+              {LANGUAGES[segment.targetLang].name}
+            </MicroLabel>
+          </div>
           <button
             type="button"
             disabled={isPlaying}
             onClick={() => onReplay(segment)}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-[#0D5C4B]/20 bg-white px-4 py-1.5 text-sm font-semibold text-[#0D5C4B] whitespace-nowrap shrink-0 transition-colors hover:bg-[#E8F3EF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
+            className="inline-flex min-h-[46px] items-center gap-2 rounded-full border border-[#0D5C4B]/20 bg-white px-4 py-1.5 text-sm font-semibold text-[#0D5C4B] whitespace-nowrap shrink-0 transition-colors hover:bg-[#E8F3EF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] disabled:opacity-60"
           >
             {isPlaying ? (
               <>
                 <span
                   aria-hidden="true"
-                  className="inline-block h-2 w-2 rounded-full bg-[#0D5C4B]"
+                  className="inline-block h-2.5 w-2.5 rounded-full bg-[#0D5C4B]"
                 />
                 <span>Playing</span>
               </>
             ) : (
               <>
-                <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                <ReplayVoiceSymbol className="h-4 w-4" />
                 <span>Hear Again</span>
               </>
             )}
@@ -223,16 +239,72 @@ function EmptyState({
         </div>
       </div>
 
-      <p className="mt-9 text-center text-base text-[#181613]/65">
-        Pick languages · Tap Start Speaking · Read and hear aloud
-      </p>
-      <div className="mt-5 text-center">
+      {/* Universal 3-Step Visual Sign-Language Guide for Elders */}
+      <div className="mt-8 grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto_1fr_auto_1fr] sm:items-center">
+        <div className="flex items-center gap-3 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] px-4 py-3 sm:flex-col sm:text-center">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-white shadow-xs ring-1 ring-[#181613]/10">
+            <span className="inline-flex -space-x-1.5">
+              <LanguageFlagSymbol lang={direction.source} className="h-5 w-5" />
+              <LanguageFlagSymbol lang={direction.target} className="h-5 w-5" />
+            </span>
+          </span>
+          <div>
+            <p className="text-xs font-bold uppercase tracking-wider text-[#0D5C4B]">
+              1
+            </p>
+            <p className="text-sm font-semibold text-[#181613]">
+              Pick Languages
+            </p>
+          </div>
+        </div>
+
+        <ArrowRight
+          className="hidden h-4 w-4 text-[#8E877D] sm:block"
+          aria-hidden="true"
+        />
+
+        <div className="flex items-center gap-3 rounded-2xl border border-[#0D5C4B]/15 bg-[#E8F3EF]/60 px-4 py-3 sm:flex-col sm:text-center">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0D5C4B] text-white shadow-xs">
+            <SpeakWavesSymbol className="h-5 w-5" />
+          </span>
+          <div>
+            <p className="text-xs font-bold uppercase tracking-wider text-[#0D5C4B]">
+              2
+            </p>
+            <p className="text-sm font-semibold text-[#181613]">
+              Tap Green &amp; Speak
+            </p>
+          </div>
+        </div>
+
+        <ArrowRight
+          className="hidden h-4 w-4 text-[#8E877D] sm:block"
+          aria-hidden="true"
+        />
+
+        <div className="flex items-center gap-3 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] px-4 py-3 sm:flex-col sm:text-center">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-white text-[#0D5C4B] shadow-xs ring-1 ring-[#181613]/10">
+            <ListeningEarSymbol className="h-5 w-5" />
+          </span>
+          <div>
+            <p className="text-xs font-bold uppercase tracking-wider text-[#0D5C4B]">
+              3
+            </p>
+            <p className="text-sm font-semibold text-[#181613]">
+              Read &amp; Hear Aloud
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-6 text-center">
         <button
           type="button"
           onClick={onOpenDirectText}
-          className="inline-flex min-h-[46px] items-center justify-center rounded-full border border-[#181613]/12 bg-white px-5 py-2.5 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+          className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-5 py-2.5 text-sm font-semibold text-[#181613] transition-colors hover:bg-[#F6F3EC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
         >
-          Or type text instead
+          <WriteReadSymbol className="h-4 w-4 text-[#0D5C4B]" />
+          <span>Or type text instead</span>
         </button>
       </div>
     </div>

@@ -159,10 +159,10 @@ const LANGUAGE_LABELS: Record<LangCode, string> = {
 };
 
 const TTS_STYLES: Record<LangCode, string> = {
-  km: "Clear, natural Cambodian Khmer interpreter voice with steady articulation",
-  vi: "Clear, natural Vietnamese interpreter voice with accurate tones",
-  zh: "Clear, standard Mandarin Chinese interpreter voice",
-  en: "Clear, articulate English interpreter voice",
+  km: "Natural, fluent Cambodian Khmer interpreter voice speaking at a lively, brisk everyday conversational pace (not slow or overly deliberate)",
+  vi: "Natural, fluent Vietnamese interpreter voice with accurate tones at a brisk conversational pace",
+  zh: "Natural, standard Mandarin Chinese interpreter voice at a fluent conversational pace",
+  en: "Natural, articulate English interpreter voice at a fluent conversational pace",
 };
 
 const PAIR_LANGUAGES = Object.fromEntries(
@@ -1124,7 +1124,7 @@ async function synthesizeSpeechWav(
   voiceName: string,
   options: { timeoutMs?: number; maxAttempts?: number; abortSignal?: AbortSignal } = {}
 ): Promise<TtsResult> {
-  const { timeoutMs = 12_000, maxAttempts = 2, abortSignal } = options;
+  const { timeoutMs = 11_000, maxAttempts = 1, abortSignal } = options;
   const safeVoice =
     typeof voiceName === "string" && ALLOWED_VOICES.has(voiceName) && voiceName !== "mirror"
       ? voiceName
@@ -1179,7 +1179,7 @@ async function synthesizeSpeechWav(
                     },
                   ]
                 : targetLang === "km"
-                  ? `Read aloud clearly in natural Cambodian Khmer (ភាសាខ្មែរ):\n${trimmedText}`
+                  ? `Read aloud fluently at a natural, lively everyday Cambodian Khmer speaking pace (not slow):\n${trimmedText}`
                   : trimmedText;
 
               const response = await getBetaAiClient().models.generateContent({

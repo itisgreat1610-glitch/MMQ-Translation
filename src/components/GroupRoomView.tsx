@@ -663,6 +663,7 @@ export function GroupRoomView({
     const playback = playBase64Audio({
       audioBase64: nextItem.audioBase64,
       mimeType: nextItem.mimeType ?? "audio/wav",
+      playbackRate: myLanguageRef.current === "km" ? 1.15 : 1.0,
       tailMs: 180,
     });
     activePlaybackRef.current = playback;

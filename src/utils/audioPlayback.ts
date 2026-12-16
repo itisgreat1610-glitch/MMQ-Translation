@@ -8,10 +8,16 @@ export interface ActiveAudioPlayback {
 export interface PlayBase64AudioOptions {
   audioBase64: string;
   mimeType?: string;
+  playbackRate?: number;
   onStart?: (audio: HTMLAudioElement | null, durationSec: number) => void;
   onProgress?: (progress: number) => void;
   onError?: (reason: string) => void;
   tailMs?: number;
+}
+
+export function clampPlaybackRate(rate: number | undefined): number {
+  if (typeof rate !== "number" || !Number.isFinite(rate)) return 1;
+  return Math.min(1.5, Math.max(0.75, Math.round(rate * 100) / 100));
 }
 
 function parsePcmSampleRate(mimeType: string | undefined, fallback = 24_000): number {
@@ -336,8 +342,10 @@ export function playBase64Audio(
           }
           if (cancelled || settled) return;
 
+          const rate = clampPlaybackRate(options.playbackRate);
           const source = ctx.createBufferSource();
           source.buffer = buffer;
+          source.playbackRate.value = rate;
           source.connect(ctx.destination);
           activeSource = source;
 
@@ -352,7 +360,7 @@ export function playBase64Audio(
           };
 
           const startTime = ctx.currentTime;
-          const duration = buffer.duration;
+          const duration = buffer.duration / rate;
 
           source.onended = () => {
             finishNaturally();
@@ -411,6 +419,7 @@ export function playBase64Audio(
       blobUrl = URL.createObjectURL(blob);
 
       const audio = new Audio(blobUrl);
+      audio.playbackRate = clampPlaybackRate(options.playbackRate);
       activeAudio = audio;
 
       audio.onended = () => {

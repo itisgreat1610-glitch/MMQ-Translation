@@ -9,10 +9,7 @@ import {
   type CSSProperties,
 } from "react";
 import {
-  Mic,
-  Users,
   Languages,
-  BookOpen,
   SlidersHorizontal,
   Info,
   X,
@@ -46,6 +43,12 @@ import {
   type AuthStatusResponse,
   type AuthUserProfile,
 } from "./components/LoginView";
+import {
+  GroupListenSymbol,
+  SavedNotebookSymbol,
+  SpeakWavesSymbol,
+  WriteReadSymbol,
+} from "./components/UniversalSymbols";
 
 const loadGroupRoomView = () => import("./components/GroupRoomView");
 const loadDirectTextView = () => import("./components/DirectTextView");
@@ -96,12 +99,12 @@ const PRIMARY_NAV: {
   id: ActiveTab;
   label: string;
   mobileLabel: string;
-  icon: typeof Mic;
+  icon: typeof SpeakWavesSymbol;
 }[] = [
-  { id: "live", label: "Speak & Listen", mobileLabel: "Speak", icon: Mic },
-  { id: "rooms", label: "Group Room", mobileLabel: "Room", icon: Users },
-  { id: "text", label: "Write & Read", mobileLabel: "Write", icon: Languages },
-  { id: "sessions", label: "Saved Notes", mobileLabel: "Saved", icon: BookOpen },
+  { id: "live", label: "Speak & Listen", mobileLabel: "Speak", icon: SpeakWavesSymbol },
+  { id: "rooms", label: "Group Room", mobileLabel: "Room", icon: GroupListenSymbol },
+  { id: "text", label: "Write & Read", mobileLabel: "Write", icon: WriteReadSymbol },
+  { id: "sessions", label: "Saved Notes", mobileLabel: "Saved", icon: SavedNotebookSymbol },
 ];
 
 function prefetchTab(tab: ActiveTab): void {

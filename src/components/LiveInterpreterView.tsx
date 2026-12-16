@@ -47,6 +47,10 @@ import {
   type ActiveAudioPlayback,
 } from "../utils/audioPlayback";
 import {
+  SpeakWavesSymbol,
+  VoiceSpeedSymbol,
+} from "./UniversalSymbols";
+import {
   computeVoiceBandEnergy,
   mapSpectrumToWaveformBars,
   publishVoiceEnergy,
@@ -194,6 +198,9 @@ export function LiveInterpreterView({
   const [audioNotice, setAudioNotice] = useState<string | null>(null);
   const [isMicPaused, setIsMicPaused] = useState(false);
   const [isOutputMuted, setIsOutputMuted] = useState(false);
+  const [speechRate, setSpeechRate] = useState<number>(() =>
+    direction.target === "km" ? 1.15 : 1.0
+  );
   const [voice, setVoice] = useState("Kore");
   const [glossary, setGlossary] = useState("");
   const [sessionStartMs, setSessionStartMs] = useState<number | null>(null);
@@ -246,6 +253,7 @@ export function LiveInterpreterView({
   // Refs synced for audio callbacks to avoid stale closures
   const isMicPausedRef = useRef(false);
   const isOutputMutedRef = useRef(false);
+  const speechRateRef = useRef<number>(direction.target === "km" ? 1.15 : 1.0);
   const isSpeakingBackRef = useRef(false);
   const replayingIdRef = useRef<string | null>(null);
   // State mirror of isSpeakingBackRef so the headline can react (the ref alone never re-renders).
@@ -309,6 +317,10 @@ export function LiveInterpreterView({
   useEffect(() => {
     isOutputMutedRef.current = isOutputMuted;
   }, [isOutputMuted]);
+
+  useEffect(() => {
+    speechRateRef.current = speechRate;
+  }, [speechRate]);
 
   useEffect(() => {
     voiceRef.current = voice;
@@ -525,6 +537,7 @@ export function LiveInterpreterView({
     if (direction.source === "km" || direction.target === "km") {
       setEngineMode("precision");
     }
+    setSpeechRate(direction.target === "km" ? 1.15 : 1.0);
     refreshWaveformPalette();
     if (!sessionActiveRef.current || paintedIdleRef.current) {
       drawIdleWaveform();
@@ -648,6 +661,7 @@ export function LiveInterpreterView({
     const playback = playBase64Audio({
       audioBase64: base64Wav,
       mimeType: mimeType ?? "audio/wav",
+      playbackRate: speechRateRef.current,
       tailMs: 220,
       onStart: () => {
         if (isMountedRef.current) {
@@ -724,6 +738,7 @@ export function LiveInterpreterView({
         const playback = playBase64Audio({
           audioBase64: data.audioBase64,
           mimeType: data.mimeType ?? "audio/wav",
+          playbackRate: speechRateRef.current,
           tailMs: 220,
           onProgress: (progress) => {
             publishPlayback(seg.id, progress, true);
@@ -1581,9 +1596,14 @@ export function LiveInterpreterView({
                 type="button"
                 whileTap={{ scale: 0.97 }}
                 onClick={handleStartLive}
-                className="inline-flex min-h-[60px] items-center justify-center gap-3 rounded-full bg-[#0D5C4B] px-8 py-4 text-lg font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                className="inline-flex min-h-[64px] items-center justify-center gap-3 rounded-full bg-[#0D5C4B] pl-4 pr-8 py-3 text-lg font-semibold text-white shadow-soft whitespace-nowrap transition-colors hover:bg-[#094538] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
               >
-                <Mic className="h-6 w-6 shrink-0" aria-hidden="true" />
+                <span
+                  aria-hidden="true"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/18"
+                >
+                  <SpeakWavesSymbol className="h-5 w-5" />
+                </span>
                 <span>Start Speaking</span>
               </m.button>
             ) : (
@@ -1666,6 +1686,22 @@ export function LiveInterpreterView({
                   <span>Sound On</span>
                 </>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const speeds = [0.9, 1.0, 1.15, 1.25];
+                const idx = speeds.findIndex((s) => Math.abs(s - speechRate) < 0.03);
+                const next = speeds[(idx + 1) % speeds.length];
+                setSpeechRate(next);
+              }}
+              aria-label={`Voice speed ${speechRate}x — tap to change`}
+              title="Tap to change voice playback speed"
+              className="inline-flex min-h-[56px] items-center justify-center gap-2 rounded-full border border-[#181613]/12 bg-white px-4 py-3.5 text-sm font-semibold text-[#181613] whitespace-nowrap transition-colors hover:bg-[#F6F3EC]"
+            >
+              <VoiceSpeedSymbol className="h-5 w-5 text-[#0D5C4B]" />
+              <span className="font-mono tabular-nums">{speechRate}×</span>
             </button>
           </div>
         </div>
