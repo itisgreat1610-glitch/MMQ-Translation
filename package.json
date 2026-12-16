@@ -16,18 +16,20 @@
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('node:fs');for(const p of ['dist','server.js','server.js.map'])fs.rmSync(p,{recursive:true,force:true})\"",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/translation.test.ts src/utils/server.e2e.test.ts src/utils/voiceEnergy.test.ts src/utils/waveformPalette.test.ts src/utils/waveformMapping.test.ts src/utils/segmentWords.test.ts src/utils/karaoke.test.ts src/utils/roomProtocol.test.ts src/utils/audioPlayback.test.ts src/utils/keepAwake.test.ts"
+    "test": "tsx --test src/utils/translation.test.ts src/utils/server.e2e.test.ts src/utils/voiceEnergy.test.ts src/utils/waveformPalette.test.ts src/utils/waveformMapping.test.ts src/utils/segmentWords.test.ts src/utils/karaoke.test.ts src/utils/roomProtocol.test.ts src/utils/audioPlayback.test.ts src/utils/keepAwake.test.ts src/utils/authStore.test.ts src/utils/auth.e2e.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "pg": "^8.23.1",
     "ws": "^8.23.2"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/ws": "^8.18.2",

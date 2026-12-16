@@ -32,6 +32,26 @@ import {
   type RoomTranslationOutput,
 } from "./src/utils/roomProtocol";
 import { startKeepAwake } from "./src/utils/keepAwake";
+import {
+  DuplicateUserError,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  decryptSecret,
+  encryptSecret,
+  generateSessionToken,
+  hashPassword,
+  hashSessionToken,
+  initializeAuthRuntime,
+  isValidLoginIdentifier,
+  maskApiKey,
+  normalizeLoginIdentifier,
+  parseCookies,
+  serializeSessionCookie,
+  validatePassword,
+  verifyPassword,
+  type AuthUser,
+  type UserRole,
+} from "./src/utils/authStore";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -47,19 +67,39 @@ const IS_PROD =
   path.basename(__filename) === "server.js";
 
 const API_KEY_MISSING_MSG =
-  "GEMINI_API_KEY is not configured yet. Add your Gemini API key in your host Environment settings (or .env locally) and restart the server.";
+  "Gemini API key is not configured yet. Ask the administrator to paste a Gemini API key in the Admin Panel (or set GEMINI_API_KEY in host Environment settings).";
+
+const TRANSLATION_PAUSED_MSG =
+  "Translation is currently paused by the administrator.";
 
 const USER_AGENT_HEADERS = {
   "User-Agent": "aistudio-build",
 };
 
+let runtimeAdminApiKey: string | null = null;
+let runtimeTranslationEnabled = true;
+
+function getEnvApiKey(): string {
+  const raw = process.env.GEMINI_API_KEY?.trim() ?? "";
+  return raw.length > 0 && raw !== "MY_GEMINI_API_KEY" ? raw : "";
+}
+
 function getConfiguredApiKey(): string {
-  return process.env.GEMINI_API_KEY?.trim() ?? "";
+  if (runtimeAdminApiKey && runtimeAdminApiKey.trim().length > 0) {
+    return runtimeAdminApiKey.trim();
+  }
+  return getEnvApiKey();
 }
 
 function hasConfiguredApiKey(): boolean {
-  const key = getConfiguredApiKey();
-  return key.length > 0 && key !== "MY_GEMINI_API_KEY";
+  return getConfiguredApiKey().length > 0;
+}
+
+function getApiKeySource(): "admin" | "env" | "none" {
+  if (runtimeAdminApiKey && runtimeAdminApiKey.trim().length > 0) {
+    return "admin";
+  }
+  return getEnvApiKey() ? "env" : "none";
 }
 
 let cachedAiClient: { key: string; client: GoogleGenAI } | null = null;
@@ -1433,6 +1473,25 @@ function evictOldestEmptyRoom(): boolean {
 }
 
 async function startServer(): Promise<void> {
+  const authRuntime = await initializeAuthRuntime();
+  if (authRuntime.enabled && authRuntime.store) {
+    const initialSettings = await authRuntime.store.getSettings();
+    runtimeTranslationEnabled = initialSettings.translationEnabled;
+    if (initialSettings.geminiApiKeyEnc) {
+      const decrypted = decryptSecret(
+        initialSettings.geminiApiKeyEnc,
+        authRuntime.encryptionSecret
+      );
+      if (decrypted && decrypted.trim().length > 0) {
+        runtimeAdminApiKey = decrypted.trim();
+      } else {
+        console.warn(
+          "[auth] Stored Gemini API key could not be decrypted with current APP_SECRET. Re-save the key in the Admin Panel."
+        );
+      }
+    }
+  }
+
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
@@ -1447,6 +1506,7 @@ async function startServer(): Promise<void> {
   const roomCreateRateLimiter = new SlidingWindowRateLimiter(20, 60_000);
   const roomLookupRateLimiter = new SlidingWindowRateLimiter(60, 60_000);
   const wsUpgradeRateLimiter = new SlidingWindowRateLimiter(30, 60_000);
+  const authLoginRateLimiter = new SlidingWindowRateLimiter(15, 15 * 60_000);
 
   const allRateLimiters = [
     translateRateLimiter,
@@ -1455,7 +1515,152 @@ async function startServer(): Promise<void> {
     roomCreateRateLimiter,
     roomLookupRateLimiter,
     wsUpgradeRateLimiter,
+    authLoginRateLimiter,
   ];
+
+  // Active authenticated WS sockets tracked per user for immediate revocation
+  const activeUserSockets = new Map<string, Set<WebSocket>>();
+
+  const registerUserSocket = (userId: string, ws: WebSocket) => {
+    let set = activeUserSockets.get(userId);
+    if (!set) {
+      set = new Set<WebSocket>();
+      activeUserSockets.set(userId, set);
+    }
+    set.add(ws);
+    ws.once("close", () => {
+      const current = activeUserSockets.get(userId);
+      if (!current) return;
+      current.delete(ws);
+      if (current.size === 0) {
+        activeUserSockets.delete(userId);
+      }
+    });
+  };
+
+  const closeUserSockets = (userId: string, reason = "Session revoked") => {
+    const sockets = activeUserSockets.get(userId);
+    if (!sockets) return;
+    for (const ws of Array.from(sockets)) {
+      try {
+        ws.close(1008, reason);
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
+    activeUserSockets.delete(userId);
+  };
+
+  const isRequestSecure = (req: express.Request): boolean => {
+    if (!IS_PROD) return false;
+    if (req.secure) return true;
+    const forwardedProto = String(req.headers["x-forwarded-proto"] ?? "")
+      .split(",")[0]
+      ?.trim()
+      .toLowerCase();
+    return forwardedProto === "https";
+  };
+
+  const resolveCookieUser = async (
+    cookieHeader: string | undefined
+  ): Promise<{ user: AuthUser; tokenHash: string } | null> => {
+    if (!authRuntime.enabled || !authRuntime.store) return null;
+    const cookies = parseCookies(cookieHeader);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
+    if (!rawToken) return null;
+    const tokenHash = hashSessionToken(rawToken);
+    const result = await authRuntime.store.getSessionWithUser(tokenHash);
+    if (!result) return null;
+    return { user: result.user, tokenHash };
+  };
+
+  const requireAuth: express.RequestHandler = (req, res, next) => {
+    if (!authRuntime.enabled || !authRuntime.store) {
+      next();
+      return;
+    }
+    void resolveCookieUser(req.headers.cookie)
+      .then((resolved) => {
+        if (!resolved) {
+          res.status(401).json({
+            error: "Sign in required.",
+            code: "AUTH_REQUIRED",
+          });
+          return;
+        }
+        res.locals.authUser = resolved.user;
+        res.locals.sessionTokenHash = resolved.tokenHash;
+        next();
+      })
+      .catch((err) => {
+        logUpstreamError("auth:requireAuth", err);
+        res.status(500).json({ error: "Authentication check failed." });
+      });
+  };
+
+  const requireTranslationActive: express.RequestHandler = (_req, res, next) => {
+    if (runtimeTranslationEnabled) {
+      next();
+      return;
+    }
+    const user = res.locals.authUser as AuthUser | undefined;
+    if (user?.role === "admin") {
+      next();
+      return;
+    }
+    res.status(503).json({
+      error: TRANSLATION_PAUSED_MSG,
+      code: "TRANSLATION_PAUSED",
+    });
+  };
+
+  const requireAdmin: express.RequestHandler = (req, res, next) => {
+    if (!authRuntime.enabled || !authRuntime.store) {
+      res.status(404).json({ error: "Admin panel is not enabled." });
+      return;
+    }
+    void resolveCookieUser(req.headers.cookie)
+      .then((resolved) => {
+        if (!resolved) {
+          res.status(401).json({
+            error: "Sign in required.",
+            code: "AUTH_REQUIRED",
+          });
+          return;
+        }
+        if (resolved.user.role !== "admin") {
+          res.status(403).json({ error: "Administrator access required." });
+          return;
+        }
+        res.locals.authUser = resolved.user;
+        res.locals.sessionTokenHash = resolved.tokenHash;
+        next();
+      })
+      .catch((err) => {
+        logUpstreamError("auth:requireAdmin", err);
+        res.status(500).json({ error: "Authentication check failed." });
+      });
+  };
+
+  const buildApiKeyStatus = async () => {
+    const settings = authRuntime.store
+      ? await authRuntime.store.getSettings()
+      : null;
+    const activeKey = getConfiguredApiKey();
+    return {
+      configured: activeKey.length > 0,
+      source: getApiKeySource(),
+      maskedKey: maskApiKey(activeKey),
+      hasAdminOverride: Boolean(runtimeAdminApiKey),
+      hasEnvFallback: Boolean(getEnvApiKey()),
+      updatedAt: settings?.updatedAt ?? null,
+      updatedBy: settings?.updatedBy ?? null,
+    };
+  };
 
   // Live WS concurrency tracking
   const liveSessionsByIp = new Map<string, number>();
@@ -1490,6 +1695,15 @@ async function startServer(): Promise<void> {
     pruneTtsCache();
   }, 5 * 60 * 1000);
   ttsCachePruneTimer.unref();
+
+  const sessionPruneTimer = setInterval(() => {
+    if (authRuntime.store) {
+      void authRuntime.store.pruneExpiredSessions().catch((err) => {
+        logUpstreamError("auth:pruneSessions", err);
+      });
+    }
+  }, 15 * 60 * 1000);
+  sessionPruneTimer.unref();
 
   // Security headers on all responses
   app.use((req, res, next) => {
@@ -1540,14 +1754,480 @@ async function startServer(): Promise<void> {
       service: "MMQTranslator",
       mode: IS_PROD ? "production" : "development",
       apiKeyConfigured: hasConfiguredApiKey(),
+      authEnabled: authRuntime.enabled,
+      translationEnabled: runtimeTranslationEnabled,
       supportedDirections: Array.from(ALLOWED_DIRECTIONS),
       activeRooms: rooms.size,
     });
   });
 
+  // ============================================================
+  // Authentication & Admin Control APIs
+  // ============================================================
+  app.get("/api/auth/me", async (req, res) => {
+    if (!authRuntime.enabled || !authRuntime.store) {
+      res.json({
+        authEnabled: false,
+        authenticated: false,
+        user: null,
+        translationEnabled: runtimeTranslationEnabled,
+        apiKeyConfigured: hasConfiguredApiKey(),
+      });
+      return;
+    }
+    try {
+      const resolved = await resolveCookieUser(req.headers.cookie);
+      res.json({
+        authEnabled: true,
+        authenticated: Boolean(resolved),
+        user: resolved?.user ?? null,
+        translationEnabled: runtimeTranslationEnabled,
+        apiKeyConfigured: hasConfiguredApiKey(),
+      });
+    } catch (err) {
+      logUpstreamError("api:auth:me", err);
+      res.status(500).json({ error: "Could not verify sign-in status." });
+    }
+  });
+
+  app.post(
+    "/api/auth/login",
+    createRateLimitMiddleware(authLoginRateLimiter),
+    async (req, res) => {
+      if (!authRuntime.enabled || !authRuntime.store) {
+        res.status(404).json({ error: "Authentication is not enabled." });
+        return;
+      }
+      try {
+        const email = normalizeLoginIdentifier(req.body?.email);
+        const password =
+          typeof req.body?.password === "string" ? req.body.password : "";
+        if (!email || !password) {
+          res
+            .status(400)
+            .json({ error: "Please enter both email/username and password." });
+          return;
+        }
+        const userRecord = await authRuntime.store.getUserByEmail(email);
+        if (!userRecord) {
+          res
+            .status(401)
+            .json({ error: "Invalid email/username or password." });
+          return;
+        }
+        const valid = await verifyPassword(password, userRecord.passwordHash);
+        if (!valid) {
+          res
+            .status(401)
+            .json({ error: "Invalid email/username or password." });
+          return;
+        }
+        if (!userRecord.active) {
+          res.status(403).json({
+            error: "This account has been disabled by the administrator.",
+          });
+          return;
+        }
+
+        const rawToken = generateSessionToken();
+        const tokenHash = hashSessionToken(rawToken);
+        const expiresAt = Date.now() + SESSION_TTL_MS;
+        await authRuntime.store.createSession(tokenHash, userRecord.id, expiresAt);
+        const updatedUser =
+          (await authRuntime.store.updateUser(userRecord.id, {
+            lastLoginAt: new Date().toISOString(),
+          })) ?? {
+            id: userRecord.id,
+            email: userRecord.email,
+            displayName: userRecord.displayName,
+            role: userRecord.role,
+            active: userRecord.active,
+            createdAt: userRecord.createdAt,
+            updatedAt: userRecord.updatedAt,
+            lastLoginAt: new Date().toISOString(),
+          };
+
+        res.setHeader(
+          "Set-Cookie",
+          serializeSessionCookie(rawToken, {
+            secure: isRequestSecure(req),
+            maxAgeSeconds: Math.floor(SESSION_TTL_MS / 1000),
+          })
+        );
+        res.json({
+          user: updatedUser,
+          translationEnabled: runtimeTranslationEnabled,
+          apiKeyConfigured: hasConfiguredApiKey(),
+        });
+      } catch (err) {
+        logUpstreamError("api:auth:login", err);
+        res.status(500).json({ error: "Sign-in failed. Please try again." });
+      }
+    }
+  );
+
+  app.post("/api/auth/logout", async (req, res) => {
+    try {
+      if (authRuntime.enabled && authRuntime.store) {
+        const cookies = parseCookies(req.headers.cookie);
+        const rawToken = cookies[SESSION_COOKIE_NAME];
+        if (rawToken) {
+          await authRuntime.store.deleteSession(hashSessionToken(rawToken));
+        }
+      }
+    } catch (err) {
+      logUpstreamError("api:auth:logout", err);
+    }
+    res.setHeader(
+      "Set-Cookie",
+      serializeSessionCookie("", {
+        secure: isRequestSecure(req),
+        maxAgeSeconds: 0,
+      })
+    );
+    res.json({ ok: true });
+  });
+
+  app.post("/api/auth/change-password", requireAuth, async (req, res) => {
+    if (!authRuntime.store) {
+      res.status(404).json({ error: "Authentication is not enabled." });
+      return;
+    }
+    try {
+      const self = res.locals.authUser as AuthUser;
+      const currentPassword =
+        typeof req.body?.currentPassword === "string"
+          ? req.body.currentPassword
+          : "";
+      const nextCheck = validatePassword(req.body?.newPassword);
+      if (!nextCheck.ok) {
+        res.status(400).json({ error: nextCheck.error });
+        return;
+      }
+      const userRecord = await authRuntime.store.getUserById(self.id);
+      if (!userRecord) {
+        res.status(404).json({ error: "Account not found." });
+        return;
+      }
+      const valid = await verifyPassword(currentPassword, userRecord.passwordHash);
+      if (!valid) {
+        res.status(401).json({ error: "Current password is incorrect." });
+        return;
+      }
+
+      const newHash = await hashPassword(nextCheck.value);
+      await authRuntime.store.updateUser(self.id, { passwordHash: newHash });
+      await authRuntime.store.deleteUserSessions(self.id);
+
+      const freshToken = generateSessionToken();
+      await authRuntime.store.createSession(
+        hashSessionToken(freshToken),
+        self.id,
+        Date.now() + SESSION_TTL_MS
+      );
+      res.setHeader(
+        "Set-Cookie",
+        serializeSessionCookie(freshToken, {
+          secure: isRequestSecure(req),
+          maxAgeSeconds: Math.floor(SESSION_TTL_MS / 1000),
+        })
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      logUpstreamError("api:auth:change-password", err);
+      res.status(500).json({ error: "Could not update password." });
+    }
+  });
+
+  app.get("/api/admin/overview", requireAdmin, async (_req, res) => {
+    try {
+      const store = authRuntime.store!;
+      const [users, apiKey] = await Promise.all([
+        store.listUsers(),
+        buildApiKeyStatus(),
+      ]);
+      res.json({
+        storageMode: store.kind,
+        apiKey,
+        translationEnabled: runtimeTranslationEnabled,
+        activeRooms: rooms.size,
+        users,
+      });
+    } catch (err) {
+      logUpstreamError("api:admin:overview", err);
+      res.status(500).json({ error: "Failed to load admin overview." });
+    }
+  });
+
+  app.put("/api/admin/settings", requireAdmin, async (req, res) => {
+    try {
+      const store = authRuntime.store!;
+      const adminUser = res.locals.authUser as AuthUser;
+      const body = (req.body ?? {}) as {
+        apiKey?: unknown;
+        clearApiKey?: unknown;
+        translationEnabled?: unknown;
+      };
+
+      const patch: {
+        geminiApiKeyEnc?: string | null;
+        translationEnabled?: boolean;
+        updatedBy: string;
+      } = { updatedBy: adminUser.email };
+
+      if (body.clearApiKey === true) {
+        patch.geminiApiKeyEnc = null;
+        runtimeAdminApiKey = null;
+        cachedAiClient = null;
+        cachedBetaAiClient = null;
+      } else if (typeof body.apiKey === "string") {
+        const trimmedKey = body.apiKey.trim();
+        if (trimmedKey.length < 10 || trimmedKey.length > 512) {
+          res.status(400).json({
+            error: "Please paste a valid Gemini API key (10–512 characters).",
+          });
+          return;
+        }
+        patch.geminiApiKeyEnc = encryptSecret(
+          trimmedKey,
+          authRuntime.encryptionSecret
+        );
+        runtimeAdminApiKey = trimmedKey;
+        cachedAiClient = null;
+        cachedBetaAiClient = null;
+      }
+
+      if (typeof body.translationEnabled === "boolean") {
+        patch.translationEnabled = body.translationEnabled;
+        runtimeTranslationEnabled = body.translationEnabled;
+      }
+
+      await store.updateSettings(patch);
+      const apiKey = await buildApiKeyStatus();
+      res.json({
+        ok: true,
+        apiKey,
+        translationEnabled: runtimeTranslationEnabled,
+      });
+    } catch (err) {
+      logUpstreamError("api:admin:settings", err);
+      res.status(500).json({ error: "Failed to save settings." });
+    }
+  });
+
+  app.post("/api/admin/test-key", requireAdmin, async (req, res) => {
+    const candidate =
+      typeof req.body?.apiKey === "string" && req.body.apiKey.trim().length > 0
+        ? req.body.apiKey.trim()
+        : getConfiguredApiKey();
+
+    if (!candidate) {
+      res.status(400).json({
+        ok: false,
+        error: "No Gemini API key is configured yet. Paste a key first.",
+      });
+      return;
+    }
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      ac.abort(
+        Object.assign(new Error("Gemini key test timed out."), {
+          status: 504,
+          name: "TimeoutError",
+        })
+      );
+    }, 10_000);
+    timer.unref();
+
+    try {
+      const testClient = new GoogleGenAI({
+        apiKey: candidate,
+        httpOptions: { headers: USER_AGENT_HEADERS },
+      });
+      const response = await testClient.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: "Reply with OK.",
+        config: {
+          maxOutputTokens: 8,
+          abortSignal: ac.signal,
+        },
+      });
+      const reply = (response.text ?? "").trim();
+      res.json({
+        ok: true,
+        message: reply
+          ? `Connected to Gemini successfully ("${reply.slice(0, 24)}").`
+          : "Connected to Gemini successfully.",
+      });
+    } catch (err) {
+      logUpstreamError("api:admin:test-key", err);
+      const { status, message } = extractErrorMessage(err);
+      res.status(status >= 400 && status < 600 ? status : 400).json({
+        ok: false,
+        error: message,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.post("/api/admin/users", requireAdmin, async (req, res) => {
+    try {
+      const store = authRuntime.store!;
+      const email = normalizeLoginIdentifier(req.body?.email);
+      if (!isValidLoginIdentifier(email)) {
+        res.status(400).json({
+          error:
+            "Enter a valid email or username (3–120 chars: letters, numbers, . _ @ + -).",
+        });
+        return;
+      }
+      const passwordCheck = validatePassword(req.body?.password);
+      if (!passwordCheck.ok) {
+        res.status(400).json({ error: passwordCheck.error });
+        return;
+      }
+      const displayName =
+        typeof req.body?.displayName === "string" &&
+        req.body.displayName.trim().length > 0
+          ? req.body.displayName.trim().slice(0, 64)
+          : email;
+      const role: UserRole = req.body?.role === "admin" ? "admin" : "user";
+
+      const passwordHash = await hashPassword(passwordCheck.value);
+      const user = await store.createUser({
+        email,
+        displayName,
+        passwordHash,
+        role,
+        active: true,
+      });
+      res.status(201).json({ user });
+    } catch (err) {
+      if (err instanceof DuplicateUserError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
+      logUpstreamError("api:admin:create-user", err);
+      res.status(500).json({ error: "Could not create user account." });
+    }
+  });
+
+  app.patch("/api/admin/users/:id", requireAdmin, async (req, res) => {
+    try {
+      const store = authRuntime.store!;
+      const adminUser = res.locals.authUser as AuthUser;
+      const targetId = String(req.params.id ?? "").trim();
+      if (!targetId) {
+        res.status(400).json({ error: "User ID is required." });
+        return;
+      }
+
+      const patch: {
+        displayName?: string;
+        active?: boolean;
+        role?: UserRole;
+        passwordHash?: string;
+      } = {};
+      let revokeSessions = false;
+
+      if (typeof req.body?.displayName === "string") {
+        const trimmed = req.body.displayName.trim().slice(0, 64);
+        if (trimmed.length > 0) patch.displayName = trimmed;
+      }
+      if (typeof req.body?.active === "boolean") {
+        if (targetId === adminUser.id && !req.body.active) {
+          res
+            .status(400)
+            .json({ error: "You cannot disable your own admin account." });
+          return;
+        }
+        patch.active = req.body.active;
+        if (!req.body.active) revokeSessions = true;
+      }
+      if (req.body?.role === "admin" || req.body?.role === "user") {
+        if (targetId === adminUser.id && req.body.role !== "admin") {
+          res
+            .status(400)
+            .json({ error: "You cannot remove your own admin role." });
+          return;
+        }
+        patch.role = req.body.role;
+      }
+      if (typeof req.body?.password === "string" && req.body.password.length > 0) {
+        const passwordCheck = validatePassword(req.body.password);
+        if (!passwordCheck.ok) {
+          res.status(400).json({ error: passwordCheck.error });
+          return;
+        }
+        patch.passwordHash = await hashPassword(passwordCheck.value);
+        revokeSessions = true;
+      }
+
+      const updated = await store.updateUser(targetId, patch);
+      if (!updated) {
+        res.status(404).json({ error: "User account not found." });
+        return;
+      }
+      if (revokeSessions) {
+        await store.deleteUserSessions(targetId);
+        closeUserSockets(targetId, "Account updated by administrator");
+      }
+      res.json({ user: updated });
+    } catch (err) {
+      logUpstreamError("api:admin:update-user", err);
+      res.status(500).json({ error: "Could not update user account." });
+    }
+  });
+
+  app.delete("/api/admin/users/:id", requireAdmin, async (req, res) => {
+    try {
+      const store = authRuntime.store!;
+      const adminUser = res.locals.authUser as AuthUser;
+      const targetId = String(req.params.id ?? "").trim();
+      if (targetId === adminUser.id) {
+        res
+          .status(400)
+          .json({ error: "You cannot delete your own admin account." });
+        return;
+      }
+      const deleted = await store.deleteUser(targetId);
+      if (!deleted) {
+        res.status(404).json({ error: "User account not found." });
+        return;
+      }
+      closeUserSockets(targetId, "Account removed by administrator");
+      res.json({ ok: true });
+    } catch (err) {
+      logUpstreamError("api:admin:delete-user", err);
+      res.status(500).json({ error: "Could not delete user account." });
+    }
+  });
+
+  app.post("/api/admin/users/:id/revoke", requireAdmin, async (req, res) => {
+    try {
+      const store = authRuntime.store!;
+      const targetId = String(req.params.id ?? "").trim();
+      const target = await store.getUserById(targetId);
+      if (!target) {
+        res.status(404).json({ error: "User account not found." });
+        return;
+      }
+      await store.deleteUserSessions(targetId);
+      closeUserSockets(targetId, "Signed out by administrator");
+      res.json({ ok: true });
+    } catch (err) {
+      logUpstreamError("api:admin:revoke-user", err);
+      res.status(500).json({ error: "Could not revoke user sessions." });
+    }
+  });
+
   // Create a multi-device translation room (supports 2–4 languages in Broadcast & Dialogue)
   app.post(
     "/api/rooms",
+    requireAuth,
+    requireTranslationActive,
     createRateLimitMiddleware(roomCreateRateLimiter),
     (req, res) => {
       if (rooms.size >= MAX_ROOMS && !evictOldestEmptyRoom()) {
@@ -1630,6 +2310,7 @@ async function startServer(): Promise<void> {
   // Lookup an existing room before joining (returns public metadata only)
   app.get(
     "/api/rooms/:code",
+    requireAuth,
     createRateLimitMiddleware(roomLookupRateLimiter),
     (req, res) => {
       const code = normalizeRoomCode(String(req.params.code ?? ""));
@@ -1646,6 +2327,8 @@ async function startServer(): Promise<void> {
 
   app.post(
     "/api/translate",
+    requireAuth,
+    requireTranslationActive,
     createRateLimitMiddleware(translateRateLimiter),
     async (req, res) => {
       const { controller, cleanup } = createRequestAbortController(res);
@@ -1795,6 +2478,8 @@ async function startServer(): Promise<void> {
   // High-accuracy spoken turn interpreter (especially tuned for Cambodian Khmer km-KH input)
   app.post(
     "/api/translate-audio",
+    requireAuth,
+    requireTranslationActive,
     createRateLimitMiddleware(translateAudioRateLimiter),
     audioJsonParser,
     async (req, res) => {
@@ -1916,6 +2601,8 @@ async function startServer(): Promise<void> {
 
   app.post(
     "/api/tts",
+    requireAuth,
+    requireTranslationActive,
     createRateLimitMiddleware(ttsRateLimiter),
     async (req, res) => {
       const { controller, cleanup } = createRequestAbortController(res);
@@ -2077,27 +2764,69 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      if (url.pathname === "/api/live-translate") {
-        const currentIpLive = liveSessionsByIp.get(clientIp) ?? 0;
+      const completeUpgrade = (authedUser: AuthUser | null) => {
+        if (socket.destroyed || isShuttingDown) return;
         if (
-          totalLiveSessions >= MAX_LIVE_SESSIONS_GLOBAL ||
-          currentIpLive >= MAX_LIVE_SESSIONS_PER_IP
+          !runtimeTranslationEnabled &&
+          authedUser?.role !== "admin"
         ) {
           socket.write(
-            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
           );
           socket.destroy();
           return;
         }
-        liveWss.handleUpgrade(req, socket, head, (ws) => {
-          liveSocketIpMap.set(ws, clientIp);
-          liveWss.emit("connection", ws, req);
-        });
-      } else {
-        roomWss.handleUpgrade(req, socket, head, (ws) => {
-          roomWss.emit("connection", ws, req);
-        });
+        if (url.pathname === "/api/live-translate") {
+          const currentIpLive = liveSessionsByIp.get(clientIp) ?? 0;
+          if (
+            totalLiveSessions >= MAX_LIVE_SESSIONS_GLOBAL ||
+            currentIpLive >= MAX_LIVE_SESSIONS_PER_IP
+          ) {
+            socket.write(
+              "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nConnection: close\r\n\r\n"
+            );
+            socket.destroy();
+            return;
+          }
+          liveWss.handleUpgrade(req, socket, head, (ws) => {
+            if (authedUser) registerUserSocket(authedUser.id, ws);
+            liveSocketIpMap.set(ws, clientIp);
+            liveWss.emit("connection", ws, req);
+          });
+        } else {
+          roomWss.handleUpgrade(req, socket, head, (ws) => {
+            if (authedUser) registerUserSocket(authedUser.id, ws);
+            roomWss.emit("connection", ws, req);
+          });
+        }
+      };
+
+      if (authRuntime.enabled && authRuntime.store) {
+        void resolveCookieUser(req.headers.cookie)
+          .then((resolved) => {
+            if (!resolved) {
+              if (!socket.destroyed) {
+                socket.write(
+                  "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"
+                );
+                socket.destroy();
+              }
+              return;
+            }
+            completeUpgrade(resolved.user);
+          })
+          .catch(() => {
+            if (!socket.destroyed) {
+              socket.write(
+                "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n"
+              );
+              socket.destroy();
+            }
+          });
+        return;
       }
+
+      completeUpgrade(null);
     } catch {
       socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       socket.destroy();
@@ -3218,6 +3947,12 @@ async function startServer(): Promise<void> {
     clearInterval(roomEvictionTimer);
     clearInterval(rateLimiterPruneTimer);
     clearInterval(ttsCachePruneTimer);
+    clearInterval(sessionPruneTimer);
+    if (authRuntime.store) {
+      void authRuntime.store.close().catch(() => {
+        // Ignore store close errors on shutdown
+      });
+    }
 
     for (const closeUpstream of activeLiveClosers) {
       try {

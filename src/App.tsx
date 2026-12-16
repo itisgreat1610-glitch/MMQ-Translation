@@ -16,6 +16,8 @@ import {
   SlidersHorizontal,
   Info,
   X,
+  Shield,
+  LogOut,
 } from "lucide-react";
 import {
   AnimatePresence,
@@ -39,12 +41,18 @@ import {
 import { normalizeRoomCode } from "./utils/roomProtocol";
 import { LiveInterpreterView } from "./components/LiveInterpreterView";
 import { LanguageField } from "./components/LanguageField";
+import {
+  LoginView,
+  type AuthStatusResponse,
+  type AuthUserProfile,
+} from "./components/LoginView";
 
 const loadGroupRoomView = () => import("./components/GroupRoomView");
 const loadDirectTextView = () => import("./components/DirectTextView");
 const loadSessionsView = () => import("./components/SessionsView");
 const loadArchitectureAdvisorView = () =>
   import("./components/ArchitectureAdvisorView");
+const loadAdminPanelView = () => import("./components/AdminPanelView");
 
 const GroupRoomView = lazy(() =>
   loadGroupRoomView().then((mod) => ({ default: mod.GroupRoomView }))
@@ -60,8 +68,13 @@ const ArchitectureAdvisorView = lazy(() =>
     default: mod.ArchitectureAdvisorView,
   }))
 );
+const AdminPanelView = lazy(() =>
+  loadAdminPanelView().then((mod) => ({
+    default: mod.AdminPanelView,
+  }))
+);
 
-type ActiveTab = "live" | "rooms" | "text" | "sessions" | "architecture";
+type ActiveTab = "live" | "rooms" | "text" | "sessions" | "architecture" | "admin";
 
 const STORAGE_KEY = "mmqtranslator_sessions_v1";
 const LEGACY_STORAGE_KEY = "mekongbridge_sessions_v1";
@@ -104,6 +117,9 @@ function prefetchTab(tab: ActiveTab): void {
       break;
     case "architecture":
       void loadArchitectureAdvisorView();
+      break;
+    case "admin":
+      void loadAdminPanelView();
       break;
     default:
       break;
@@ -175,6 +191,10 @@ export default function App() {
   } | null>(null);
   const [sessions, setSessions] = useState<TranslationSession[]>(loadInitialSessions);
   const [apiKeyConfigured, setApiKeyConfigured] = useState<boolean | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
+  const [translationEnabled, setTranslationEnabled] = useState(true);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
 
@@ -182,15 +202,29 @@ export default function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/api/health", { signal: controller.signal })
+    fetch("/api/auth/me", { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { apiKeyConfigured?: boolean } | null) => {
-        if (data && typeof data.apiKeyConfigured === "boolean") {
-          setApiKeyConfigured(data.apiKeyConfigured);
+      .then((data: AuthStatusResponse | null) => {
+        if (data) {
+          setAuthEnabled(Boolean(data.authEnabled));
+          setAuthUser(data.authenticated ? data.user : null);
+          setTranslationEnabled(
+            typeof data.translationEnabled === "boolean"
+              ? data.translationEnabled
+              : true
+          );
+          if (typeof data.apiKeyConfigured === "boolean") {
+            setApiKeyConfigured(data.apiKeyConfigured);
+          }
         }
       })
       .catch(() => {
-        // Ignore transient or aborted health check failure on startup
+        // Ignore transient or aborted startup auth check failure
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setAuthReady(true);
+        }
       });
     return () => {
       controller.abort();
@@ -259,6 +293,37 @@ export default function App() {
     setActiveTab("live");
   }, []);
 
+  const handleLoginSuccess = useCallback(
+    (payload: {
+      user: AuthUserProfile;
+      translationEnabled: boolean;
+      apiKeyConfigured: boolean;
+    }) => {
+      setAuthUser(payload.user);
+      setTranslationEnabled(payload.translationEnabled);
+      setApiKeyConfigured(payload.apiKeyConfigured);
+    },
+    []
+  );
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Clear local session state even on transient network error
+    }
+    setAuthUser(null);
+    setActiveTab(initialRoomCode ? "rooms" : "live");
+  }, [initialRoomCode]);
+
+  const handleAdminSettingsChanged = useCallback(
+    (next: { apiKeyConfigured: boolean; translationEnabled: boolean }) => {
+      setApiKeyConfigured(next.apiKeyConfigured);
+      setTranslationEnabled(next.translationEnabled);
+    },
+    []
+  );
+
   const colors = directionColors(direction);
   const languageThemeStyle = {
     "--lang-a":
@@ -281,6 +346,16 @@ export default function App() {
           <LanguageField />
           <div aria-hidden="true" className="page-grain" />
 
+          {!authReady ? (
+            <div className="relative z-10 flex min-h-dvh items-center justify-center px-4">
+              <div className="surface-card rounded-full px-5 py-3 text-sm font-medium text-[#524E46]">
+                Loading MMQTranslator...
+              </div>
+            </div>
+          ) : authEnabled && !authUser ? (
+            <LoginView onLoginSuccess={handleLoginSuccess} />
+          ) : (
+            <>
           {/* Floating Liquid-Glass Navigation Bar */}
           <header className="pwa-header sticky top-0 z-30">
             <div className="liquid-glass mx-auto flex max-w-6xl items-center justify-between gap-3 rounded-full px-3 py-2 sm:px-5">
@@ -346,28 +421,97 @@ export default function App() {
                 })}
               </nav>
 
-              {/* Secondary Setup & Hosting Button */}
-              <button
-                type="button"
-                aria-label="Hosting & Cost"
-                aria-current={activeTab === "architecture" ? "page" : undefined}
-                onClick={() => setActiveTab("architecture")}
-                onMouseEnter={() => prefetchTab("architecture")}
-                onFocus={() => prefetchTab("architecture")}
-                className={`flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3 sm:px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
-                  activeTab === "architecture"
-                    ? "bg-[#181613] text-white"
-                    : "border border-[#181613]/10 bg-white/80 text-[#524E46] hover:bg-white hover:text-[#181613]"
-                }`}
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden min-[360px]:inline">Hosting & Cost</span>
-              </button>
+              {/* Secondary Controls: Admin, Hosting & Cost, Sign Out */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {authUser?.role === "admin" && (
+                  <button
+                    type="button"
+                    aria-label="Admin"
+                    aria-current={activeTab === "admin" ? "page" : undefined}
+                    onClick={() => setActiveTab("admin")}
+                    onMouseEnter={() => prefetchTab("admin")}
+                    onFocus={() => prefetchTab("admin")}
+                    className={`flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3 sm:px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+                      activeTab === "admin"
+                        ? "bg-[#0D5C4B] text-white"
+                        : "border border-[#0D5C4B]/25 bg-[#0D5C4B]/10 text-[#0D5C4B] hover:bg-[#0D5C4B]/15"
+                    }`}
+                  >
+                    <Shield className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden min-[400px]:inline">Admin</span>
+                  </button>
+                )}
+
+                {(!authEnabled || authUser?.role === "admin") && (
+                  <button
+                    type="button"
+                    aria-label="Hosting & Cost"
+                    aria-current={activeTab === "architecture" ? "page" : undefined}
+                    onClick={() => setActiveTab("architecture")}
+                    onMouseEnter={() => prefetchTab("architecture")}
+                    onFocus={() => prefetchTab("architecture")}
+                    className={`flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full px-3 sm:px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+                      activeTab === "architecture"
+                        ? "bg-[#181613] text-white"
+                        : "border border-[#181613]/10 bg-white/80 text-[#524E46] hover:bg-white hover:text-[#181613]"
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline">Hosting & Cost</span>
+                  </button>
+                )}
+
+                {authEnabled && authUser && (
+                  <button
+                    type="button"
+                    aria-label="Sign out"
+                    title={`Sign out (${authUser.email})`}
+                    onClick={() => void handleSignOut()}
+                    className="flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border border-[#181613]/10 bg-white/80 px-3 py-1.5 text-xs font-semibold text-[#524E46] hover:bg-white hover:text-[#181613] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                  >
+                    <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden md:inline">Sign Out</span>
+                  </button>
+                )}
+              </div>
             </div>
           </header>
 
           {/* Main Workspace */}
           <main className="pwa-main relative z-10 mx-auto max-w-6xl pt-5 lg:pt-7">
+            {!translationEnabled && (
+              <div
+                role="status"
+                className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-sm text-amber-950"
+              >
+                <div className="flex items-start gap-2.5">
+                  <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                  <span>
+                    {authUser?.role === "admin" ? (
+                      <>
+                        <strong className="font-semibold">Translation is paused for users.</strong>{" "}
+                        You can still test as Admin or resume access anytime.
+                      </>
+                    ) : (
+                      <>
+                        <strong className="font-semibold">Translation paused:</strong>{" "}
+                        The administrator has temporarily paused translation.
+                      </>
+                    )}
+                  </span>
+                </div>
+                {authUser?.role === "admin" && activeTab !== "admin" && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("admin")}
+                    className="rounded-xl bg-[#0D5C4B] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0A4A3C]"
+                  >
+                    Open Admin
+                  </button>
+                )}
+              </div>
+            )}
+
             {apiKeyConfigured === false && !bannerDismissed && (
               <div
                 role="status"
@@ -376,11 +520,33 @@ export default function App() {
                 <div className="flex items-start gap-2.5">
                   <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
                   <span>
-                    <strong className="font-semibold">Preview mode:</strong> The web app is running without a Gemini API key yet. Add{" "}
-                    <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs">
-                      GEMINI_API_KEY
-                    </code>{" "}
-                    in your host Environment settings when you are ready to translate.
+                    {authUser?.role === "admin" ? (
+                      <>
+                        <strong className="font-semibold">Gemini API key needed:</strong>{" "}
+                        Paste your Gemini API key in the{" "}
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("admin")}
+                          className="font-semibold underline underline-offset-2 hover:text-[#0D5C4B]"
+                        >
+                          Admin Panel
+                        </button>{" "}
+                        to enable live translation.
+                      </>
+                    ) : authEnabled ? (
+                      <>
+                        <strong className="font-semibold">Setup in progress:</strong>{" "}
+                        The administrator has not configured the Gemini API key yet. Please check back shortly.
+                      </>
+                    ) : (
+                      <>
+                        <strong className="font-semibold">Preview mode:</strong> The web app is running without a Gemini API key yet. Add{" "}
+                        <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs">
+                          GEMINI_API_KEY
+                        </code>{" "}
+                        in your host Environment settings when you are ready to translate.
+                      </>
+                    )}
                   </span>
                 </div>
                 <button
@@ -460,6 +626,13 @@ export default function App() {
                     )}
 
                     {activeTab === "architecture" && <ArchitectureAdvisorView />}
+
+                    {activeTab === "admin" && authUser?.role === "admin" && (
+                      <AdminPanelView
+                        currentUser={authUser}
+                        onSettingsChanged={handleAdminSettingsChanged}
+                      />
+                    )}
                   </Suspense>
                 )}
               </m.div>
@@ -496,6 +669,8 @@ export default function App() {
               })}
             </div>
           </nav>
+            </>
+          )}
         </div>
       </MotionConfig>
     </LazyMotion>
