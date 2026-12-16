@@ -238,11 +238,103 @@ export interface MicCheckTranslateResult {
   note: string | null;
 }
 
+export const PLAYBACK_NEVER_STARTED_MSG = "Playback never started";
+
+export interface PlaybackOutcomeInput {
+  started: boolean;
+  method: "web-audio" | "html-audio" | null;
+  durationSec: number | null;
+  error: string | null;
+  timedOut: boolean;
+  elapsedMs: number;
+}
+
+export interface PlaybackOutcomeResult {
+  status: "done" | "error";
+  started: boolean;
+  method: "web-audio" | "html-audio" | "none";
+  durationSec: number | null;
+  settled: boolean;
+  elapsedMs: number;
+  error: string | null;
+}
+
+/**
+ * Resolves the final diagnostic outcome of a playBase64Audio run.
+ * playBase64Audio can settle without calling onStart or onError; never report
+ * "done" ("Played") unless onStart actually fired without an error or timeout.
+ */
+export function resolvePlaybackOutcome(
+  input: PlaybackOutcomeInput
+): PlaybackOutcomeResult {
+  if (input.timedOut) {
+    return {
+      status: "error",
+      started: input.started,
+      method: input.method ?? "none",
+      durationSec: input.durationSec,
+      settled: false,
+      elapsedMs: input.elapsedMs,
+      error: input.error ?? "Playback did not finish in time.",
+    };
+  }
+
+  if (input.error) {
+    return {
+      status: "error",
+      started: input.started,
+      method: input.method ?? "none",
+      durationSec: input.durationSec,
+      settled: true,
+      elapsedMs: input.elapsedMs,
+      error: input.error,
+    };
+  }
+
+  if (!input.started) {
+    return {
+      status: "error",
+      started: false,
+      method: "none",
+      durationSec: null,
+      settled: true,
+      elapsedMs: input.elapsedMs,
+      error: PLAYBACK_NEVER_STARTED_MSG,
+    };
+  }
+
+  return {
+    status: "done",
+    started: true,
+    method: input.method ?? "web-audio",
+    durationSec: input.durationSec,
+    settled: true,
+    elapsedMs: input.elapsedMs,
+    error: null,
+  };
+}
+
+export interface MicCheckPlaybackWhileMicOnResult {
+  status: "idle" | "playing" | "done" | "skipped" | "error";
+  sharedContextStateBefore: string | null;
+  sharedContextStateAfter: string | null;
+  started: boolean | null;
+  method: "web-audio" | "html-audio" | "none" | null;
+  durationSec: number | null;
+  settled: boolean | null;
+  elapsedMs: number | null;
+  error: string | null;
+  note: string | null;
+  heardByUser: "yes" | "no" | null;
+}
+
 export interface MicCheckPlaybackResult {
   status: "idle" | "playing" | "done" | "error";
   sharedContextStateBefore: string | null;
   sharedContextStateAfterUnlock: string | null;
-  method: "web-audio" | "html-audio" | "unknown" | null;
+  sharedContextStateAfter: string | null;
+  started: boolean | null;
+  method: "web-audio" | "html-audio" | "none" | null;
   durationSec: number | null;
   settled: boolean | null;
   elapsedMs: number | null;
@@ -259,6 +351,7 @@ export interface MicCheckReportData {
   audioContext: MicCheckAudioContextResult;
   frames: MicCheckFramesResult;
   translateAudio: MicCheckTranslateResult;
+  playbackWhileMicOn: MicCheckPlaybackWhileMicOnResult;
   playback: MicCheckPlaybackResult;
 }
 
@@ -353,13 +446,33 @@ export function formatMicCheckReport(data: MicCheckReportData): string {
     `Error: ${fmtOpt(data.translateAudio.error)}`,
     `Note: ${fmtOpt(data.translateAudio.note)}`,
     "",
-    "[Playback Test (playBase64Audio)]",
+    "[Playback While Mic Is On (playBase64Audio, no new tap)]",
+    `Status: ${data.playbackWhileMicOn.status}`,
+    `Shared AudioContext state: ${fmtOpt(data.playbackWhileMicOn.sharedContextStateBefore)} -> ${fmtOpt(data.playbackWhileMicOn.sharedContextStateAfter)}`,
+    `Started: ${fmtBool(data.playbackWhileMicOn.started)}`,
+    `Playback Method: ${fmtOpt(data.playbackWhileMicOn.method)}`,
+    `Duration: ${data.playbackWhileMicOn.durationSec !== null ? `${data.playbackWhileMicOn.durationSec.toFixed(2)} s` : "n/a"}`,
+    `Finished: ${fmtBool(data.playbackWhileMicOn.settled)}`,
+    `Elapsed: ${data.playbackWhileMicOn.elapsedMs !== null ? `${data.playbackWhileMicOn.elapsedMs} ms` : "n/a"}`,
+    `Error: ${fmtOpt(data.playbackWhileMicOn.error)}`,
+    `Note: ${fmtOpt(data.playbackWhileMicOn.note)}`,
+    `Did you hear it?: ${
+      data.playbackWhileMicOn.heardByUser === "yes"
+        ? "Yes"
+        : data.playbackWhileMicOn.heardByUser === "no"
+          ? "No"
+          : "Not answered"
+    }`,
+    "",
+    "[Playback Button Test (playBase64Audio, inside tap)]",
     `Status: ${data.playback.status}`,
     `Shared AudioContext before unlock: ${fmtOpt(data.playback.sharedContextStateBefore)}`,
     `Shared AudioContext after unlock: ${fmtOpt(data.playback.sharedContextStateAfterUnlock)}`,
+    `Shared AudioContext after playback: ${fmtOpt(data.playback.sharedContextStateAfter)}`,
+    `Started: ${fmtBool(data.playback.started)}`,
     `Playback Method: ${fmtOpt(data.playback.method)}`,
     `Duration: ${data.playback.durationSec !== null ? `${data.playback.durationSec.toFixed(2)} s` : "n/a"}`,
-    `Settled: ${fmtBool(data.playback.settled)}`,
+    `Finished: ${fmtBool(data.playback.settled)}`,
     `Elapsed: ${data.playback.elapsedMs !== null ? `${data.playback.elapsedMs} ms` : "n/a"}`,
     `Error: ${fmtOpt(data.playback.error)}`,
     `Did you hear it?: ${

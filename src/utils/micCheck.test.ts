@@ -8,12 +8,14 @@ import {
 import { base64ToUint8Array } from "./audioPlayback";
 import { isValidDirection, type LangCode } from "./languagePairs";
 import {
+  PLAYBACK_NEVER_STARTED_MSG,
   createFrameStatsAccumulator,
   formatMicCheckReport,
   generateTestToneWavBase64,
   getMicCheckTargetLang,
   hasMicCheckQueryParam,
   recordFrameStat,
+  resolvePlaybackOutcome,
   snapshotFrameStats,
   type MicCheckReportData,
 } from "./micCheck";
@@ -121,6 +123,65 @@ test("generateTestToneWavBase64 produces a valid audible 16kHz RIFF WAV", () => 
   assert.ok(maxAbs > 5000, `Expected audible test tone, got peak ${maxAbs}`);
 });
 
+test("resolvePlaybackOutcome never marks playback done when onStart never fired", () => {
+  // Silent settlement without onStart or onError MUST fail with "Playback never started"
+  const silentFail = resolvePlaybackOutcome({
+    started: false,
+    method: null,
+    durationSec: null,
+    error: null,
+    timedOut: false,
+    elapsedMs: 12,
+  });
+  assert.equal(silentFail.status, "error");
+  assert.equal(silentFail.started, false);
+  assert.equal(silentFail.method, "none");
+  assert.equal(silentFail.settled, true);
+  assert.equal(silentFail.error, PLAYBACK_NEVER_STARTED_MSG);
+  assert.equal(silentFail.error, "Playback never started");
+
+  // Successful playback with onStart fired
+  const ok = resolvePlaybackOutcome({
+    started: true,
+    method: "web-audio",
+    durationSec: 0.7,
+    error: null,
+    timedOut: false,
+    elapsedMs: 710,
+  });
+  assert.equal(ok.status, "done");
+  assert.equal(ok.started, true);
+  assert.equal(ok.method, "web-audio");
+  assert.equal(ok.settled, true);
+  assert.equal(ok.error, null);
+
+  // Explicit error reported by playBase64Audio
+  const errored = resolvePlaybackOutcome({
+    started: false,
+    method: null,
+    durationSec: null,
+    error: "Browser blocked automatic sound playback.",
+    timedOut: false,
+    elapsedMs: 25,
+  });
+  assert.equal(errored.status, "error");
+  assert.equal(errored.started, false);
+  assert.equal(errored.error, "Browser blocked automatic sound playback.");
+
+  // Timeout before settling
+  const timedOut = resolvePlaybackOutcome({
+    started: true,
+    method: "web-audio",
+    durationSec: 0.7,
+    error: "Playback did not finish within 4s (shared AudioContext state: suspended).",
+    timedOut: true,
+    elapsedMs: 4000,
+  });
+  assert.equal(timedOut.status, "error");
+  assert.equal(timedOut.settled, false);
+  assert.match(timedOut.error ?? "", /did not finish within 4s/);
+});
+
 test("formatMicCheckReport includes all diagnostic sections and excludes sensitive data", () => {
   const sample: MicCheckReportData = {
     timestamp: "2026-12-16T13:00:00.000Z",
@@ -193,10 +254,25 @@ test("formatMicCheckReport includes all diagnostic sections and excludes sensiti
       error: "GEMINI_API_KEY is not configured on the server.",
       note: null,
     },
+    playbackWhileMicOn: {
+      status: "error",
+      sharedContextStateBefore: "suspended",
+      sharedContextStateAfter: "suspended",
+      started: false,
+      method: "none",
+      durationSec: null,
+      settled: true,
+      elapsedMs: 260,
+      error: PLAYBACK_NEVER_STARTED_MSG,
+      note: null,
+      heardByUser: "no",
+    },
     playback: {
       status: "done",
       sharedContextStateBefore: "not-created",
       sharedContextStateAfterUnlock: "running",
+      sharedContextStateAfter: "running",
+      started: true,
       method: "web-audio",
       durationSec: 0.7,
       settled: true,
@@ -227,6 +303,13 @@ test("formatMicCheckReport includes all diagnostic sections and excludes sensiti
   assert.match(text, /Gate Ever Opened: Yes \(24\/58 frames\)/);
   assert.match(text, /HTTP Status: 503/);
   assert.match(text, /GEMINI_API_KEY is not configured/);
+  assert.match(text, /\[Playback While Mic Is On \(playBase64Audio, no new tap\)\]/);
+  assert.match(text, /Shared AudioContext state: suspended -> suspended/);
+  assert.match(text, /Started: No/);
+  assert.match(text, /Error: Playback never started/);
+  assert.match(text, /Did you hear it\?: No/);
+  assert.match(text, /\[Playback Button Test \(playBase64Audio, inside tap\)\]/);
+  assert.match(text, /Started: Yes/);
   assert.match(text, /Playback Method: web-audio/);
   assert.match(text, /Did you hear it\?: Yes/);
 

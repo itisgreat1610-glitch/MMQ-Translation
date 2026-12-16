@@ -38,6 +38,7 @@ import {
   generateTestToneWavBase64,
   getMicCheckTargetLang,
   recordFrameStat,
+  resolvePlaybackOutcome,
   snapshotFrameStats,
   type MicCheckAudioContextResult,
   type MicCheckEnvironment,
@@ -45,6 +46,7 @@ import {
   type MicCheckHealthResult,
   type MicCheckPermissionResult,
   type MicCheckPlaybackResult,
+  type MicCheckPlaybackWhileMicOnResult,
   type MicCheckReportData,
   type MicCheckTrackResult,
   type MicCheckTranslateResult,
@@ -158,11 +160,29 @@ function createInitialTranslate(sourceLang: LangCode): MicCheckTranslateResult {
   };
 }
 
+function createInitialPlaybackWhileMicOn(): MicCheckPlaybackWhileMicOnResult {
+  return {
+    status: "idle",
+    sharedContextStateBefore: null,
+    sharedContextStateAfter: null,
+    started: null,
+    method: null,
+    durationSec: null,
+    settled: null,
+    elapsedMs: null,
+    error: null,
+    note: null,
+    heardByUser: null,
+  };
+}
+
 function createInitialPlayback(): MicCheckPlaybackResult {
   return {
     status: "idle",
     sharedContextStateBefore: null,
     sharedContextStateAfterUnlock: null,
+    sharedContextStateAfter: null,
+    started: null,
     method: null,
     durationSec: null,
     settled: null,
@@ -238,6 +258,8 @@ export function MicCheckView({
   const [translateAudio, setTranslateAudio] = useState<MicCheckTranslateResult>(
     () => createInitialTranslate(initialSourceLang)
   );
+  const [playbackWhileMicOn, setPlaybackWhileMicOn] =
+    useState<MicCheckPlaybackWhileMicOnResult>(createInitialPlaybackWhileMicOn);
   const [playback, setPlayback] = useState<MicCheckPlaybackResult>(
     createInitialPlayback
   );
@@ -252,13 +274,16 @@ export function MicCheckView({
 
   const isMountedRef = useRef(true);
   const runIdRef = useRef(0);
+  const isCollectingFramesRef = useRef(false);
   const captureRef = useRef<NoiseReducedCapture | null>(null);
   const cleanupListenersRef = useRef<(() => void) | null>(null);
   const recordTimerRef = useRef<number | null>(null);
   const uiPollTimerRef = useRef<number | null>(null);
   const watchdogTimerRef = useRef<number | null>(null);
+  const inMicPlaybackStallTimerRef = useRef<number | null>(null);
   const playbackStallTimerRef = useRef<number | null>(null);
   const meterRafRef = useRef<number | null>(null);
+  const activeInMicPlaybackRef = useRef<ActiveAudioPlayback | null>(null);
   const activePlaybackRef = useRef<ActiveAudioPlayback | null>(null);
   const healthAbortRef = useRef<AbortController | null>(null);
   const translateAbortRef = useRef<AbortController | null>(null);
@@ -276,22 +301,41 @@ export function MicCheckView({
   const meterThresholdRef = useRef<HTMLDivElement | null>(null);
   const meterLabelRef = useRef<HTMLSpanElement | null>(null);
 
-  const clearTimersAndCapture = useCallback(() => {
-    if (recordTimerRef.current !== null) {
-      window.clearTimeout(recordTimerRef.current);
-      recordTimerRef.current = null;
-    }
+  const stopRecordingMeter = useCallback(() => {
+    isCollectingFramesRef.current = false;
     if (uiPollTimerRef.current !== null) {
       window.clearInterval(uiPollTimerRef.current);
       uiPollTimerRef.current = null;
+    }
+    if (meterRafRef.current !== null) {
+      cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = null;
+    }
+    if (meterFillRef.current) {
+      meterFillRef.current.style.width = "0%";
+    }
+    if (meterLabelRef.current) {
+      meterLabelRef.current.textContent = "0.0000";
+    }
+  }, []);
+
+  const clearTimersAndCapture = useCallback(() => {
+    stopRecordingMeter();
+    if (recordTimerRef.current !== null) {
+      window.clearTimeout(recordTimerRef.current);
+      recordTimerRef.current = null;
     }
     if (watchdogTimerRef.current !== null) {
       window.clearTimeout(watchdogTimerRef.current);
       watchdogTimerRef.current = null;
     }
-    if (meterRafRef.current !== null) {
-      cancelAnimationFrame(meterRafRef.current);
-      meterRafRef.current = null;
+    if (inMicPlaybackStallTimerRef.current !== null) {
+      window.clearTimeout(inMicPlaybackStallTimerRef.current);
+      inMicPlaybackStallTimerRef.current = null;
+    }
+    if (activeInMicPlaybackRef.current) {
+      activeInMicPlaybackRef.current.cancel();
+      activeInMicPlaybackRef.current = null;
     }
     if (cleanupListenersRef.current) {
       cleanupListenersRef.current();
@@ -301,13 +345,7 @@ export function MicCheckView({
       captureRef.current.stop();
       captureRef.current = null;
     }
-    if (meterFillRef.current) {
-      meterFillRef.current.style.width = "0%";
-    }
-    if (meterLabelRef.current) {
-      meterLabelRef.current.textContent = "0.0000";
-    }
-  }, []);
+  }, [stopRecordingMeter]);
 
   // Query Permissions API on mount (best-effort; Safari may not support "microphone")
   useEffect(() => {
@@ -662,6 +700,7 @@ export function MicCheckView({
       status: "idle",
     });
     setTranslateAudio(createInitialTranslate(spokenLang));
+    setPlaybackWhileMicOn(createInitialPlaybackWhileMicOn());
 
     // Fire /api/health in parallel (never awaited before getUserMedia!)
     const healthPromise = runHealthCheck(runId);
@@ -733,6 +772,11 @@ export function MicCheckView({
             error: null,
             note: "Skipped because AudioContext.resume() stalled.",
           });
+          setPlaybackWhileMicOn({
+            ...createInitialPlaybackWhileMicOn(),
+            status: "skipped",
+            note: "Skipped because AudioContext.resume() stalled.",
+          });
           setIsRunningCheck(false);
         }, RESUME_WATCHDOG_MS);
       } else if (event.stage === "after-resume") {
@@ -756,15 +800,124 @@ export function MicCheckView({
       }
     };
 
+    // Plays the test chime with playBase64Audio outside a tap while capture is still open.
+    // Always stops capture in finally, including on error or timeout.
+    const runPlaybackWhileMicOn = async () => {
+      const stateBefore = getSharedAudioContext()?.state ?? "not-created";
+      const startedAt = Date.now();
+      let started = false;
+      let detectedMethod: "web-audio" | "html-audio" | null = null;
+      let detectedDuration: number | null = null;
+      let playbackError: string | null = null;
+      let timedOut = false;
+
+      if (isMountedRef.current && runId === runIdRef.current) {
+        setPlaybackWhileMicOn({
+          status: "playing",
+          sharedContextStateBefore: stateBefore,
+          sharedContextStateAfter: null,
+          started: false,
+          method: null,
+          durationSec: null,
+          settled: false,
+          elapsedMs: null,
+          error: null,
+          note: "Playing chime while microphone is still open (no new tap)...",
+          heardByUser: null,
+        });
+      }
+
+      try {
+        const toneBase64 = generateTestToneWavBase64(16000);
+        const active = playBase64Audio({
+          audioBase64: toneBase64,
+          mimeType: "audio/wav",
+          playbackRate: 1.0,
+          onStart: (audioEl, durationSec) => {
+            started = true;
+            detectedMethod = audioEl === null ? "web-audio" : "html-audio";
+            detectedDuration = Number.isFinite(durationSec) ? durationSec : null;
+            if (isMountedRef.current && runId === runIdRef.current) {
+              setPlaybackWhileMicOn((prev) => ({
+                ...prev,
+                started: true,
+                method: detectedMethod,
+                durationSec: detectedDuration,
+              }));
+            }
+          },
+          onError: (reason) => {
+            playbackError = reason;
+          },
+        });
+        activeInMicPlaybackRef.current = active;
+
+        inMicPlaybackStallTimerRef.current = window.setTimeout(() => {
+          if (activeInMicPlaybackRef.current !== active) return;
+          timedOut = true;
+          const ctxState = getSharedAudioContext()?.state ?? "unknown";
+          playbackError = `Playback did not finish within ${PLAYBACK_STALL_MS / 1000}s (shared AudioContext state: ${ctxState}).`;
+          active.cancel();
+        }, PLAYBACK_STALL_MS);
+
+        await active.finished;
+
+        if (inMicPlaybackStallTimerRef.current !== null) {
+          window.clearTimeout(inMicPlaybackStallTimerRef.current);
+          inMicPlaybackStallTimerRef.current = null;
+        }
+        if (activeInMicPlaybackRef.current === active) {
+          activeInMicPlaybackRef.current = null;
+        }
+      } catch (err) {
+        playbackError =
+          playbackError ?? (err instanceof Error ? err.message : String(err));
+      } finally {
+        // Always stop the microphone capture after the in-mic playback test,
+        // including on error or timeout.
+        clearTimersAndCapture();
+      }
+
+      if (!isMountedRef.current || runId !== runIdRef.current) return;
+
+      const elapsedMs = Date.now() - startedAt;
+      const stateAfter = getSharedAudioContext()?.state ?? "not-created";
+      const outcome = resolvePlaybackOutcome({
+        started,
+        method: detectedMethod,
+        durationSec: detectedDuration,
+        error: playbackError,
+        timedOut,
+        elapsedMs,
+      });
+
+      setPlaybackWhileMicOn((prev) => ({
+        ...prev,
+        status: outcome.status,
+        sharedContextStateBefore: stateBefore,
+        sharedContextStateAfter: stateAfter,
+        started: outcome.started,
+        method: outcome.method,
+        durationSec: outcome.durationSec,
+        settled: outcome.settled,
+        elapsedMs: outcome.elapsedMs,
+        error: outcome.error,
+        note: null,
+      }));
+    };
+
     // Start the exact Speak & Listen capture path inside the tap handler
     void (async () => {
       try {
+        isCollectingFramesRef.current = true;
         const capture = await startNoiseReducedCapture({
           noiseReduction: NOISE_REDUCTION,
           context: captureCtx,
           onDiagnostics: handleDiagnostics,
           onAudioFrame: (frame) => {
-            if (runId !== runIdRef.current) return;
+            if (runId !== runIdRef.current || !isCollectingFramesRef.current) {
+              return;
+            }
             recordFrameStat(frameStatsAccRef.current, frame);
             recordedChunksRef.current.push(frame.processed);
             latestRawRmsRef.current = frame.rawRms;
@@ -885,16 +1038,23 @@ export function MicCheckView({
           }));
         }, 200);
 
-        // Stop recording after ~5 seconds and send to /api/translate-audio
+        // After ~5 seconds: freeze recorded audio & stats, play chime while mic is still open,
+        // then always stop capture and upload the recorded clip to /api/translate-audio.
         recordTimerRef.current = window.setTimeout(() => {
-          if (!isMountedRef.current || runId !== runIdRef.current) return;
+          recordTimerRef.current = null;
+          if (!isMountedRef.current || runId !== runIdRef.current) {
+            clearTimersAndCapture();
+            return;
+          }
           const elapsed = Date.now() - recordStartedAtRef.current;
+
+          // Stop collecting frames immediately so the test chime never enters
+          // the recorded audio buffer or frame statistics.
+          stopRecordingMeter();
           const chunks = recordedChunksRef.current.slice();
           const finalSnap = snapshotFrameStats(frameStatsAccRef.current);
 
-          clearTimersAndCapture();
           setRemainingMs(0);
-
           setFrames({
             status: finalSnap.frameCount > 0 ? "done" : "error",
             noiseReduction: NOISE_REDUCTION,
@@ -906,16 +1066,22 @@ export function MicCheckView({
                 : null,
           });
 
-          void sendRecordedAudio(runId, spokenLang, chunks)
-            .then(() => healthPromise)
-            .finally(() => {
-              if (isMountedRef.current && runId === runIdRef.current) {
-                setIsRunningCheck(false);
-              }
-            });
+          const uploadPromise = sendRecordedAudio(runId, spokenLang, chunks);
+          const inMicPlaybackPromise = runPlaybackWhileMicOn();
+
+          void Promise.allSettled([
+            inMicPlaybackPromise,
+            uploadPromise,
+            healthPromise,
+          ]).finally(() => {
+            if (isMountedRef.current && runId === runIdRef.current) {
+              setIsRunningCheck(false);
+            }
+          });
         }, MIC_CHECK_DURATION_MS);
       } catch (err) {
         clearWatchdog();
+        isCollectingFramesRef.current = false;
         if (captureCtx && captureCtx.state !== "closed") {
           void captureCtx.close().catch(() => {});
         }
@@ -952,6 +1118,11 @@ export function MicCheckView({
           error: null,
           note: "Skipped because microphone capture failed.",
         });
+        setPlaybackWhileMicOn({
+          ...createInitialPlaybackWhileMicOn(),
+          status: "skipped",
+          note: "Skipped because microphone capture failed.",
+        });
         setRemainingMs(0);
 
         await healthPromise;
@@ -980,14 +1151,18 @@ export function MicCheckView({
     setHasPlayedTestSound(true);
     setCopyStatus("idle");
     const startedAt = Date.now();
+    let started = false;
+    let timedOut = false;
     let playbackError: string | null = null;
-    let detectedMethod: "web-audio" | "html-audio" | "unknown" = "unknown";
+    let detectedMethod: "web-audio" | "html-audio" | null = null;
     let detectedDuration: number | null = null;
 
     setPlayback({
       status: "playing",
       sharedContextStateBefore: stateBefore,
       sharedContextStateAfterUnlock: stateAfterUnlock,
+      sharedContextStateAfter: null,
+      started: false,
       method: null,
       durationSec: null,
       settled: false,
@@ -1002,11 +1177,13 @@ export function MicCheckView({
       mimeType: "audio/wav",
       playbackRate: 1.0,
       onStart: (audioEl, durationSec) => {
+        started = true;
         detectedMethod = audioEl === null ? "web-audio" : "html-audio";
         detectedDuration = Number.isFinite(durationSec) ? durationSec : null;
         if (isMountedRef.current) {
           setPlayback((prev) => ({
             ...prev,
+            started: true,
             method: detectedMethod,
             durationSec: detectedDuration,
           }));
@@ -1014,13 +1191,6 @@ export function MicCheckView({
       },
       onError: (reason) => {
         playbackError = reason;
-        if (isMountedRef.current) {
-          setPlayback((prev) => ({
-            ...prev,
-            status: "error",
-            error: reason,
-          }));
-        }
       },
     });
     activePlaybackRef.current = active;
@@ -1028,18 +1198,10 @@ export function MicCheckView({
     // Detect stalled playback (e.g. if Safari leaves playBase64Audio unsettled)
     playbackStallTimerRef.current = window.setTimeout(() => {
       if (activePlaybackRef.current !== active) return;
+      timedOut = true;
       const ctxState = getSharedAudioContext()?.state ?? "unknown";
       playbackError = `Playback did not finish within ${PLAYBACK_STALL_MS / 1000}s (shared AudioContext state: ${ctxState}).`;
       active.cancel();
-      if (isMountedRef.current) {
-        setPlayback((prev) => ({
-          ...prev,
-          status: "error",
-          settled: false,
-          elapsedMs: Date.now() - startedAt,
-          error: playbackError,
-        }));
-      }
     }, PLAYBACK_STALL_MS);
 
     void active.finished.then(() => {
@@ -1052,14 +1214,26 @@ export function MicCheckView({
       }
       if (!isMountedRef.current) return;
       const elapsedMs = Date.now() - startedAt;
+      const stateAfter = getSharedAudioContext()?.state ?? "not-created";
+      const outcome = resolvePlaybackOutcome({
+        started,
+        method: detectedMethod,
+        durationSec: detectedDuration,
+        error: playbackError,
+        timedOut,
+        elapsedMs,
+      });
+
       setPlayback((prev) => ({
         ...prev,
-        status: playbackError ? "error" : "done",
-        method: prev.method ?? detectedMethod,
-        durationSec: prev.durationSec ?? detectedDuration,
-        settled: prev.error?.includes("did not finish") ? false : true,
-        elapsedMs,
-        error: prev.error ?? playbackError,
+        status: outcome.status,
+        sharedContextStateAfter: stateAfter,
+        started: outcome.started,
+        method: outcome.method,
+        durationSec: outcome.durationSec,
+        settled: outcome.settled,
+        elapsedMs: outcome.elapsedMs,
+        error: outcome.error,
       }));
     });
   };
@@ -1074,6 +1248,7 @@ export function MicCheckView({
       audioContext,
       frames,
       translateAudio,
+      playbackWhileMicOn,
       playback,
     }),
     [
@@ -1085,6 +1260,7 @@ export function MicCheckView({
       audioContext,
       frames,
       translateAudio,
+      playbackWhileMicOn,
       playback,
     ]
   );
@@ -1233,7 +1409,9 @@ export function MicCheckView({
                 <span>
                   {remainingMs > 0
                     ? `Recording… ${(remainingMs / 1000).toFixed(1)}s`
-                    : "Checking…"}
+                    : playbackWhileMicOn.status === "playing"
+                      ? "Testing sound…"
+                      : "Checking…"}
                 </span>
               </>
             ) : (
@@ -1693,7 +1871,138 @@ export function MicCheckView({
         </section>
       </div>
 
-      {/* 7. Playback Test */}
+      {/* 7. Sound While Microphone Is On (No New Tap) */}
+      <section
+        className="surface-card rounded-[28px] p-5 sm:p-7"
+        data-testid="mic-check-playback-mic-on"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <Volume2 className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
+            <h2 className="text-lg font-bold text-[#181613]">
+              7. Sound While Microphone Is On
+            </h2>
+          </div>
+          <StatusBadge
+            tone={
+              playbackWhileMicOn.status === "done"
+                ? "ok"
+                : playbackWhileMicOn.status === "error"
+                  ? "error"
+                  : playbackWhileMicOn.status === "playing"
+                    ? "running"
+                    : "idle"
+            }
+            label={
+              playbackWhileMicOn.status === "done"
+                ? "Played"
+                : playbackWhileMicOn.status === "error"
+                  ? "Failed"
+                  : playbackWhileMicOn.status === "playing"
+                    ? "Playing"
+                    : playbackWhileMicOn.status === "skipped"
+                      ? "Skipped"
+                      : "Not run"
+            }
+          />
+        </div>
+
+        <p className="mt-2 text-sm text-[#524E46]">
+          Runs automatically right after the 5-second recording — with the
+          microphone still open and no new tap — just like Speak &amp; Listen
+          playing a translated reply.
+        </p>
+
+        <dl className="mt-4 grid grid-cols-1 gap-2 rounded-2xl bg-[#FAF8F4] p-4 text-sm sm:grid-cols-2 border border-[#181613]/[0.06]">
+          <div className="flex justify-between gap-3">
+            <dt className="text-[#524E46]">Shared AudioContext</dt>
+            <dd className="font-mono text-xs font-semibold text-[#181613]">
+              {playbackWhileMicOn.sharedContextStateBefore ?? "—"}
+              {playbackWhileMicOn.sharedContextStateAfter
+                ? ` → ${playbackWhileMicOn.sharedContextStateAfter}`
+                : ""}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-[#524E46]">Started</dt>
+            <dd className="font-semibold text-[#181613]">
+              {fmtBoolDisplay(playbackWhileMicOn.started)}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-[#524E46]">Playback path</dt>
+            <dd className="font-mono text-xs font-semibold text-[#181613]">
+              {playbackWhileMicOn.method ?? "—"}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-[#524E46]">Finished</dt>
+            <dd className="font-semibold text-[#181613]">
+              {fmtBoolDisplay(playbackWhileMicOn.settled)}
+              {playbackWhileMicOn.elapsedMs !== null
+                ? ` (${playbackWhileMicOn.elapsedMs} ms)`
+                : ""}
+            </dd>
+          </div>
+        </dl>
+
+        {(playbackWhileMicOn.status === "playing" ||
+          playbackWhileMicOn.status === "done" ||
+          playbackWhileMicOn.status === "error") && (
+          <div className="mt-4 flex flex-wrap items-center gap-2.5">
+            <span className="text-sm font-semibold text-[#181613]">
+              Did you hear the chime right after recording?
+            </span>
+            <button
+              type="button"
+              aria-pressed={playbackWhileMicOn.heardByUser === "yes"}
+              onClick={() =>
+                setPlaybackWhileMicOn((prev) => ({ ...prev, heardByUser: "yes" }))
+              }
+              data-testid="mic-on-heard-yes-btn"
+              className={`inline-flex min-h-[48px] min-w-[76px] items-center justify-center rounded-full border px-5 py-2 text-sm font-semibold transition-colors ${
+                playbackWhileMicOn.heardByUser === "yes"
+                  ? "border-[#0D5C4B] bg-[#0D5C4B] text-white"
+                  : "border-[#181613]/15 bg-[#FAF8F4] text-[#181613] hover:bg-[#EFECE4]"
+              }`}
+            >
+              Yes
+            </button>
+            <button
+              type="button"
+              aria-pressed={playbackWhileMicOn.heardByUser === "no"}
+              onClick={() =>
+                setPlaybackWhileMicOn((prev) => ({ ...prev, heardByUser: "no" }))
+              }
+              data-testid="mic-on-heard-no-btn"
+              className={`inline-flex min-h-[48px] min-w-[76px] items-center justify-center rounded-full border px-5 py-2 text-sm font-semibold transition-colors ${
+                playbackWhileMicOn.heardByUser === "no"
+                  ? "border-[#C92A2A] bg-[#C92A2A] text-white"
+                  : "border-[#181613]/15 bg-[#FAF8F4] text-[#181613] hover:bg-[#EFECE4]"
+              }`}
+            >
+              No
+            </button>
+          </div>
+        )}
+
+        {playbackWhileMicOn.note && (
+          <p className="mt-3 rounded-xl bg-[#FAF8F4] px-3 py-2 text-xs text-[#524E46] border border-[#181613]/[0.06]">
+            {playbackWhileMicOn.note}
+          </p>
+        )}
+
+        {playbackWhileMicOn.error && (
+          <p
+            role="alert"
+            className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-900 break-words"
+          >
+            {playbackWhileMicOn.error}
+          </p>
+        )}
+      </section>
+
+      {/* 8. Speaker Button Test (Direct Tap) */}
       <section
         className="surface-card rounded-[28px] p-5 sm:p-7"
         data-testid="mic-check-playback"
@@ -1702,7 +2011,7 @@ export function MicCheckView({
           <div className="flex items-center gap-2.5">
             <Volume2 className="h-5 w-5 text-[#0D5C4B]" aria-hidden="true" />
             <h2 className="text-lg font-bold text-[#181613]">
-              7. Speaker Playback Test
+              8. Speaker Button Test (Direct Tap)
             </h2>
           </div>
           <StatusBadge
@@ -1728,11 +2037,11 @@ export function MicCheckView({
         </div>
 
         <p className="mt-2 text-sm text-[#524E46]">
-          Plays a short chime using the same{" "}
+          Plays a short chime inside a direct button tap using{" "}
           <code className="rounded bg-[#FAF8F4] px-1.5 py-0.5 font-mono text-xs">
             playBase64Audio
           </code>{" "}
-          path as Speak &amp; Listen (no API key needed).
+          (no API key needed).
         </p>
 
         <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-center">
@@ -1788,10 +2097,16 @@ export function MicCheckView({
         {hasPlayedTestSound && (
           <dl className="mt-4 grid grid-cols-1 gap-2 rounded-2xl bg-[#FAF8F4] p-4 text-sm sm:grid-cols-2 border border-[#181613]/[0.06]">
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Shared context (before → after)</dt>
+              <dt className="text-[#524E46]">Shared context (before → unlock)</dt>
               <dd className="font-mono text-xs font-semibold text-[#181613]">
                 {playback.sharedContextStateBefore ?? "—"} →{" "}
                 {playback.sharedContextStateAfterUnlock ?? "—"}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-[#524E46]">Started</dt>
+              <dd className="font-semibold text-[#181613]">
+                {fmtBoolDisplay(playback.started)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
@@ -1801,7 +2116,7 @@ export function MicCheckView({
               </dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-[#524E46]">Finished cleanly</dt>
+              <dt className="text-[#524E46]">Finished</dt>
               <dd className="font-semibold text-[#181613]">
                 {fmtBoolDisplay(playback.settled)}
                 {playback.elapsedMs !== null ? ` (${playback.elapsedMs} ms)` : ""}
@@ -1830,7 +2145,7 @@ export function MicCheckView({
         )}
       </section>
 
-      {/* 8. Copy Plain-Text Report */}
+      {/* 9. Copy Plain-Text Report */}
       <section
         className="surface-card rounded-[28px] p-5 sm:p-7"
         data-testid="mic-check-report"
@@ -1838,7 +2153,7 @@ export function MicCheckView({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-bold text-[#181613]">
-              8. Diagnostic Report
+              9. Diagnostic Report
             </h2>
             <p className="mt-0.5 text-xs text-[#635D54]">
               Plain text only — contains no audio recordings, transcripts, cookies,
