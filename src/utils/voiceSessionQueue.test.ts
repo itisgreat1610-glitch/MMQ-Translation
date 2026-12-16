@@ -10,6 +10,51 @@ function deferred() {
   return { promise, resolve };
 }
 
+test("VoiceSessionCoordinator reports speaking ONLY while audio is actually playing, not during /api/tts fetch", async () => {
+  const speakingHistory: boolean[] = [];
+  const ttsFetchStarted = deferred();
+  const ttsFetchGate = deferred();
+  const audioPlayGate = deferred();
+
+  const coord = new VoiceSessionCoordinator({
+    onSpeakingChange: (playing) => speakingHistory.push(playing),
+  });
+
+  const voicePromise = coord.enqueueVoice(async (_gen, setPlaying) => {
+    // Phase 1: fetching /api/tts — mic MUST stay active (speaking = false)
+    ttsFetchStarted.resolve();
+    await ttsFetchGate.promise;
+
+    // Phase 2: actual audio playback — mic pauses ONLY here
+    setPlaying(true);
+    try {
+      await audioPlayGate.promise;
+    } finally {
+      setPlaying(false);
+    }
+  });
+
+  await ttsFetchStarted.promise;
+  assert.equal(coord.isPlayingAudio(), false);
+  assert.deepEqual(
+    speakingHistory,
+    [],
+    "onSpeakingChange must not fire while fetching /api/tts"
+  );
+
+  // TTS finishes -> audio starts playing
+  ttsFetchGate.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(coord.isPlayingAudio(), true);
+  assert.deepEqual(speakingHistory, [true]);
+
+  // Audio playback finishes -> mic resumes immediately
+  audioPlayGate.resolve();
+  await voicePromise;
+  assert.equal(coord.isPlayingAudio(), false);
+  assert.deepEqual(speakingHistory, [true, false]);
+});
+
 test("VoiceSessionCoordinator stopAndDrain lets in-flight and buffered final turns finish and speak", async () => {
   const events: string[] = [];
   const turn1Gate = deferred();
@@ -27,9 +72,11 @@ test("VoiceSessionCoordinator stopAndDrain lets in-flight and buffered final tur
     await turn1Gate.promise;
     if (!coord.isCurrent(gen)) return;
     events.push("t1:caption");
-    void coord.enqueueVoice(async () => {
+    void coord.enqueueVoice(async (_vGen, setPlaying) => {
       events.push("v1:start");
+      setPlaying(true);
       await voice1Gate.promise;
+      setPlaying(false);
       events.push("v1:done");
     }, gen);
   });
@@ -40,7 +87,9 @@ test("VoiceSessionCoordinator stopAndDrain lets in-flight and buffered final tur
     await finalTurnGate.promise;
     if (!coord.isCurrent(gen)) return;
     events.push("final:caption");
-    void coord.enqueueVoice(async () => {
+    void coord.enqueueVoice(async (_vGen, setPlaying) => {
+      setPlaying(true);
+      setPlaying(false);
       events.push("vfinal:done");
     }, gen);
   });
@@ -62,6 +111,44 @@ test("VoiceSessionCoordinator stopAndDrain lets in-flight and buffered final tur
   assert.equal(coord.getPendingVoices(), 0);
 });
 
+test("VoiceSessionCoordinator resumeSession after Stop preserves pending translations from the last Stop", async () => {
+  const captions: string[] = [];
+  const stopTurnStarted = deferred();
+  const stopTurnGate = deferred();
+
+  const coord = new VoiceSessionCoordinator();
+
+  // User presses Stop with a buffered final sentence still translating
+  const drainPromise = coord.stopAndDrain(async (gen) => {
+    stopTurnStarted.resolve();
+    await stopTurnGate.promise;
+    if (coord.isCurrent(gen)) {
+      captions.push("last-sentence-before-stop");
+    }
+  });
+
+  await stopTurnStarted.promise;
+
+  // User immediately taps Start (or Retry Mic) BEFORE the last Stop translation finished!
+  coord.resumeSession();
+  assert.equal(coord.isDraining(), false);
+
+  const nextTurnPromise = coord.enqueueTranslation(async (gen) => {
+    if (coord.isCurrent(gen)) {
+      captions.push("first-sentence-after-restart");
+    }
+  });
+
+  // Resolve the Stop turn -> BOTH captions MUST appear in order!
+  stopTurnGate.resolve();
+  await Promise.all([drainPromise, nextTurnPromise]);
+
+  assert.deepEqual(captions, [
+    "last-sentence-before-stop",
+    "first-sentence-after-restart",
+  ]);
+});
+
 test("VoiceSessionCoordinator keeps translation queue decoupled from slow voice playback", async () => {
   const events: string[] = [];
   const slowVoice1 = deferred();
@@ -71,9 +158,11 @@ test("VoiceSessionCoordinator keeps translation queue decoupled from slow voice 
   // Turn 1 translates quickly, then starts a slow voice clip
   const t1 = coord.enqueueTranslation(async (gen) => {
     events.push("t1:caption");
-    void coord.enqueueVoice(async () => {
+    void coord.enqueueVoice(async (_vGen, setPlaying) => {
       events.push("v1:start");
+      setPlaying(true);
       await slowVoice1.promise;
+      setPlaying(false);
       events.push("v1:done");
     }, gen);
   });
@@ -93,7 +182,7 @@ test("VoiceSessionCoordinator keeps translation queue decoupled from slow voice 
   assert.deepEqual(events, ["t1:caption", "v1:start", "t2:caption", "v1:done"]);
 });
 
-test("VoiceSessionCoordinator abort cancels pending work and invokes resource cleanup", async () => {
+test("VoiceSessionCoordinator abort cancels pending work, resets playing state, and invokes resource cleanup", async () => {
   let abortedCount = 0;
   const ran: string[] = [];
   const t1Started = deferred();
@@ -125,6 +214,7 @@ test("VoiceSessionCoordinator abort cancels pending work and invokes resource cl
 
   assert.equal(abortedCount, 1);
   assert.deepEqual(ran, ["t1:start"]);
+  assert.equal(coord.isPlayingAudio(), false);
   assert.equal(coord.getPendingTranslations(), 0);
   assert.equal(coord.getPendingVoices(), 0);
 });

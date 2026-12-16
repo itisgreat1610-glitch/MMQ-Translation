@@ -715,13 +715,21 @@ export function GroupRoomView({
   );
 
   const sendTurnToRoom = useCallback(
-    (force = false, minSamplesOverride?: number): boolean => {
-      const merged = turnBufferRef.current.takeAudio({
-        minSamples:
-          minSamplesOverride ??
-          (force ? MIN_STOP_DRAIN_SAMPLES : MIN_SEND_SAMPLES),
-        resetBelowMin: !force,
-      });
+    (
+      force = false,
+      minSamplesOverride?: number,
+      forStop = false
+    ): boolean => {
+      const merged = forStop
+        ? turnBufferRef.current.takeAudioForStop(
+            minSamplesOverride ?? MIN_STOP_DRAIN_SAMPLES
+          )
+        : turnBufferRef.current.takeAudio({
+            minSamples:
+              minSamplesOverride ??
+              (force ? MIN_STOP_DRAIN_SAMPLES : MIN_SEND_SAMPLES),
+            resetBelowMin: !force,
+          });
       lastCanManualSendRef.current = false;
       lastQuietWarnRef.current = false;
       if (isMountedRef.current) {
@@ -761,7 +769,8 @@ export function GroupRoomView({
 
       let sentTurn = false;
       if (sendRemaining && turnBufferRef.current.getTotalSamples() > 0) {
-        sentTurn = sendTurnToRoom(true, MIN_STOP_DRAIN_SAMPLES);
+        // Send leftover only if gate opened in it or gate never opened since Start
+        sentTurn = sendTurnToRoom(true, MIN_STOP_DRAIN_SAMPLES, true);
       }
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
@@ -771,7 +780,7 @@ export function GroupRoomView({
         captureRef.current.stop();
         captureRef.current = null;
       }
-      turnBufferRef.current.clear();
+      turnBufferRef.current.resetSession();
       lastCanManualSendRef.current = false;
       lastQuietWarnRef.current = false;
       isCapturingMicRef.current = false;

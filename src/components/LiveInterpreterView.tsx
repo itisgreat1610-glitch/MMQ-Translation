@@ -864,7 +864,7 @@ export function LiveInterpreterView({
     turnGen: number
   ) => {
     const coordinator = getCoordinator();
-    void coordinator.enqueueVoice(async (gen) => {
+    void coordinator.enqueueVoice(async (gen, setPlaying) => {
       if (
         !isMountedRef.current ||
         !coordinator.isCurrent(gen) ||
@@ -912,12 +912,18 @@ export function LiveInterpreterView({
               `Speaking ${LANGUAGES[targetLang].name} translation...`
             );
           }
-          await playWavReply(
-            ttsData.audioBase64,
-            gen,
-            segmentId,
-            ttsData.mimeType
-          );
+          // Pause mic & show Speaker-paused badge ONLY while audio is actually playing
+          setPlaying(true);
+          try {
+            await playWavReply(
+              ttsData.audioBase64,
+              gen,
+              segmentId,
+              ttsData.mimeType
+            );
+          } finally {
+            setPlaying(false);
+          }
         } else {
           setAudioNotice(
             ttsData.error ??
@@ -1153,7 +1159,7 @@ export function LiveInterpreterView({
         }
       }
 
-      turnBufferRef.current.clear();
+      turnBufferRef.current.resetSession();
       lastCanManualSendRef.current = false;
       lastHasSpeechRef.current = false;
       lastQuietWarnRef.current = false;
@@ -1180,8 +1186,35 @@ export function LiveInterpreterView({
   );
 
   /**
+   * Cancels pending translation, TTS, and playback without stopping the active
+   * microphone capture (used by the Clear button).
+   */
+  const cancelPendingWorkOnly = useCallback(() => {
+    coordinatorRef.current?.abort();
+    replayAbortRef.current?.abort();
+    replayAbortRef.current = null;
+    stopScheduledAudio();
+    turnBufferRef.current.clearCurrentTurn();
+    lastCanManualSendRef.current = false;
+    lastHasSpeechRef.current = false;
+
+    if (isMountedRef.current) {
+      setHasBufferedSpeech(false);
+      setIsTranslatingTurn(false);
+      setIsFinishingStop(false);
+      if (sessionActiveRef.current) {
+        setStatusNote(
+          `Listening in ${LANGUAGES[directionRef.current.source].name} — speak naturally and pause after each sentence.`
+        );
+      } else {
+        setStatusNote("");
+      }
+    }
+  }, [stopScheduledAudio]);
+
+  /**
    * Hard abort: stops capture AND cancels all in-flight translations, TTS,
-   * and audio playback immediately (used by Unmount, errors, Clear, and restart).
+   * and audio playback immediately (used by Unmount and fatal stream errors).
    */
   const abortSession = useCallback(
     (keepIdle = true, isUnmounting = false) => {
@@ -1204,11 +1237,10 @@ export function LiveInterpreterView({
   );
 
   const handleTimeLimitReached = useCallback(() => {
-    // Gracefully stop at the 60-minute limit, draining any final buffered turn
-    const buffered = turnBufferRef.current.takeAudio({
-      minSamples: MIN_STOP_DRAIN_SAMPLES,
-      resetBelowMin: true,
-    });
+    // Gracefully stop at the 60-minute limit, draining leftover only if speech/quiet-mic
+    const buffered = turnBufferRef.current.takeAudioForStop(
+      MIN_STOP_DRAIN_SAMPLES
+    );
     stopCaptureOnly(true);
     const coordinator = getCoordinator();
     const finalTask = buffered
@@ -1304,7 +1336,9 @@ export function LiveInterpreterView({
     isStartingRef.current = true;
 
     unlockSharedAudioPlayback();
-    abortSession(false);
+    // Stop any previous capture without cancelling pending translations draining from a prior Stop
+    stopCaptureOnly(false);
+    getCoordinator().resumeSession();
     const activeCaptureId = captureSessionIdRef.current;
     const activeMode = engineModeRef.current;
 
@@ -1323,7 +1357,7 @@ export function LiveInterpreterView({
 
     try {
       sessionActiveRef.current = true;
-      turnBufferRef.current.clear();
+      turnBufferRef.current.resetSession();
       lastCanManualSendRef.current = false;
       lastHasSpeechRef.current = false;
       lastQuietWarnRef.current = false;
@@ -1595,7 +1629,7 @@ export function LiveInterpreterView({
         }
       }
       if (isMountedRef.current && activeCaptureId === captureSessionIdRef.current) {
-        abortSession(false);
+        stopCaptureOnly(false);
         setStatus("error");
         const errName =
           err instanceof Error
@@ -1630,10 +1664,11 @@ export function LiveInterpreterView({
       return;
     }
 
-    const bufferedAudio = turnBufferRef.current.takeAudio({
-      minSamples: MIN_STOP_DRAIN_SAMPLES,
-      resetBelowMin: true,
-    });
+    // Send leftover audio only if the gate opened in it, or if the gate never
+    // opened since Start (quiet mic); skip trailing silence after an earlier sentence.
+    const bufferedAudio = turnBufferRef.current.takeAudioForStop(
+      MIN_STOP_DRAIN_SAMPLES
+    );
     const offsetAtStop = getElapsedSeconds();
     const dir = directionRef.current;
 
@@ -1657,7 +1692,9 @@ export function LiveInterpreterView({
       void coordinator.stopAndDrain(finalTask).finally(() => {
         if (isMountedRef.current && coordinator.isCurrent(drainGen)) {
           setIsFinishingStop(false);
-          setStatusNote("");
+          if (!sessionActiveRef.current) {
+            setStatusNote("");
+          }
         }
       });
     } else {
@@ -2416,13 +2453,18 @@ export function LiveInterpreterView({
             </button>
             <button
               type="button"
+              data-testid="clear-captions-btn"
               disabled={
-                viewSegments.length === 0 && !viewLiveInputDraft && !viewLiveOutputDraft
+                viewSegments.length === 0 &&
+                !viewLiveInputDraft &&
+                !viewLiveOutputDraft &&
+                !viewIsTranslatingTurn &&
+                !viewIsSpeakingBack &&
+                !isFinishingStop
               }
               onClick={() => {
-                if (sessionActiveRef.current || isFinishingStop || isTranslatingTurn || isSpeakingBack) {
-                  abortSession(true);
-                }
+                // Cancel pending translation & voice and empty captions, while keeping mic listening
+                cancelPendingWorkOnly();
                 inputDraftRef.current = "";
                 outputDraftRef.current = "";
                 segmentsRef.current = [];
