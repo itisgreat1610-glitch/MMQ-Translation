@@ -36,6 +36,7 @@ import {
   type TranslationSession,
 } from "./utils/transcriptExport";
 import { normalizeRoomCode } from "./utils/roomProtocol";
+import { hasMicCheckQueryParam } from "./utils/micCheck";
 import { LiveInterpreterView } from "./components/LiveInterpreterView";
 import { LanguageField } from "./components/LanguageField";
 import {
@@ -56,6 +57,7 @@ const loadSessionsView = () => import("./components/SessionsView");
 const loadArchitectureAdvisorView = () =>
   import("./components/ArchitectureAdvisorView");
 const loadAdminPanelView = () => import("./components/AdminPanelView");
+const loadMicCheckView = () => import("./components/MicCheckView");
 
 const GroupRoomView = lazy(() =>
   loadGroupRoomView().then((mod) => ({ default: mod.GroupRoomView }))
@@ -76,8 +78,20 @@ const AdminPanelView = lazy(() =>
     default: mod.AdminPanelView,
   }))
 );
+const MicCheckView = lazy(() =>
+  loadMicCheckView().then((mod) => ({
+    default: mod.MicCheckView,
+  }))
+);
 
-type ActiveTab = "live" | "rooms" | "text" | "sessions" | "architecture" | "admin";
+type ActiveTab =
+  | "live"
+  | "rooms"
+  | "text"
+  | "sessions"
+  | "architecture"
+  | "admin"
+  | "miccheck";
 
 const STORAGE_KEY = "mmqtranslator_sessions_v1";
 const LEGACY_STORAGE_KEY = "mekongbridge_sessions_v1";
@@ -123,6 +137,9 @@ function prefetchTab(tab: ActiveTab): void {
       break;
     case "admin":
       void loadAdminPanelView();
+      break;
+    case "miccheck":
+      void loadMicCheckView();
       break;
     default:
       break;
@@ -180,10 +197,19 @@ function getInitialRoomCodeFromUrl(): string {
   }
 }
 
+function getInitialMicCheckFromUrl(): boolean {
+  try {
+    return hasMicCheckQueryParam(window.location.search);
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const initialRoomCode = useMemo(() => getInitialRoomCodeFromUrl(), []);
+  const initialMicCheck = useMemo(() => getInitialMicCheckFromUrl(), []);
   const [activeTab, setActiveTab] = useState<ActiveTab>(
-    initialRoomCode ? "rooms" : "live"
+    initialMicCheck ? "miccheck" : initialRoomCode ? "rooms" : "live"
   );
   const [direction, setDirection] = useState<TranslationDirection>(() =>
     selectPair("km-vi")
@@ -283,7 +309,8 @@ export default function App() {
       direction.target === "zh" ||
       activeTab === "rooms" ||
       activeTab === "text" ||
-      activeTab === "sessions"
+      activeTab === "sessions" ||
+      activeTab === "miccheck"
     ) {
       ensureChineseFontLoaded();
     }
@@ -339,6 +366,23 @@ export default function App() {
     setActiveTab("live");
   }, []);
 
+  const handleOpenMicCheck = useCallback(() => {
+    setActiveTab("miccheck");
+  }, []);
+
+  const handleCloseMicCheck = useCallback(() => {
+    setActiveTab("live");
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("miccheck")) {
+        url.searchParams.delete("miccheck");
+        window.history.replaceState({}, "", url.toString());
+      }
+    } catch {
+      // Ignore history errors in restricted contexts
+    }
+  }, []);
+
   const handleLoginSuccess = useCallback(
     (payload: {
       user: AuthUserProfile;
@@ -359,8 +403,8 @@ export default function App() {
       // Clear local session state even on transient network error
     }
     setAuthUser(null);
-    setActiveTab(initialRoomCode ? "rooms" : "live");
-  }, [initialRoomCode]);
+    setActiveTab(initialMicCheck ? "miccheck" : initialRoomCode ? "rooms" : "live");
+  }, [initialMicCheck, initialRoomCode]);
 
   const handleAdminSettingsChanged = useCallback(
     (next: { apiKeyConfigured: boolean; translationEnabled: boolean }) => {
@@ -641,6 +685,7 @@ export default function App() {
                     onSwap={handleSwap}
                     onSaveSession={handleSaveSession}
                     onOpenDirectText={handleOpenDirectText}
+                    onOpenMicCheck={handleOpenMicCheck}
                   />
                 )}
 
@@ -677,6 +722,13 @@ export default function App() {
                       <AdminPanelView
                         currentUser={authUser}
                         onSettingsChanged={handleAdminSettingsChanged}
+                      />
+                    )}
+
+                    {activeTab === "miccheck" && (
+                      <MicCheckView
+                        initialSourceLang={direction.source}
+                        onBack={handleCloseMicCheck}
                       />
                     )}
                   </Suspense>

@@ -11,6 +11,19 @@ export interface AudioInputOption {
   label: string;
 }
 
+export interface CaptureDiagnosticEvent {
+  stage:
+    | "before-getUserMedia"
+    | "getUserMedia-error"
+    | "after-getUserMedia"
+    | "after-resume"
+    | "resume-error";
+  contextState: AudioContextState | "not-provided" | "unavailable";
+  sampleRate: number | null;
+  errorName?: string;
+  errorMessage?: string;
+}
+
 export interface NoiseReducedCapture {
   context: AudioContext;
   stream: MediaStream;
@@ -47,11 +60,26 @@ export async function startNoiseReducedCapture(options: {
   onAudioFrame: (frame: NoiseGateResult) => void;
   context?: AudioContext;
   onFallbackToDefault?: () => void;
+  onDiagnostics?: (event: CaptureDiagnosticEvent) => void;
 }): Promise<NoiseReducedCapture> {
+  options.onDiagnostics?.({
+    stage: "before-getUserMedia",
+    contextState: options.context ? options.context.state : "not-provided",
+    sampleRate: options.context ? options.context.sampleRate : null,
+  });
+
   if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error(
+    const err = new Error(
       "Microphone capture is unavailable in this browser context. Use HTTPS or localhost."
     );
+    options.onDiagnostics?.({
+      stage: "getUserMedia-error",
+      contextState: options.context ? options.context.state : "not-provided",
+      sampleRate: options.context ? options.context.sampleRate : null,
+      errorName: err.name,
+      errorMessage: err.message,
+    });
+    throw err;
   }
 
   let currentLevel: NoiseReductionLevel = options.noiseReduction;
@@ -80,21 +108,67 @@ export async function startNoiseReducedCapture(options: {
       options.deviceId &&
       (errName === "OverconstrainedError" || errName === "NotFoundError")
     ) {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: baseConstraints,
-      });
-      options.onFallbackToDefault?.();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: baseConstraints,
+        });
+        options.onFallbackToDefault?.();
+      } catch (fallbackErr) {
+        options.onDiagnostics?.({
+          stage: "getUserMedia-error",
+          contextState: options.context ? options.context.state : "not-provided",
+          sampleRate: options.context ? options.context.sampleRate : null,
+          errorName:
+            fallbackErr instanceof Error
+              ? fallbackErr.name
+              : typeof fallbackErr === "object" &&
+                  fallbackErr !== null &&
+                  "name" in fallbackErr
+                ? String((fallbackErr as { name?: unknown }).name)
+                : "Error",
+          errorMessage:
+            fallbackErr instanceof Error
+              ? fallbackErr.message
+              : String(fallbackErr),
+        });
+        throw fallbackErr;
+      }
     } else {
+      options.onDiagnostics?.({
+        stage: "getUserMedia-error",
+        contextState: options.context ? options.context.state : "not-provided",
+        sampleRate: options.context ? options.context.sampleRate : null,
+        errorName: errName || (err instanceof Error ? err.name : "Error"),
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
       throw err;
     }
   }
 
   const context = options.context ?? new AudioContext();
+  options.onDiagnostics?.({
+    stage: "after-getUserMedia",
+    contextState: context.state,
+    sampleRate: context.sampleRate,
+  });
+
   try {
     if (context.state !== "running") {
       await context.resume();
     }
+    options.onDiagnostics?.({
+      stage: "after-resume",
+      contextState: context.state,
+      sampleRate: context.sampleRate,
+    });
   } catch (err) {
+    options.onDiagnostics?.({
+      stage: "resume-error",
+      contextState: context.state,
+      sampleRate: context.sampleRate,
+      errorName: err instanceof Error ? err.name : "Error",
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
     for (const track of stream.getTracks()) {
       track.stop();
     }

@@ -13,6 +13,7 @@ import {
   Loader2,
   SlidersHorizontal,
   ChevronDown,
+  Activity,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
@@ -79,6 +80,7 @@ interface LiveInterpreterViewProps {
   onSwap: () => void;
   onSaveSession: (session: TranslationSession) => void;
   onOpenDirectText: () => void;
+  onOpenMicCheck?: () => void;
 }
 
 type ConnectionState = "idle" | "connecting" | "live" | "reconnecting" | "error";
@@ -186,6 +188,7 @@ export function LiveInterpreterView({
   onSwap,
   onSaveSession,
   onOpenDirectText,
+  onOpenMicCheck,
 }: LiveInterpreterViewProps) {
   const [engineMode, setEngineMode] = useState<LiveEngineMode>("precision");
   const [noiseReduction, setNoiseReduction] =
@@ -1909,6 +1912,32 @@ export function LiveInterpreterView({
                   <p className="mt-1 text-xs text-[#635D54]">
                     Add names of people, clinics, or places to improve accuracy.
                   </p>
+                </div>
+
+                <div className="md:col-span-2 xl:col-span-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#181613]/[0.07] pt-3">
+                  <p className="text-xs text-[#635D54]">
+                    Microphone or speaker not working on this device?
+                  </p>
+                  <a
+                    href="?miccheck=1"
+                    data-testid="open-mic-check-link"
+                    onClick={(e) => {
+                      if (
+                        onOpenMicCheck &&
+                        !e.metaKey &&
+                        !e.ctrlKey &&
+                        !e.shiftKey &&
+                        !e.altKey
+                      ) {
+                        e.preventDefault();
+                        onOpenMicCheck();
+                      }
+                    }}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#0D5C4B]/25 bg-white px-4 py-2 text-sm font-semibold text-[#0D5C4B] transition-colors hover:bg-[#0D5C4B]/6 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B]"
+                  >
+                    <Activity className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>Open Mic Check</span>
+                  </a>
                 </div>
               </div>
             </m.div>

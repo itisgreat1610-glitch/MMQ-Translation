@@ -17,6 +17,17 @@ export interface NoiseGateResult {
   outputRms: number;
   gateOpen: boolean;
   noiseFloor: number;
+  threshold: number;
+}
+
+export function computeNoiseGateThreshold(
+  level: NoiseReductionLevel,
+  noiseFloor: number
+): number {
+  if (level === "off") return 0.012;
+  const floorMin = level === "strong" ? 0.018 : 0.011;
+  const multiplier = level === "strong" ? 2.6 : 1.9;
+  return Math.max(floorMin, noiseFloor * multiplier);
 }
 
 export function createNoiseGateState(): NoiseGateState {
@@ -66,20 +77,20 @@ export function applyNoiseGate(
 
   if (level === "off") {
     state.gain = 1;
+    const threshold = computeNoiseGateThreshold(level, state.noiseFloor);
     return {
       processed: samples,
       rawRms,
       outputRms: rawRms,
-      gateOpen: rawRms >= 0.012,
+      gateOpen: rawRms >= threshold,
       noiseFloor: state.noiseFloor,
+      threshold,
     };
   }
 
-  const floorMin = level === "strong" ? 0.018 : 0.011;
-  const multiplier = level === "strong" ? 2.6 : 1.9;
   const closedGain = level === "strong" ? 0.04 : 0.14; // ~-28 dB vs ~-17 dB
 
-  const threshold = Math.max(floorMin, state.noiseFloor * multiplier);
+  const threshold = computeNoiseGateThreshold(level, state.noiseFloor);
   const gateOpen = rawRms >= threshold;
 
   // Adapt noise floor smoothly when room is quiet (or faster when room drops quieter)
@@ -113,6 +124,7 @@ export function applyNoiseGate(
     outputRms: calculateRms(processed),
     gateOpen,
     noiseFloor: state.noiseFloor,
+    threshold,
   };
 }
 
