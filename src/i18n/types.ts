@@ -532,6 +532,32 @@ export interface UiMessages {
   "err.LIVE_SESSION_MAX_DURATION": string;
   "err.LIVE_UPSTREAM_ENDED": string;
   "err.UPSTREAM_ERROR": string;
+
+  // Speak mode switcher & Face-to-face Conversation (Phase 5)
+  "speak.mode.aria": string;
+  "speak.mode.lecture": string;
+  "speak.mode.conversation": string;
+  "conv.sectionAria": string;
+  "conv.sameSide": string;
+  "conv.sameSideAria": string;
+  "conv.langSelectAria": string;
+  "conv.tapToSpeak": string;
+  "conv.tapToSend": string;
+  "conv.listening": string;
+  "conv.translating": string;
+  "conv.speaking": string;
+  "conv.otherSpeaking": string;
+  "conv.cancel": string;
+  "conv.saveNote": string;
+  "conv.saved": string;
+  "conv.clear": string;
+  "conv.hearAgain": string;
+  "conv.playing": string;
+  "conv.youSaid": string;
+  "conv.readyPrompt": string;
+  "conv.noSpeech": string;
+  "conv.voiceFailed": string;
+  "conv.sessionTitle": string;
 }
 
 export type MessageKey = keyof UiMessages;

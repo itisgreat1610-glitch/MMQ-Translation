@@ -1,0 +1,244 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  INITIAL_CONVERSATION_STATE,
+  buildConversationSession,
+  buildRecentConversationContext,
+  canSendSide,
+  canStartSide,
+  getTurnLanguages,
+  isCancelAvailable,
+  isSideMicDisabled,
+  resolveSideLanguageSelection,
+  transitionConversation,
+  type ConversationTurn,
+} from "./conversationState";
+import { ScreenWakeLockController } from "./wakeLock";
+
+test("conversation state follows idle -> recording -> translating -> speaking -> idle", () => {
+  let state = INITIAL_CONVERSATION_STATE;
+  assert.equal(canStartSide(state, "a"), true);
+  assert.equal(canStartSide(state, "b"), true);
+  assert.equal(isSideMicDisabled(state, "a"), false);
+  assert.equal(isSideMicDisabled(state, "b"), false);
+  assert.equal(isCancelAvailable(state), false);
+
+  // Person A starts recording: B is disabled, A can send, Cancel is visible
+  state = transitionConversation(state, { type: "START_RECORDING", side: "a" });
+  assert.deepEqual(state, { phase: "recording", activeSide: "a" });
+  assert.equal(canSendSide(state, "a"), true);
+  assert.equal(canSendSide(state, "b"), false);
+  assert.equal(isSideMicDisabled(state, "a"), false);
+  assert.equal(isSideMicDisabled(state, "b"), true);
+  assert.equal(isCancelAvailable(state), true);
+
+  // Trying to start B while A is recording is ignored
+  const ignored = transitionConversation(state, {
+    type: "START_RECORDING",
+    side: "b",
+  });
+  assert.deepEqual(ignored, state);
+
+  // Translating: both mic buttons disabled, Cancel stays visible
+  state = transitionConversation(state, { type: "START_TRANSLATING" });
+  assert.deepEqual(state, { phase: "translating", activeSide: "a" });
+  assert.equal(isSideMicDisabled(state, "a"), true);
+  assert.equal(isSideMicDisabled(state, "b"), true);
+  assert.equal(isCancelAvailable(state), true);
+
+  // Speaking: both mic buttons stay disabled (mic ignored while speaking)
+  state = transitionConversation(state, { type: "START_SPEAKING" });
+  assert.deepEqual(state, { phase: "speaking", activeSide: "a" });
+  assert.equal(isSideMicDisabled(state, "a"), true);
+  assert.equal(isSideMicDisabled(state, "b"), true);
+  assert.equal(isCancelAvailable(state), true);
+
+  // Finish turn returns cleanly to idle
+  state = transitionConversation(state, { type: "FINISH_TURN" });
+  assert.deepEqual(state, INITIAL_CONVERSATION_STATE);
+  assert.equal(isSideMicDisabled(state, "a"), false);
+  assert.equal(isSideMicDisabled(state, "b"), false);
+  assert.equal(isCancelAvailable(state), false);
+});
+
+test("CANCEL resets conversation state to idle from any active phase", () => {
+  const recording = transitionConversation(INITIAL_CONVERSATION_STATE, {
+    type: "START_RECORDING",
+    side: "b",
+  });
+  const translating = transitionConversation(recording, {
+    type: "START_TRANSLATING",
+  });
+  const speaking = transitionConversation(translating, {
+    type: "START_SPEAKING",
+  });
+
+  assert.deepEqual(
+    transitionConversation(recording, { type: "CANCEL" }),
+    INITIAL_CONVERSATION_STATE
+  );
+  assert.deepEqual(
+    transitionConversation(translating, { type: "CANCEL" }),
+    INITIAL_CONVERSATION_STATE
+  );
+  assert.deepEqual(
+    transitionConversation(speaking, { type: "CANCEL" }),
+    INITIAL_CONVERSATION_STATE
+  );
+});
+
+test("resolveSideLanguageSelection allows any two different languages and swaps on collision", () => {
+  assert.deepEqual(resolveSideLanguageSelection("km", "vi", "b", "zh"), {
+    langA: "km",
+    langB: "zh",
+  });
+  assert.deepEqual(resolveSideLanguageSelection("km", "zh", "a", "zh"), {
+    langA: "zh",
+    langB: "km",
+  });
+  assert.deepEqual(resolveSideLanguageSelection("vi", "en", "b", "vi"), {
+    langA: "en",
+    langB: "vi",
+  });
+  assert.deepEqual(getTurnLanguages("km", "zh", "a"), {
+    sourceLang: "km",
+    targetLang: "zh",
+  });
+  assert.deepEqual(getTurnLanguages("km", "zh", "b"), {
+    sourceLang: "zh",
+    targetLang: "km",
+  });
+});
+
+test("buildRecentConversationContext and buildConversationSession preserve both directions", () => {
+  const turns: ConversationTurn[] = [
+    {
+      id: "t1",
+      speakerSide: "a",
+      sourceLang: "km",
+      targetLang: "zh",
+      sourceText: "សួស្តី",
+      translatedText: "你好",
+      offsetSeconds: 2,
+    },
+    {
+      id: "t2",
+      speakerSide: "b",
+      sourceLang: "zh",
+      targetLang: "km",
+      sourceText: "你好，请坐。",
+      translatedText: "សួស្តី សូមអង្គុយ។",
+      offsetSeconds: 8,
+    },
+    {
+      id: "t3",
+      speakerSide: "a",
+      sourceLang: "km",
+      targetLang: "zh",
+      sourceText: "អរគុណច្រើន",
+      translatedText: "非常感谢",
+      offsetSeconds: 15,
+    },
+    {
+      id: "t4",
+      speakerSide: "b",
+      sourceLang: "zh",
+      targetLang: "km",
+      sourceText: "不客气",
+      translatedText: "មិនអីទេ",
+      offsetSeconds: 21,
+    },
+  ];
+
+  const recent = buildRecentConversationContext(turns, 3);
+  assert.equal(recent.length, 3);
+  assert.equal(recent[0].sourceText, "你好，请坐。");
+  assert.equal(recent[1].sourceText, "អរគុណច្រើន");
+  assert.equal(recent[2].sourceText, "不客气");
+
+  const dir = { pairId: "km-zh" as const, source: "km" as const, target: "zh" as const };
+  const session = buildConversationSession(
+    turns,
+    dir,
+    "Khmer ↔ Chinese",
+    25,
+    new Date("2026-05-01T10:00:00Z")
+  );
+  assert.equal(session.segments.length, 4);
+  assert.equal(session.segments[0].sourceLang, "km");
+  assert.equal(session.segments[0].targetLang, "zh");
+  assert.equal(session.segments[1].sourceLang, "zh");
+  assert.equal(session.segments[1].targetLang, "km");
+  assert.equal(session.durationSeconds, 40);
+});
+
+test("ScreenWakeLockController acquires, re-acquires on visibilitychange, and releases cleanly", async () => {
+  let requests = 0;
+  let releases = 0;
+  let visibilityListeners: (() => void)[] = [];
+  let releaseListeners: (() => void)[] = [];
+  let visibilityState = "visible";
+
+  const fakeDoc = {
+    get visibilityState() {
+      return visibilityState;
+    },
+    addEventListener(_ev: "visibilitychange", fn: () => void) {
+      visibilityListeners.push(fn);
+    },
+    removeEventListener(_ev: "visibilitychange", fn: () => void) {
+      visibilityListeners = visibilityListeners.filter((l) => l !== fn);
+    },
+  };
+
+  const fakeNav = {
+    wakeLock: {
+      async request(type: "screen") {
+        assert.equal(type, "screen");
+        requests += 1;
+        const sentinel = {
+          released: false,
+          async release() {
+            this.released = true;
+            releases += 1;
+          },
+          addEventListener(_ev: "release", fn: () => void) {
+            releaseListeners.push(fn);
+          },
+          removeEventListener(_ev: "release", fn: () => void) {
+            releaseListeners = releaseListeners.filter((l) => l !== fn);
+          },
+        };
+        return sentinel;
+      },
+    },
+  };
+
+  const ctrl = new ScreenWakeLockController({ nav: fakeNav, doc: fakeDoc });
+  assert.equal(ctrl.isSupported(), true);
+  assert.equal(await ctrl.start(), true);
+  assert.equal(requests, 1);
+  assert.equal(ctrl.isHeld(), true);
+
+  // Browser releases wake lock when backgrounded, then tab becomes visible again
+  for (const fn of [...releaseListeners]) fn();
+  assert.equal(ctrl.isHeld(), false);
+  visibilityState = "visible";
+  for (const fn of [...visibilityListeners]) fn();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requests, 2);
+  assert.equal(ctrl.isHeld(), true);
+
+  await ctrl.stop();
+  assert.equal(releases, 1);
+  assert.equal(ctrl.isHeld(), false);
+  assert.equal(visibilityListeners.length, 0);
+});
+
+test("ScreenWakeLockController silently no-ops when navigator.wakeLock is unavailable", async () => {
+  const ctrl = new ScreenWakeLockController({ nav: {}, doc: {} });
+  assert.equal(ctrl.isSupported(), false);
+  assert.equal(await ctrl.start(), false);
+  assert.equal(ctrl.isHeld(), false);
+  await ctrl.stop();
+});

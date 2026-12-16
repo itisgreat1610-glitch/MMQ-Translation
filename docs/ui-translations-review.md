@@ -459,3 +459,27 @@ Generated from `src/i18n/{en,km,vi,zh}.ts` for native speaker review. Short, eve
 | `err.LIVE_SESSION_MAX_DURATION` | Session reached the 65-minute limit. Tap Start Speaking for a new session. | វគ្គសន្ទនាដល់កំណត់ ៦៥ នាទីហើយ។ ចុច ចាប់ផ្តើមនិយាយ ដើម្បីចាប់ផ្តើមថ្មី។ | Phiên dịch đã đạt giới hạn 65 phút. Bấm Bắt đầu nói để mở phiên mới. | 本次对话已达 65 分钟上限，请点开始说话重新开始。 |
 | `err.LIVE_UPSTREAM_ENDED` | Live connection ended. Tap Start Speaking to begin again. | ការតភ្ជាប់ផ្ទាល់បានបញ្ចប់។ ចុច ចាប់ផ្តើមនិយាយ ម្តងទៀត។ | Kết nối trực tiếp đã dừng. Bấm Bắt đầu nói để bắt đầu lại. | 实时连接已结束，请点开始说话重新开始。 |
 | `err.UPSTREAM_ERROR` | Translation service had a problem. Please try again. | សេវាបកប្រែមានបញ្ហា។ សូមសាកម្តងទៀត។ | Dịch vụ dịch gặp sự cố. Vui lòng thử lại. | 翻译服务出现问题，请重试。 |
+| `speak.mode.aria` | Speak mode | របៀបនិយាយ | Chế độ nói | 说话模式 |
+| `speak.mode.lecture` | Lecture | ការបង្រៀន | Bài giảng | 讲座 |
+| `speak.mode.conversation` | Conversation | សន្ទនាទល់មុខ | Trò chuyện | 面对面交谈 |
+| `conv.sectionAria` | Face-to-face conversation | ការសន្ទនាទល់មុខគ្នា | Trò chuyện trực tiếp hai người | 面对面双人交谈 |
+| `conv.sameSide` | Same side | ទិសដូចគ្នា | Cùng chiều | 同向显示 |
+| `conv.sameSideAria` | Show both halves right-side up for side-by-side use | បង្ហាញផ្នែកទាំងពីរត្រង់ឡើងលើ ពេលអង្គុយជិតគ្នា | Tắt xoay ngược màn hình khi hai người ngồi cùng phía | 关闭上下翻转，适合同侧并排查看 |
+| `conv.langSelectAria` | Choose language for this side | ជ្រើសភាសាសម្រាប់ផ្នែកនេះ | Chọn ngôn ngữ cho phía này | 选择这一侧的语言 |
+| `conv.tapToSpeak` | Tap to Speak | ចុចដើម្បីនិយាយ | Bấm để nói | 点按说话 |
+| `conv.tapToSend` | Tap to Send | ចុចដើម្បីផ្ញើ | Bấm để gửi | 点按发送 |
+| `conv.listening` | Listening… | កំពុងស្តាប់… | Đang nghe… | 正在收听… |
+| `conv.translating` | Translating… | កំពុងបកប្រែ… | Đang dịch… | 正在翻译… |
+| `conv.speaking` | Speaking… | កំពុងអានឮ… | Đang đọc… | 正在朗读… |
+| `conv.otherSpeaking` | Other person is speaking… | អ្នកម្ខាងទៀតកំពុងនិយាយ… | Người kia đang nói… | 对方正在说话… |
+| `conv.cancel` | Cancel | បោះបង់ | Hủy | 取消 |
+| `conv.saveNote` | Save Note | រក្សាទុក | Lưu ghi chú | 保存笔记 |
+| `conv.saved` | Saved to Notes | បានរក្សាទុកហើយ | Đã lưu vào Ghi chú | 已保存到笔记 |
+| `conv.clear` | Clear | សម្អាត | Xóa | 清空 |
+| `conv.hearAgain` | Hear Again | ស្តាប់ម្តងទៀត | Nghe lại | 再听一遍 |
+| `conv.playing` | Playing… | កំពុងអាន… | Đang phát… | 正在播放… |
+| `conv.youSaid` | You said | អ្នកបាននិយាយ | Bạn đã nói | 您刚才说 |
+| `conv.readyPrompt` | Tap the mic button to speak in {lang}. | ចុចប៊ូតុងមីក្រូ ដើម្បីនិយាយជាភាសា{lang}។ | Bấm nút mic để nói bằng {lang}. | 点按麦克风按钮，用{lang}说话。 |
+| `conv.noSpeech` | No clear speech was heard. Tap to try again. | មិនបានឮសំឡេងច្បាស់ទេ។ ចុចសាកម្តងទៀត។ | Không nghe rõ giọng nói. Bấm để thử lại. | 未听清语音，请点按重试。 |
+| `conv.voiceFailed` | Could not play voice. Tap Hear Again to retry. | មិនអាចចាក់សំឡេងបានទេ។ ចុច ស្តាប់ម្តងទៀត។ | Không phát được giọng nói. Bấm Nghe lại để thử. | 无法播放语音，请点再听一遍重试。 |
+| `conv.sessionTitle` | Conversation: {langA} ↔ {langB} | សន្ទនា៖ {langA} ↔ {langB} | Trò chuyện: {langA} ↔ {langB} | 面对面交谈：{langA} ↔ {langB} |

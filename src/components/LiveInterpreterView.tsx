@@ -16,6 +16,8 @@ import {
   Activity,
   Headphones,
   Subtitles,
+  Presentation,
+  MessagesSquare,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
@@ -58,6 +60,7 @@ import {
   mapWaveformLevel,
 } from "../utils/waveformPalette";
 import { LanguagePairBar } from "./LanguagePairBar";
+import { FaceToFaceConversationView } from "./FaceToFaceConversationView";
 import { CaptionList } from "./CaptionList";
 import {
   GhostGreeting,
@@ -82,6 +85,7 @@ interface LiveInterpreterViewProps {
 
 type ConnectionState = "idle" | "connecting" | "live" | "reconnecting" | "error";
 type LiveEngineMode = "precision" | "stream";
+type SpeakMode = "lecture" | "conversation";
 export type VoiceOutputMode = "speaker" | "earphones" | "captions";
 
 const MAX_SESSION_SECONDS = 3600; // 1 hour per session
@@ -194,6 +198,7 @@ export function LiveInterpreterView({
 }: LiveInterpreterViewProps) {
   const { uiLang, localeTag, t, tLang, tServerError, tCaptureHealth, tMicError } =
     useI18n();
+  const [speakMode, setSpeakMode] = useState<SpeakMode>("lecture");
   const [engineMode, setEngineMode] = useState<LiveEngineMode>("precision");
   const [noiseReduction, setNoiseReduction] =
     useState<NoiseReductionLevel>("balanced");
@@ -1027,6 +1032,14 @@ export function LiveInterpreterView({
 
   useEffect(() => {
     isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortSession(false, true);
+    };
+  }, [abortSession]);
+
+  useEffect(() => {
+    if (speakMode !== "lecture") return;
     const canvas = canvasRef.current;
     refreshWaveformPalette();
     if (canvas) {
@@ -1048,12 +1061,10 @@ export function LiveInterpreterView({
     }
 
     return () => {
-      isMountedRef.current = false;
       observer?.disconnect();
-      abortSession(false, true);
     };
   }, [
-    abortSession,
+    speakMode,
     drawIdleWaveform,
     drawWaveformBars,
     refreshWaveformPalette,
@@ -1528,15 +1539,69 @@ export function LiveInterpreterView({
     });
   })();
 
+  const handleSwitchSpeakMode = (nextMode: SpeakMode) => {
+    if (nextMode === speakMode) return;
+    if (nextMode === "conversation") {
+      abortSession(true);
+    }
+    setSpeakMode(nextMode);
+  };
+
   return (
     <div className="space-y-6">
-      <LanguagePairBar
-        direction={direction}
-        onSelectSource={onSelectSource}
-        onSelectTarget={onSelectTarget}
-        onSwap={onSwap}
-        disabled={isRunning && !isDemoActive}
-      />
+      {/* Speak Mode Choice: Lecture (default) vs Face-to-Face Conversation */}
+      <div
+        role="group"
+        aria-label={t("speak.mode.aria")}
+        data-testid="speak-mode-toggle"
+        className="mx-auto grid w-full max-w-md grid-cols-2 gap-1 rounded-2xl border border-[#181613]/[0.09] bg-[#FAF8F4] p-1"
+      >
+        <button
+          type="button"
+          aria-pressed={speakMode === "lecture"}
+          data-testid="speak-mode-lecture"
+          onClick={() => handleSwitchSpeakMode("lecture")}
+          className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold leading-[1.35] transition-colors ${
+            speakMode === "lecture"
+              ? "bg-[#0D5C4B] text-white shadow-xs"
+              : "text-[#524E46] hover:text-[#181613]"
+          }`}
+        >
+          <Presentation className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="break-words">{t("speak.mode.lecture")}</span>
+        </button>
+        <button
+          type="button"
+          aria-pressed={speakMode === "conversation"}
+          data-testid="speak-mode-conversation"
+          onClick={() => handleSwitchSpeakMode("conversation")}
+          className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold leading-[1.35] transition-colors ${
+            speakMode === "conversation"
+              ? "bg-[#0D5C4B] text-white shadow-xs"
+              : "text-[#524E46] hover:text-[#181613]"
+          }`}
+        >
+          <MessagesSquare className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="break-words">{t("speak.mode.conversation")}</span>
+        </button>
+      </div>
+
+      {speakMode === "conversation" ? (
+        <FaceToFaceConversationView
+          direction={direction}
+          onSelectSource={onSelectSource}
+          onSelectTarget={onSelectTarget}
+          onSaveSession={onSaveSession}
+        />
+      ) : (
+        <>
+          <LanguagePairBar
+            direction={direction}
+            onSelectSource={onSelectSource}
+            onSelectTarget={onSelectTarget}
+            onSwap={onSwap}
+            disabled={isRunning && !isDemoActive}
+          />
 
       {/* Hero Voice Stage */}
       <section
@@ -2241,6 +2306,8 @@ export function LiveInterpreterView({
           onOpenDirectText={onOpenDirectText}
         />
       </section>
+        </>
+      )}
     </div>
   );
 }
