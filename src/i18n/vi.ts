@@ -492,4 +492,11 @@ export const VI_MESSAGES: UiMessages = {
   "conv.noSpeech": "Không nghe rõ giọng nói. Bấm để thử lại.",
   "conv.voiceFailed": "Không phát được giọng nói. Bấm Nghe lại để thử.",
   "conv.sessionTitle": "Trò chuyện: {langA} ↔ {langB}",
+  "conv.handsFree": "Rảnh tay",
+  "conv.handsFreeStop": "Dừng rảnh tay",
+  "conv.handsFreeAria": "Tự động nghe cả hai ngôn ngữ bằng một micrô",
+  "conv.handsFreeListening": "Đang nghe cả hai tiếng…",
+  "conv.handsFreeSendNow": "Gửi ngay",
+  "conv.unsurePrompt": "Chưa rõ ai vừa nói. Bấm bên bạn để dịch.",
+  "conv.iSpoke": "Tôi vừa nói",
 };

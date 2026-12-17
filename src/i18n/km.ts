@@ -492,4 +492,11 @@ export const KM_MESSAGES: UiMessages = {
   "conv.noSpeech": "មិនបានឮសំឡេងច្បាស់ទេ។ ចុចសាកម្តងទៀត។",
   "conv.voiceFailed": "មិនអាចចាក់សំឡេងបានទេ។ ចុច ស្តាប់ម្តងទៀត។",
   "conv.sessionTitle": "សន្ទនា៖ {langA} ↔ {langB}",
+  "conv.handsFree": "ស្តាប់ស្វ័យប្រវត្តិ",
+  "conv.handsFreeStop": "ឈប់ស្តាប់",
+  "conv.handsFreeAria": "ប្រើមីក្រូតែមួយស្តាប់ភាសាទាំងពីរដោយស្វ័យប្រវត្តិ",
+  "conv.handsFreeListening": "កំពុងស្តាប់ទាំងពីរភាសា…",
+  "conv.handsFreeSendNow": "ផ្ញើឥឡូវនេះ",
+  "conv.unsurePrompt": "មិនច្បាស់ថាអ្នកណានិយាយ។ សូមចុចខាងអ្នកដើម្បីបកប្រែ។",
+  "conv.iSpoke": "ខ្ញុំបាននិយាយ",
 };

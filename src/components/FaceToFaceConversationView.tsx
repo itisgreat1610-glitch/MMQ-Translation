@@ -4,9 +4,11 @@ import {
   ChevronDown,
   Loader2,
   Mic,
+  Radio,
   RotateCw,
   Save,
   Send,
+  Square,
   Trash2,
   Volume2,
   X,
@@ -35,6 +37,7 @@ import {
   getTurnLanguages,
   isCancelAvailable,
   isSideMicDisabled,
+  resolveSideForDetectedLang,
   resolveSideLanguageSelection,
   transitionConversation,
   type ConversationSide,
@@ -132,13 +135,27 @@ function ConversationHalf({
     translateMessage(sideLang, key, vars);
   const sideLangName = translateLanguageName(sideLang, sideLang);
 
+  const isHandsFreeListening =
+    convState.handsFree && convState.phase === "recording";
+  const isUnsure = convState.phase === "unsure";
   const isActiveSide = convState.activeSide === side;
-  const isRecordingThis = convState.phase === "recording" && isActiveSide;
-  const isTranslatingThis = convState.phase === "translating" && isActiveSide;
-  const isSpeakingThis = convState.phase === "speaking" && isActiveSide;
-  const isOtherActive = convState.phase !== "idle" && !isActiveSide;
+  const isRecordingThis =
+    !convState.handsFree && convState.phase === "recording" && isActiveSide;
+  const isTranslating =
+    convState.phase === "translating" &&
+    (isActiveSide || convState.activeSide === null);
+  const isSpeaking =
+    convState.phase === "speaking" &&
+    (isActiveSide || convState.activeSide === null);
+  const isOtherActive =
+    !convState.handsFree &&
+    convState.phase !== "idle" &&
+    convState.phase !== "unsure" &&
+    !isActiveSide;
   const micDisabled = isSideMicDisabled(convState, side);
-  const showCancel = isCancelAvailable(convState) && isActiveSide;
+  const showCancel =
+    isCancelAvailable(convState) &&
+    (isUnsure || (!convState.handsFree && isActiveSide));
   const noticeText = resolveSideNoticeText(sideLang, notice);
 
   useEffect(() => {
@@ -149,19 +166,25 @@ function ConversationHalf({
   }, [turns.length]);
 
   const statusPill = (() => {
+    if (isHandsFreeListening) {
+      return {
+        text: tSide("conv.handsFreeListening"),
+        tone: "active" as const,
+      };
+    }
     if (isRecordingThis) {
       return {
         text: tSide("conv.listening"),
         tone: "active" as const,
       };
     }
-    if (isTranslatingThis) {
+    if (isTranslating) {
       return {
         text: tSide("conv.translating"),
         tone: "working" as const,
       };
     }
-    if (isSpeakingThis) {
+    if (isSpeaking) {
       return {
         text: tSide("conv.speaking"),
         tone: "working" as const,
@@ -181,13 +204,15 @@ function ConversationHalf({
     return null;
   })();
 
-  const micLabel = isRecordingThis
-    ? tSide("conv.tapToSend")
-    : isTranslatingThis
-      ? tSide("conv.translating")
-      : isSpeakingThis
-        ? tSide("conv.speaking")
-        : tSide("conv.tapToSpeak");
+  const micLabel = isUnsure
+    ? tSide("conv.iSpoke")
+    : isRecordingThis
+      ? tSide("conv.tapToSend")
+      : isTranslating
+        ? tSide("conv.translating")
+        : isSpeaking
+          ? tSide("conv.speaking")
+          : tSide("conv.tapToSpeak");
 
   return (
     <section
@@ -198,9 +223,10 @@ function ConversationHalf({
       className="surface-card flex flex-col justify-between gap-3.5 rounded-[26px] border-2 p-4 sm:p-5 transition-transform duration-200"
       style={{
         transform: rotated ? "rotate(180deg)" : undefined,
-        borderColor: isRecordingThis
-          ? theme.ink
-          : `color-mix(in oklch, ${theme.field} 28%, transparent)`,
+        borderColor:
+          isRecordingThis || isHandsFreeListening || isUnsure
+            ? theme.ink
+            : `color-mix(in oklch, ${theme.field} 28%, transparent)`,
         backgroundColor: "#FFFFFF",
       }}
     >
@@ -286,7 +312,9 @@ function ConversationHalf({
                     lang={turn.targetLang}
                     data-testid={`conv-translated-text-${side}`}
                     className={`break-words font-semibold text-[#181613] leading-[1.45] ${
-                      isLatest ? "text-2xl sm:text-[28px]" : "text-lg sm:text-xl text-[#181613]/80"
+                      isLatest
+                        ? "text-2xl sm:text-[28px]"
+                        : "text-lg sm:text-xl text-[#181613]/80"
                     }`}
                   >
                     {turn.translatedText}
@@ -347,8 +375,23 @@ function ConversationHalf({
         )}
       </div>
 
+      {/* Unsure language prompt: asks the speaker to tap their side (in THIS person's language) */}
+      {isUnsure && (
+        <div
+          role="alert"
+          data-testid={`conv-unsure-${side}`}
+          className="flex items-start gap-2 rounded-xl border-2 border-amber-400 bg-amber-50 px-3.5 py-2.5 text-xs sm:text-sm font-semibold leading-[1.45] text-amber-950"
+        >
+          <AlertCircle
+            className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+            aria-hidden="true"
+          />
+          <span className="break-words">{tSide("conv.unsurePrompt")}</span>
+        </div>
+      )}
+
       {/* Inline localized notice/error on this half */}
-      {noticeText && (
+      {noticeText && !isUnsure && (
         <div
           role="alert"
           data-testid={`conv-notice-${side}`}
@@ -362,7 +405,7 @@ function ConversationHalf({
         </div>
       )}
 
-      {/* Primary Mic Button + Cancel (in THIS person's language) */}
+      {/* Primary Mic / Fallback Button + Cancel (in THIS person's language) */}
       <div className="flex flex-wrap items-center justify-center gap-2.5">
         <m.button
           type="button"
@@ -385,7 +428,7 @@ function ConversationHalf({
         >
           {isRecordingThis ? (
             <Send className="h-5 w-5 shrink-0" aria-hidden="true" />
-          ) : isTranslatingThis || isSpeakingThis ? (
+          ) : isTranslating || isSpeaking ? (
             <Loader2 className="h-5 w-5 shrink-0 animate-spin" aria-hidden="true" />
           ) : (
             <Mic className="h-5 w-5 shrink-0" aria-hidden="true" />
@@ -434,8 +477,12 @@ export function FaceToFaceConversationView({
   const langBRef = useRef<LangCode>(direction.target);
   const turnTokenRef = useRef(0);
   const sessionStartMsRef = useRef<number | null>(null);
-  const finishTurnRef = useRef<
+  const pendingUnsureAudioRef = useRef<Float32Array | null>(null);
+  const finishManualTurnRef = useRef<
     (side: ConversationSide, manual: boolean, token: number) => void
+  >(() => {});
+  const finishHandsFreeTurnRef = useRef<
+    (manual: boolean, token: number) => void
   >(() => {});
 
   const voiceSession = useVoiceTurnSession({
@@ -447,6 +494,7 @@ export function FaceToFaceConversationView({
     return () => {
       isMountedRef.current = false;
       turnTokenRef.current += 1;
+      pendingUnsureAudioRef.current = null;
     };
   }, []);
 
@@ -466,93 +514,39 @@ export function FaceToFaceConversationView({
     }
   }, []);
 
-  const setSideNotice = useCallback((side: ConversationSide, notice: SideNotice) => {
-    if (!isMountedRef.current) return;
-    if (side === "a") {
-      setNoticeA(notice);
-    } else {
-      setNoticeB(notice);
-    }
-  }, []);
+  const setSideNotice = useCallback(
+    (side: ConversationSide, notice: SideNotice) => {
+      if (!isMountedRef.current) return;
+      if (side === "a") {
+        setNoticeA(notice);
+      } else {
+        setNoticeB(notice);
+      }
+    },
+    []
+  );
 
   const handleCancel = useCallback(() => {
     turnTokenRef.current += 1;
+    pendingUnsureAudioRef.current = null;
     voiceSession.abortAll();
-    updateConvState(transitionConversation(convStateRef.current, { type: "CANCEL" }));
+    updateConvState(
+      transitionConversation(convStateRef.current, { type: "CANCEL" })
+    );
   }, [updateConvState, voiceSession.abortAll]);
 
-  const finishRecordingAndTranslate = useCallback(
-    async (side: ConversationSide, manual: boolean, token: number) => {
-      if (
-        token !== turnTokenRef.current ||
-        convStateRef.current.phase !== "recording" ||
-        convStateRef.current.activeSide !== side
-      ) {
-        return;
-      }
-
-      const merged = voiceSession.takeBufferedAudio({
-        manual,
-        minSamples: manual ? MIN_STOP_DRAIN_SAMPLES : MIN_SEND_SAMPLES,
-        resetBelowMin: true,
-      });
-
-      // Immediately close microphone before translating & speaking so the mic is ignored during playback
-      voiceSession.stopCapture();
-
-      if (!merged) {
-        setSideNotice(side, { kind: "no_speech" });
-        updateConvState(
-          transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
-        );
-        return;
-      }
-
-      updateConvState(
-        transitionConversation(convStateRef.current, { type: "START_TRANSLATING" })
-      );
-
-      const { sourceLang, targetLang } = getTurnLanguages(
-        langARef.current,
-        langBRef.current,
-        side
-      );
-      const listenerSide: ConversationSide = side === "a" ? "b" : "a";
-
-      const result = await voiceSession.translateAudioTurn({
-        audio: merged,
-        sourceLang,
-        targetLang,
-        recentContext: buildRecentConversationContext(turnsRef.current, 3),
-        voiceName: "Kore",
-      });
-
-      if (!isMountedRef.current || token !== turnTokenRef.current) {
-        return;
-      }
-
-      if (result.status === "aborted") {
-        updateConvState(INITIAL_CONVERSATION_STATE);
-        return;
-      }
-
-      if (result.status === "error") {
-        setSideNotice(side, {
-          kind: "server_error",
-          httpStatus: result.httpStatus,
-          code: result.code,
-          error: result.error,
-        });
-        updateConvState(INITIAL_CONVERSATION_STATE);
-        return;
-      }
-
-      if (!result.hasSpeech || !result.translatedText.trim()) {
-        setSideNotice(side, { kind: "no_speech" });
-        updateConvState(INITIAL_CONVERSATION_STATE);
-        return;
-      }
-
+  const appendAndSpeakTurn = useCallback(
+    async (
+      params: {
+        speakerSide: ConversationSide;
+        sourceLang: LangCode;
+        targetLang: LangCode;
+        sourceText: string;
+        translatedText: string;
+        phoneticGuide?: string;
+      },
+      token: number
+    ) => {
       const nowMs = Date.now();
       if (sessionStartMsRef.current === null) {
         sessionStartMsRef.current = nowMs;
@@ -564,12 +558,12 @@ export function FaceToFaceConversationView({
 
       const newTurn: ConversationTurn = {
         id: `conv-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
-        speakerSide: side,
-        sourceLang,
-        targetLang,
-        sourceText: result.sourceTranscript.trim() || "…",
-        translatedText: result.translatedText.trim(),
-        phoneticGuide: result.phoneticGuide?.trim() || undefined,
+        speakerSide: params.speakerSide,
+        sourceLang: params.sourceLang,
+        targetLang: params.targetLang,
+        sourceText: params.sourceText.trim() || "…",
+        translatedText: params.translatedText.trim(),
+        phoneticGuide: params.phoneticGuide?.trim() || undefined,
         offsetSeconds,
       };
 
@@ -580,9 +574,15 @@ export function FaceToFaceConversationView({
       setNoticeB(null);
       setSavedNotice(false);
 
-      // Speak the translation aloud (microphone is already stopped)
+      const listenerSide: ConversationSide =
+        params.speakerSide === "a" ? "b" : "a";
+
+      // Speak the translation aloud (microphone is either stopped or ignored via shouldIgnoreFrame)
       updateConvState(
-        transitionConversation(convStateRef.current, { type: "START_SPEAKING" })
+        transitionConversation(convStateRef.current, {
+          type: "START_SPEAKING",
+          side: params.speakerSide,
+        })
       );
 
       const ttsResult = await voiceSession.synthesizeVoice({
@@ -613,6 +613,7 @@ export function FaceToFaceConversationView({
       }
 
       if (isMountedRef.current && token === turnTokenRef.current) {
+        voiceSession.clearCurrentTurn();
         updateConvState(
           transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
         );
@@ -621,39 +622,273 @@ export function FaceToFaceConversationView({
     [
       setSideNotice,
       updateConvState,
+      voiceSession.clearCurrentTurn,
       voiceSession.playAudioClip,
-      voiceSession.stopCapture,
       voiceSession.synthesizeVoice,
-      voiceSession.takeBufferedAudio,
+    ]
+  );
+
+  const translateExplicitSideAudio = useCallback(
+    async (audio: Float32Array, side: ConversationSide, token: number) => {
+      updateConvState(
+        transitionConversation(convStateRef.current, {
+          type: "START_TRANSLATING",
+          side,
+        })
+      );
+
+      const { sourceLang, targetLang } = getTurnLanguages(
+        langARef.current,
+        langBRef.current,
+        side
+      );
+
+      const result = await voiceSession.translateAudioTurn({
+        audio,
+        sourceLang,
+        targetLang,
+        recentContext: buildRecentConversationContext(turnsRef.current, 3),
+        voiceName: "Kore",
+      });
+
+      if (!isMountedRef.current || token !== turnTokenRef.current) {
+        return;
+      }
+
+      if (result.status === "aborted") {
+        updateConvState(
+          transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
+        );
+        return;
+      }
+
+      if (result.status === "error") {
+        setSideNotice(side, {
+          kind: "server_error",
+          httpStatus: result.httpStatus,
+          code: result.code,
+          error: result.error,
+        });
+        voiceSession.clearCurrentTurn();
+        updateConvState(
+          transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
+        );
+        return;
+      }
+
+      if (!result.hasSpeech || !result.translatedText.trim()) {
+        setSideNotice(side, { kind: "no_speech" });
+        voiceSession.clearCurrentTurn();
+        updateConvState(
+          transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
+        );
+        return;
+      }
+
+      await appendAndSpeakTurn(
+        {
+          speakerSide: side,
+          sourceLang,
+          targetLang,
+          sourceText: result.sourceTranscript,
+          translatedText: result.translatedText,
+          phoneticGuide: result.phoneticGuide,
+        },
+        token
+      );
+    },
+    [
+      appendAndSpeakTurn,
+      setSideNotice,
+      updateConvState,
+      voiceSession.clearCurrentTurn,
       voiceSession.translateAudioTurn,
     ]
   );
 
-  finishTurnRef.current = (side, manual, token) => {
-    void finishRecordingAndTranslate(side, manual, token);
+  const finishManualRecordingAndTranslate = useCallback(
+    async (side: ConversationSide, manual: boolean, token: number) => {
+      if (
+        token !== turnTokenRef.current ||
+        convStateRef.current.phase !== "recording" ||
+        convStateRef.current.handsFree ||
+        convStateRef.current.activeSide !== side
+      ) {
+        return;
+      }
+
+      const merged = voiceSession.takeBufferedAudio({
+        manual,
+        minSamples: manual ? MIN_STOP_DRAIN_SAMPLES : MIN_SEND_SAMPLES,
+        resetBelowMin: true,
+      });
+
+      // Immediately close microphone before translating & speaking so the mic is ignored during playback
+      voiceSession.stopCapture();
+
+      if (!merged) {
+        setSideNotice(side, { kind: "no_speech" });
+        updateConvState(
+          transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
+        );
+        return;
+      }
+
+      await translateExplicitSideAudio(merged, side, token);
+    },
+    [
+      setSideNotice,
+      translateExplicitSideAudio,
+      updateConvState,
+      voiceSession.stopCapture,
+      voiceSession.takeBufferedAudio,
+    ]
+  );
+
+  const finishHandsFreeTurn = useCallback(
+    async (manual: boolean, token: number) => {
+      if (
+        token !== turnTokenRef.current ||
+        convStateRef.current.phase !== "recording" ||
+        !convStateRef.current.handsFree
+      ) {
+        return;
+      }
+
+      const merged = voiceSession.takeBufferedAudio({
+        manual,
+        minSamples: manual ? MIN_STOP_DRAIN_SAMPLES : MIN_SEND_SAMPLES,
+        resetBelowMin: true,
+      });
+
+      if (!merged) {
+        if (manual) {
+          setNoticeA({ kind: "no_speech" });
+          setNoticeB({ kind: "no_speech" });
+        }
+        return;
+      }
+
+      // Transition to translating -> shouldIgnoreFrame immediately ignores mic frames
+      updateConvState(
+        transitionConversation(convStateRef.current, {
+          type: "START_TRANSLATING",
+          side: null,
+        })
+      );
+
+      const candidateLanguages: [LangCode, LangCode] = [
+        langARef.current,
+        langBRef.current,
+      ];
+
+      const result = await voiceSession.translateAudioAutoDetectTurn({
+        audio: merged,
+        candidateLanguages,
+        recentContext: buildRecentConversationContext(turnsRef.current, 3),
+        voiceName: "Kore",
+      });
+
+      if (!isMountedRef.current || token !== turnTokenRef.current) {
+        return;
+      }
+
+      if (result.status === "aborted") {
+        return;
+      }
+
+      if (result.status === "error") {
+        const errNotice: SideNotice = {
+          kind: "server_error",
+          httpStatus: result.httpStatus,
+          code: result.code,
+          error: result.error,
+        };
+        setNoticeA(errNotice);
+        setNoticeB(errNotice);
+        voiceSession.clearCurrentTurn();
+        updateConvState(
+          transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
+        );
+        return;
+      }
+
+      if (!result.hasSpeech) {
+        if (manual) {
+          setNoticeA({ kind: "no_speech" });
+          setNoticeB({ kind: "no_speech" });
+        }
+        voiceSession.clearCurrentTurn();
+        updateConvState(
+          transitionConversation(convStateRef.current, { type: "FINISH_TURN" })
+        );
+        return;
+      }
+
+      const detectedSide = resolveSideForDetectedLang(
+        langARef.current,
+        langBRef.current,
+        result.detectedLang
+      );
+
+      if (
+        result.unsure ||
+        !detectedSide ||
+        !result.detectedLang ||
+        !result.targetLang ||
+        !result.translatedText.trim()
+      ) {
+        // Keep the captured clip so when the user taps their side, we translate immediately without repeating
+        pendingUnsureAudioRef.current = merged;
+        setNoticeA(null);
+        setNoticeB(null);
+        updateConvState(
+          transitionConversation(convStateRef.current, { type: "MARK_UNSURE" })
+        );
+        return;
+      }
+
+      await appendAndSpeakTurn(
+        {
+          speakerSide: detectedSide,
+          sourceLang: result.detectedLang,
+          targetLang: result.targetLang,
+          sourceText: result.sourceTranscript,
+          translatedText: result.translatedText,
+          phoneticGuide: result.phoneticGuide,
+        },
+        token
+      );
+    },
+    [
+      appendAndSpeakTurn,
+      updateConvState,
+      voiceSession.clearCurrentTurn,
+      voiceSession.takeBufferedAudio,
+      voiceSession.translateAudioAutoDetectTurn,
+    ]
+  );
+
+  finishManualTurnRef.current = (side, manual, token) => {
+    void finishManualRecordingAndTranslate(side, manual, token);
   };
 
-  const handleMicTap = useCallback(
+  finishHandsFreeTurnRef.current = (manual, token) => {
+    void finishHandsFreeTurn(manual, token);
+  };
+
+  const startManualSideRecording = useCallback(
     (side: ConversationSide) => {
-      const current = convStateRef.current;
-
-      // Tap while recording on this side -> send immediately
-      if (canSendSide(current, side)) {
-        void finishRecordingAndTranslate(side, true, turnTokenRef.current);
-        return;
-      }
-
-      if (!canStartSide(current, side)) {
-        return;
-      }
-
-      // Start microphone capture synchronously inside the user's tap gesture (Safari)
       const token = ++turnTokenRef.current;
+      pendingUnsureAudioRef.current = null;
       setNoticeA(null);
       setNoticeB(null);
       voiceSession.stopPlayback();
       updateConvState(
-        transitionConversation(current, { type: "START_RECORDING", side })
+        transitionConversation(INITIAL_CONVERSATION_STATE, {
+          type: "START_RECORDING",
+          side,
+        })
       );
 
       void voiceSession
@@ -676,7 +911,7 @@ export function FaceToFaceConversationView({
           },
           onAutoFlush: () => {
             if (token !== turnTokenRef.current) return;
-            finishTurnRef.current(side, false, token);
+            finishManualTurnRef.current(side, false, token);
           },
         })
         .then((res) => {
@@ -693,12 +928,148 @@ export function FaceToFaceConversationView({
         });
     },
     [
-      finishRecordingAndTranslate,
       setSideNotice,
       updateConvState,
       voiceSession.startCapture,
       voiceSession.stopCapture,
       voiceSession.stopPlayback,
+    ]
+  );
+
+  const handleToggleHandsFree = useCallback(() => {
+    if (convStateRef.current.handsFree) {
+      handleCancel();
+      return;
+    }
+
+    // Stop any existing manual turn cleanly before opening one shared mic inside this tap
+    turnTokenRef.current += 1;
+    pendingUnsureAudioRef.current = null;
+    voiceSession.abortAll();
+
+    const token = ++turnTokenRef.current;
+    setNoticeA(null);
+    setNoticeB(null);
+    updateConvState(
+      transitionConversation(INITIAL_CONVERSATION_STATE, {
+        type: "START_HANDS_FREE",
+      })
+    );
+
+    void voiceSession
+      .startCapture({
+        noiseReduction: "balanced",
+        // Ignore microphone while translating, speaking, or waiting for unsure side tap
+        shouldIgnoreFrame: () =>
+          token !== turnTokenRef.current ||
+          convStateRef.current.phase !== "recording",
+        onHealthIssue: (issue) => {
+          if (token !== turnTokenRef.current) return;
+          const healthNotice: SideNotice = {
+            kind: "capture_health",
+            code: issue.code,
+          };
+          setNoticeA(healthNotice);
+          setNoticeB(healthNotice);
+          if (issue.fatal) {
+            voiceSession.stopCapture();
+            updateConvState(INITIAL_CONVERSATION_STATE);
+          }
+        },
+        onHealthRecovered: () => {
+          if (token !== turnTokenRef.current) return;
+          setNoticeA(null);
+          setNoticeB(null);
+        },
+        onAutoFlush: () => {
+          if (token !== turnTokenRef.current) return;
+          finishHandsFreeTurnRef.current(false, token);
+        },
+      })
+      .then((res) => {
+        if (!res.ok) {
+          if (
+            !res.cancelled &&
+            isMountedRef.current &&
+            token === turnTokenRef.current
+          ) {
+            const micNotice: SideNotice = {
+              kind: "mic_error",
+              err: res.error,
+            };
+            setNoticeA(micNotice);
+            setNoticeB(micNotice);
+            updateConvState(INITIAL_CONVERSATION_STATE);
+          }
+        }
+      });
+  }, [
+    handleCancel,
+    updateConvState,
+    voiceSession.abortAll,
+    voiceSession.startCapture,
+    voiceSession.stopCapture,
+  ]);
+
+  const handleMicTap = useCallback(
+    (side: ConversationSide) => {
+      const current = convStateRef.current;
+
+      // 1. Model was unsure which language was spoken: user tapped their side!
+      if (current.phase === "unsure") {
+        const pendingAudio = pendingUnsureAudioRef.current;
+        pendingUnsureAudioRef.current = null;
+        if (pendingAudio) {
+          void translateExplicitSideAudio(
+            pendingAudio,
+            side,
+            turnTokenRef.current
+          );
+        } else {
+          // Safety fallback if no clip was retained
+          voiceSession.abortAll();
+          startManualSideRecording(side);
+        }
+        return;
+      }
+
+      // 2. Manual fallback while Hands-free is actively listening
+      if (current.handsFree && current.phase === "recording") {
+        const buffered = voiceSession.takeBufferedAudio({
+          manual: true,
+          minSamples: MIN_STOP_DRAIN_SAMPLES,
+          resetBelowMin: true,
+        });
+        if (buffered) {
+          // Translate what was just buffered explicitly as this person's language
+          void translateExplicitSideAudio(buffered, side, turnTokenRef.current);
+        } else {
+          // No speech buffered yet -> switch cleanly to single-side push-to-talk
+          voiceSession.stopCapture();
+          startManualSideRecording(side);
+        }
+        return;
+      }
+
+      // 3. Push-to-talk recording on this side -> send immediately
+      if (canSendSide(current, side)) {
+        void finishManualRecordingAndTranslate(side, true, turnTokenRef.current);
+        return;
+      }
+
+      // 4. Idle -> start push-to-talk recording inside this tap gesture (Safari-safe)
+      if (!canStartSide(current, side)) {
+        return;
+      }
+      startManualSideRecording(side);
+    },
+    [
+      finishManualRecordingAndTranslate,
+      startManualSideRecording,
+      translateExplicitSideAudio,
+      voiceSession.abortAll,
+      voiceSession.stopCapture,
+      voiceSession.takeBufferedAudio,
     ]
   );
 
@@ -724,7 +1095,8 @@ export function FaceToFaceConversationView({
   const handleReplayTurn = useCallback(
     (turn: ConversationTurn) => {
       if (convStateRef.current.phase !== "idle") return;
-      const listenerSide: ConversationSide = turn.speakerSide === "a" ? "b" : "a";
+      const listenerSide: ConversationSide =
+        turn.speakerSide === "a" ? "b" : "a";
       setSideNotice(listenerSide, null);
       void voiceSession.replaySegment({
         id: turn.id,
@@ -748,7 +1120,10 @@ export function FaceToFaceConversationView({
     const now = new Date();
     const durationSeconds =
       sessionStartMsRef.current !== null
-        ? Math.max(0, Math.floor((now.getTime() - sessionStartMsRef.current) / 1000))
+        ? Math.max(
+            0,
+            Math.floor((now.getTime() - sessionStartMsRef.current) / 1000)
+          )
         : turns.length * 10;
     const title = `${t("conv.sessionTitle", {
       langA: tLang(direction.source),
@@ -796,29 +1171,71 @@ export function FaceToFaceConversationView({
         onReplay={handleReplayTurn}
       />
 
-      {/* Center Bridge Bar: Same side toggle, Save Note, Clear */}
+      {/* Center Bridge Bar: Hands-free toggle, Same side toggle, Save Note, Clear */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#181613]/[0.08] bg-[#FAF8F4] px-3 py-2">
-        <button
-          type="button"
-          role="switch"
-          aria-checked={sameSide}
-          aria-label={t("conv.sameSideAria")}
-          data-testid="same-side-toggle"
-          onClick={() => setSameSide((prev) => !prev)}
-          className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-3.5 py-2 text-xs sm:text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
-            sameSide
-              ? "border-[#0D5C4B] bg-[#0D5C4B] text-white"
-              : "border-[#181613]/14 bg-white text-[#181613] hover:bg-[#F6F3EC]"
-          }`}
-        >
-          <RotateCw
-            className={`h-4 w-4 shrink-0 transition-transform ${
-              sameSide ? "" : "rotate-180"
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-pressed={convState.handsFree}
+            aria-label={t("conv.handsFreeAria")}
+            data-testid="hands-free-toggle"
+            onClick={handleToggleHandsFree}
+            className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs sm:text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+              convState.handsFree
+                ? "border-[#C92A2A] bg-[#C92A2A] text-white hover:bg-[#A61E1E]"
+                : "border-[#0D5C4B] bg-[#0D5C4B] text-white hover:bg-[#094538]"
             }`}
-            aria-hidden="true"
-          />
-          <span>{t("conv.sameSide")}</span>
-        </button>
+          >
+            {convState.handsFree ? (
+              <>
+                <Square className="h-4 w-4 shrink-0 fill-current" aria-hidden="true" />
+                <span>{t("conv.handsFreeStop")}</span>
+              </>
+            ) : (
+              <>
+                <Radio className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{t("conv.handsFree")}</span>
+              </>
+            )}
+          </button>
+
+          {convState.handsFree && convState.phase === "recording" && (
+            <button
+              type="button"
+              data-testid="hands-free-send-btn"
+              disabled={!voiceSession.hasBufferedSpeech}
+              onClick={() =>
+                void finishHandsFreeTurn(true, turnTokenRef.current)
+              }
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#0D5C4B]/30 bg-white px-3 py-2 text-xs sm:text-sm font-semibold text-[#0D5C4B] transition-colors hover:bg-[#0D5C4B]/8 disabled:opacity-40"
+            >
+              <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t("conv.handsFreeSendNow")}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={sameSide}
+            aria-label={t("conv.sameSideAria")}
+            data-testid="same-side-toggle"
+            onClick={() => setSameSide((prev) => !prev)}
+            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-3.5 py-2 text-xs sm:text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D5C4B] ${
+              sameSide
+                ? "border-[#0D5C4B] bg-[#0D5C4B] text-white"
+                : "border-[#181613]/14 bg-white text-[#181613] hover:bg-[#F6F3EC]"
+            }`}
+          >
+            <RotateCw
+              className={`h-4 w-4 shrink-0 transition-transform ${
+                sameSide ? "" : "rotate-180"
+              }`}
+              aria-hidden="true"
+            />
+            <span>{t("conv.sameSide")}</span>
+          </button>
+        </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {savedNotice && (

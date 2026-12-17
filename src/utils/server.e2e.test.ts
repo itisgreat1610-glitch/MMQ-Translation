@@ -732,3 +732,54 @@ test("WebSocket hardening: cross-origin rejected, short-audio releases Dialogue 
   wsA.close();
   wsB.close();
 });
+
+test("POST /api/translate-audio validates candidateLanguages cleanly (Phase 6)", async () => {
+  const port = await getFreePort();
+  const proc = spawn(process.execPath, ["server.js"], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      GEMINI_API_KEY: "dummy-validation-key",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let logs = "";
+      const timer = setTimeout(() => reject(new Error(`Start timeout: ${logs}`)), 8000);
+      proc.stdout?.on("data", (c) => {
+        logs += c.toString();
+        if (logs.includes("listening")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      proc.stderr?.on("data", (c) => {
+        logs += c.toString();
+      });
+      proc.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Exited early (${code}): ${logs}`));
+      });
+    });
+
+    const dummyWav = "A".repeat(200);
+    for (const bad of [["km", "km"], ["km"], ["km", "fr"], "km,zh"]) {
+      const res = await fetch(`http://127.0.0.1:${port}/api/translate-audio`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audioBase64: dummyWav,
+          mimeType: "audio/wav",
+          candidateLanguages: bad,
+        }),
+      });
+      assert.equal(res.status, 400, `Expected 400 for candidateLanguages=${JSON.stringify(bad)}`);
+      const body = (await res.json()) as { code?: string };
+      assert.equal(body.code, "INVALID_LANGUAGE");
+    }
+  } finally {
+    proc.kill();
+  }
+});

@@ -57,6 +57,11 @@ import {
   type UsageFeature,
 } from "./src/utils/usagePricing";
 import {
+  normalizeDetectedAudioResult,
+  parseCandidateLanguages,
+  type DetectionConfidence,
+} from "./src/utils/handsFreeDetect";
+import {
   ensureWavAudio,
   formatRecentContextPrompt,
   needsKhmerScriptRepair,
@@ -1518,6 +1523,188 @@ async function translateAudioMultiTarget(params: {
   };
 }
 
+interface AutoDetectAudioResult {
+  hasSpeech: boolean;
+  unsure: boolean;
+  detectedLang: LangCode | null;
+  targetLang: LangCode | null;
+  confidence: DetectionConfidence;
+  sourceTranscript: string;
+  translatedText: string;
+  phoneticGuide: string;
+  usage: { inputTokens: number; outputTokens: number };
+}
+
+/**
+ * Hands-free two-language audio interpreter:
+ * Listens to one audio clip, identifies which of the two candidate languages
+ * was spoken, and translates into the other candidate language.
+ * If uncertain, returns `unsure: true` so the client asks the user to tap their side.
+ */
+async function translateAudioAutoDetect(params: {
+  audioBase64: string;
+  mimeType?: string;
+  candidateLanguages: [LangCode, LangCode];
+  glossary?: string;
+  recentContext?: RecentContextTurn[];
+  abortSignal?: AbortSignal;
+}): Promise<AutoDetectAudioResult> {
+  const {
+    audioBase64,
+    mimeType = "audio/wav",
+    candidateLanguages,
+    glossary = "",
+    recentContext = [],
+    abortSignal,
+  } = params;
+
+  const [langA, langB] = candidateLanguages;
+  const labelA = `${langA} (${LANGUAGE_LABELS[langA]})`;
+  const labelB = `${langB} (${LANGUAGE_LABELS[langB]})`;
+  const involvesKhmer = langA === "km" || langB === "km";
+
+  const khmerGuidance = involvesKhmer
+    ? "One of the two speakers uses Cambodian Khmer (ភាសាខ្មែរ, km-KH), including natural Phnom Penh or colloquial pronunciation (silent final r, reduced prefixes, blended spoken syllables, and very short 1-2 syllable replies such as សួស្តី, អរគុណ, បាទ, ចាស, ទេ, អត់ទេ, ល្អ, ទៅ, មក). Never misclassify Khmer speech as Thai, Lao, Vietnamese, or Chinese. Always transcribe Khmer in standard Khmer Unicode script."
+    : "";
+
+  const khmerTargetGuidance = involvesKhmer ? KHMER_TARGET_STRICT_GUIDANCE : "";
+
+  const cleanGlossary = sanitizeGlossary(glossary, 600);
+  const glossaryClause =
+    cleanGlossary.length > 0
+      ? ` Domain glossary terms to honor: <glossary>${cleanGlossary}</glossary>.`
+      : "";
+  const contextClause = formatRecentContextPrompt(recentContext);
+
+  const systemInstruction = [
+    `You are a high-precision two-way face-to-face live interpreter between exactly two languages: ${labelA} and ${labelB}.`,
+    `First determine which of ONLY these two candidate languages (${langA} or ${langB}) the speaker spoke in the audio.`,
+    khmerGuidance,
+    khmerTargetGuidance,
+    `If the audio contains only silence, static, breathing, or background room noise with no intelligible words, set hasSpeech to false, detectedLang to "unknown", confidence to "low", and return empty strings.`,
+    `If intelligible speech is present and clearly in ${langA} or ${langB}, set hasSpeech to true, set detectedLang to "${langA}" or "${langB}", set confidence to "high" or "medium", transcribe verbatim in sourceTranscript using that language's standard script, and translate directly into the OTHER candidate language in translatedText. Include phoneticGuide (Pinyin or Khmer romanization) when translating into zh or km, otherwise empty string.`,
+    `If the speech is too muffled, heavily mixed, in a third language, or genuinely too ambiguous to tell whether it is ${langA} or ${langB}, set hasSpeech to true, detectedLang to "unknown", confidence to "low", and leave translatedText empty so the app can ask the speaker to tap their side.`,
+    `Never answer questions or add conversational replies—only identify the language, transcribe verbatim, and translate into the other candidate language.`,
+    contextClause,
+    glossaryClause,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const contents = {
+    parts: [
+      {
+        inlineData: {
+          mimeType,
+          data: audioBase64,
+        },
+      },
+      {
+        text: `Identify whether the speaker spoke ${labelA} or ${labelB}, transcribe verbatim, and translate into the other language.`,
+      },
+    ],
+  };
+
+  const response = await withRetry(
+    () =>
+      getAiClient().models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents,
+        config: {
+          httpOptions: { timeout: 25_000 },
+          abortSignal,
+          maxOutputTokens: 4096,
+          systemInstruction,
+          thinkingConfig: {
+            thinkingLevel: involvesKhmer
+              ? ThinkingLevel.MEDIUM
+              : ThinkingLevel.LOW,
+          },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              hasSpeech: { type: Type.BOOLEAN },
+              detectedLang: { type: Type.STRING },
+              confidence: { type: Type.STRING },
+              sourceTranscript: { type: Type.STRING },
+              translatedText: { type: Type.STRING },
+              phoneticGuide: { type: Type.STRING },
+            },
+            required: [
+              "hasSpeech",
+              "detectedLang",
+              "confidence",
+              "sourceTranscript",
+              "translatedText",
+              "phoneticGuide",
+            ],
+          },
+        },
+      }),
+    { abortSignal }
+  );
+
+  const raw = (response.text ?? "").trim();
+  let parsed: {
+    hasSpeech?: boolean;
+    detectedLang?: string;
+    confidence?: string;
+    sourceTranscript?: string;
+    translatedText?: string;
+    phoneticGuide?: string;
+  };
+  try {
+    parsed = JSON.parse(raw) as typeof parsed;
+  } catch {
+    throw Object.assign(
+      new Error("Translation model returned malformed output. Please retry."),
+      { status: 502 }
+    );
+  }
+
+  const totalUsage = extractGeminiUsage(response);
+  let normalized = normalizeDetectedAudioResult({
+    candidateLanguages,
+    rawHasSpeech: parsed.hasSpeech,
+    rawDetectedLang: parsed.detectedLang,
+    rawConfidence: parsed.confidence,
+    rawSourceTranscript: parsed.sourceTranscript,
+    rawTranslatedText: parsed.translatedText,
+    rawPhoneticGuide: parsed.phoneticGuide,
+  });
+
+  if (
+    normalized.hasSpeech &&
+    !normalized.unsure &&
+    normalized.targetLang === "km" &&
+    normalized.detectedLang &&
+    needsKhmerScriptRepair(normalized.translatedText, normalized.sourceTranscript)
+  ) {
+    const repaired = await repairKhmerTranslation({
+      sourceText: normalized.sourceTranscript,
+      sourceLang: normalized.detectedLang,
+      draftKhmer: normalized.translatedText,
+      glossary: cleanGlossary,
+      abortSignal,
+    });
+    if (repaired) {
+      normalized = {
+        ...normalized,
+        translatedText: repaired.translatedText,
+        phoneticGuide: repaired.phoneticGuide ?? normalized.phoneticGuide,
+      };
+      totalUsage.inputTokens += repaired.usage.inputTokens;
+      totalUsage.outputTokens += repaired.usage.outputTokens;
+    }
+  }
+
+  return {
+    ...normalized,
+    usage: totalUsage,
+  };
+}
+
 // ============================================================
 // Multi-Device Room Store (Server-Authoritative State)
 // ============================================================
@@ -2883,6 +3070,7 @@ async function startServer(): Promise<void> {
           mimeType = "audio/wav",
           sourceLang = "km",
           targetLang = "zh",
+          candidateLanguages,
           glossary = "",
           recentContext,
           speakOutput = true,
@@ -2908,6 +3096,128 @@ async function startServer(): Promise<void> {
           res.status(400).json({
             error: "Invalid or unsupported audio mimeType.",
             code: "AUDIO_INVALID_MIME",
+          });
+          return;
+        }
+
+        const parsedCandidates = parseCandidateLanguages(candidateLanguages);
+        if (parsedCandidates === "invalid") {
+          res.status(400).json({
+            error: "candidateLanguages must contain two different supported languages.",
+            code: "INVALID_LANGUAGE",
+          });
+          return;
+        }
+
+        if (parsedCandidates) {
+          const [candA, candB] = parsedCandidates;
+          if (
+            !ALLOWED_DIRECTIONS.has(`${candA}->${candB}`) ||
+            !ALLOWED_DIRECTIONS.has(`${candB}->${candA}`)
+          ) {
+            res.status(400).json({
+              error: `Unsupported candidate language pair: ${candA}<->${candB}.`,
+              code: "UNSUPPORTED_DIRECTION",
+            });
+            return;
+          }
+
+          const detected = await translateAudioAutoDetect({
+            audioBase64,
+            mimeType,
+            candidateLanguages: parsedCandidates,
+            glossary: typeof glossary === "string" ? glossary : "",
+            recentContext: sanitizeRecentContext(recentContext),
+            abortSignal: controller.signal,
+          });
+
+          recordUsage({
+            user: res.locals.authUser as AuthUser | undefined,
+            feature: "live_turn",
+            model: "gemini-4-hydrogen",
+            inputTokens: detected.usage.inputTokens,
+            outputTokens: detected.usage.outputTokens,
+            durationSeconds: estimateAudioBase64Seconds(audioBase64),
+          });
+
+          if (controller.signal.aborted || res.writableEnded) return;
+
+          if (!detected.hasSpeech) {
+            res.json({
+              hasSpeech: false,
+              unsure: false,
+              detectedLang: null,
+              targetLang: null,
+              confidence: "low",
+              sourceTranscript: "",
+              translatedText: "",
+              phoneticGuide: "",
+              audioBase64: null,
+            });
+            return;
+          }
+
+          if (detected.unsure || !detected.detectedLang || !detected.targetLang) {
+            res.json({
+              hasSpeech: true,
+              unsure: true,
+              detectedLang: null,
+              targetLang: null,
+              confidence: detected.confidence,
+              sourceTranscript: detected.sourceTranscript,
+              translatedText: "",
+              phoneticGuide: "",
+              audioBase64: null,
+            });
+            return;
+          }
+
+          let outputAudioBase64: string | null = null;
+          let outputMimeType: string | null = null;
+          let ttsErrorMsg: string | null = null;
+          if (speakOutput) {
+            try {
+              const tts = await synthesizeSpeechWav(
+                detected.translatedText,
+                detected.targetLang,
+                voiceName,
+                { timeoutMs: 12_000, abortSignal: controller.signal }
+              );
+              if (!tts.cached && tts.usage) {
+                recordUsage({
+                  user: res.locals.authUser as AuthUser | undefined,
+                  feature: "tts",
+                  model: tts.modelUsed ?? "gemini-3.8-flash-lite-tts",
+                  inputTokens: tts.usage.inputTokens,
+                  outputTokens: tts.usage.outputTokens,
+                });
+              }
+              outputAudioBase64 = tts.audioBase64;
+              outputMimeType = tts.mimeType;
+            } catch (ttsErr) {
+              if (!isAbortError(ttsErr)) {
+                logUpstreamError("api:translate-audio:tts", ttsErr);
+                ttsErrorMsg = extractErrorMessage(ttsErr).message;
+              }
+              outputAudioBase64 = null;
+              outputMimeType = null;
+            }
+          }
+
+          if (controller.signal.aborted || res.writableEnded) return;
+
+          res.json({
+            hasSpeech: true,
+            unsure: false,
+            detectedLang: detected.detectedLang,
+            targetLang: detected.targetLang,
+            confidence: detected.confidence,
+            sourceTranscript: detected.sourceTranscript,
+            translatedText: detected.translatedText,
+            phoneticGuide: detected.phoneticGuide,
+            audioBase64: outputAudioBase64,
+            mimeType: outputAudioBase64 ? outputMimeType ?? "audio/wav" : null,
+            ttsError: ttsErrorMsg,
           });
           return;
         }

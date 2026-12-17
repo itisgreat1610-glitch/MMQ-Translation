@@ -483,3 +483,10 @@ Generated from `src/i18n/{en,km,vi,zh}.ts` for native speaker review. Short, eve
 | `conv.noSpeech` | No clear speech was heard. Tap to try again. | មិនបានឮសំឡេងច្បាស់ទេ។ ចុចសាកម្តងទៀត។ | Không nghe rõ giọng nói. Bấm để thử lại. | 未听清语音，请点按重试。 |
 | `conv.voiceFailed` | Could not play voice. Tap Hear Again to retry. | មិនអាចចាក់សំឡេងបានទេ។ ចុច ស្តាប់ម្តងទៀត។ | Không phát được giọng nói. Bấm Nghe lại để thử. | 无法播放语音，请点再听一遍重试。 |
 | `conv.sessionTitle` | Conversation: {langA} ↔ {langB} | សន្ទនា៖ {langA} ↔ {langB} | Trò chuyện: {langA} ↔ {langB} | 面对面交谈：{langA} ↔ {langB} |
+| `conv.handsFree` | Hands-free | ស្តាប់ស្វ័យប្រវត្តិ | Rảnh tay | 免提自动 |
+| `conv.handsFreeStop` | Stop Hands-free | ឈប់ស្តាប់ | Dừng rảnh tay | 停止免提 |
+| `conv.handsFreeAria` | Listen for both languages automatically with one microphone | ប្រើមីក្រូតែមួយស្តាប់ភាសាទាំងពីរដោយស្វ័យប្រវត្តិ | Tự động nghe cả hai ngôn ngữ bằng một micrô | 用一个麦克风自动识别双方语言 |
+| `conv.handsFreeListening` | Hands-free listening… | កំពុងស្តាប់ទាំងពីរភាសា… | Đang nghe cả hai tiếng… | 免提收听双方… |
+| `conv.handsFreeSendNow` | Send Now | ផ្ញើឥឡូវនេះ | Gửi ngay | 立即发送 |
+| `conv.unsurePrompt` | Not sure which language was spoken. Tap your side to translate. | មិនច្បាស់ថាអ្នកណានិយាយ។ សូមចុចខាងអ្នកដើម្បីបកប្រែ។ | Chưa rõ ai vừa nói. Bấm bên bạn để dịch. | 未能确定刚才的语言，请点按您这一侧来翻译。 |
+| `conv.iSpoke` | I spoke | ខ្ញុំបាននិយាយ | Tôi vừa nói | 我刚才说的 |

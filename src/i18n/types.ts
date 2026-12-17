@@ -558,6 +558,13 @@ export interface UiMessages {
   "conv.noSpeech": string;
   "conv.voiceFailed": string;
   "conv.sessionTitle": string;
+  "conv.handsFree": string;
+  "conv.handsFreeStop": string;
+  "conv.handsFreeAria": string;
+  "conv.handsFreeListening": string;
+  "conv.handsFreeSendNow": string;
+  "conv.unsurePrompt": string;
+  "conv.iSpoke": string;
 }
 
 export type MessageKey = keyof UiMessages;

@@ -9,6 +9,7 @@ import {
   getTurnLanguages,
   isCancelAvailable,
   isSideMicDisabled,
+  resolveSideForDetectedLang,
   resolveSideLanguageSelection,
   transitionConversation,
   type ConversationTurn,
@@ -25,7 +26,7 @@ test("conversation state follows idle -> recording -> translating -> speaking ->
 
   // Person A starts recording: B is disabled, A can send, Cancel is visible
   state = transitionConversation(state, { type: "START_RECORDING", side: "a" });
-  assert.deepEqual(state, { phase: "recording", activeSide: "a" });
+  assert.deepEqual(state, { phase: "recording", activeSide: "a", handsFree: false });
   assert.equal(canSendSide(state, "a"), true);
   assert.equal(canSendSide(state, "b"), false);
   assert.equal(isSideMicDisabled(state, "a"), false);
@@ -41,14 +42,14 @@ test("conversation state follows idle -> recording -> translating -> speaking ->
 
   // Translating: both mic buttons disabled, Cancel stays visible
   state = transitionConversation(state, { type: "START_TRANSLATING" });
-  assert.deepEqual(state, { phase: "translating", activeSide: "a" });
+  assert.deepEqual(state, { phase: "translating", activeSide: "a", handsFree: false });
   assert.equal(isSideMicDisabled(state, "a"), true);
   assert.equal(isSideMicDisabled(state, "b"), true);
   assert.equal(isCancelAvailable(state), true);
 
   // Speaking: both mic buttons stay disabled (mic ignored while speaking)
   state = transitionConversation(state, { type: "START_SPEAKING" });
-  assert.deepEqual(state, { phase: "speaking", activeSide: "a" });
+  assert.deepEqual(state, { phase: "speaking", activeSide: "a", handsFree: false });
   assert.equal(isSideMicDisabled(state, "a"), true);
   assert.equal(isSideMicDisabled(state, "b"), true);
   assert.equal(isCancelAvailable(state), true);
@@ -233,6 +234,47 @@ test("ScreenWakeLockController acquires, re-acquires on visibilitychange, and re
   assert.equal(releases, 1);
   assert.equal(ctrl.isHeld(), false);
   assert.equal(visibilityListeners.length, 0);
+});
+
+test("hands-free mode loops back to listening after each turn, handles unsure side tap, and stops cleanly", () => {
+  let state = transitionConversation(INITIAL_CONVERSATION_STATE, {
+    type: "START_HANDS_FREE",
+  });
+  assert.deepEqual(state, { phase: "recording", activeSide: null, handsFree: true });
+  // Both buttons stay enabled as manual fallback while hands-free listens
+  assert.equal(isSideMicDisabled(state, "a"), false);
+  assert.equal(isSideMicDisabled(state, "b"), false);
+
+  // Auto-detect turn: translating -> speaking -> loops back to hands-free recording
+  state = transitionConversation(state, { type: "START_TRANSLATING", side: null });
+  assert.equal(isSideMicDisabled(state, "a"), true);
+  assert.equal(isSideMicDisabled(state, "b"), true);
+  state = transitionConversation(state, { type: "START_SPEAKING", side: "b" });
+  assert.deepEqual(state, { phase: "speaking", activeSide: "b", handsFree: true });
+  state = transitionConversation(state, { type: "FINISH_TURN" });
+  assert.deepEqual(state, { phase: "recording", activeSide: null, handsFree: true });
+
+  // Unsure turn: both buttons enabled so speaker taps their side -> translates -> speaks -> resumes hands-free
+  state = transitionConversation(state, { type: "START_TRANSLATING", side: null });
+  state = transitionConversation(state, { type: "MARK_UNSURE" });
+  assert.deepEqual(state, { phase: "unsure", activeSide: null, handsFree: true });
+  assert.equal(isSideMicDisabled(state, "a"), false);
+  assert.equal(isSideMicDisabled(state, "b"), false);
+  assert.equal(isCancelAvailable(state), true);
+
+  state = transitionConversation(state, { type: "START_TRANSLATING", side: "a" });
+  state = transitionConversation(state, { type: "START_SPEAKING", side: "a" });
+  state = transitionConversation(state, { type: "FINISH_TURN" });
+  assert.deepEqual(state, { phase: "recording", activeSide: null, handsFree: true });
+
+  // Stop hands-free returns to idle
+  state = transitionConversation(state, { type: "STOP_HANDS_FREE" });
+  assert.deepEqual(state, INITIAL_CONVERSATION_STATE);
+
+  assert.equal(resolveSideForDetectedLang("km", "zh", "km"), "a");
+  assert.equal(resolveSideForDetectedLang("km", "zh", "zh"), "b");
+  assert.equal(resolveSideForDetectedLang("km", "zh", "en"), null);
+  assert.equal(resolveSideForDetectedLang("km", "zh", null), null);
 });
 
 test("ScreenWakeLockController silently no-ops when navigator.wakeLock is unavailable", async () => {

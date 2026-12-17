@@ -492,4 +492,11 @@ export const ZH_MESSAGES: UiMessages = {
   "conv.noSpeech": "未听清语音，请点按重试。",
   "conv.voiceFailed": "无法播放语音，请点再听一遍重试。",
   "conv.sessionTitle": "面对面交谈：{langA} ↔ {langB}",
+  "conv.handsFree": "免提自动",
+  "conv.handsFreeStop": "停止免提",
+  "conv.handsFreeAria": "用一个麦克风自动识别双方语言",
+  "conv.handsFreeListening": "免提收听双方…",
+  "conv.handsFreeSendNow": "立即发送",
+  "conv.unsurePrompt": "未能确定刚才的语言，请点按您这一侧来翻译。",
+  "conv.iSpoke": "我刚才说的",
 };

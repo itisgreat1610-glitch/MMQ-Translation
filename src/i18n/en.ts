@@ -492,4 +492,11 @@ export const EN_MESSAGES: UiMessages = {
   "conv.noSpeech": "No clear speech was heard. Tap to try again.",
   "conv.voiceFailed": "Could not play voice. Tap Hear Again to retry.",
   "conv.sessionTitle": "Conversation: {langA} ↔ {langB}",
+  "conv.handsFree": "Hands-free",
+  "conv.handsFreeStop": "Stop Hands-free",
+  "conv.handsFreeAria": "Listen for both languages automatically with one microphone",
+  "conv.handsFreeListening": "Hands-free listening…",
+  "conv.handsFreeSendNow": "Send Now",
+  "conv.unsurePrompt": "Not sure which language was spoken. Tap your side to translate.",
+  "conv.iSpoke": "I spoke",
 };

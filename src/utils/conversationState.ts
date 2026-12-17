@@ -1,19 +1,28 @@
 import type { LangCode, TranslationDirection } from "./languagePairs";
 import type { TranscriptSegment, TranslationSession } from "./transcriptExport";
 
-export type ConversationPhase = "idle" | "recording" | "translating" | "speaking";
+export type ConversationPhase =
+  | "idle"
+  | "recording"
+  | "translating"
+  | "speaking"
+  | "unsure";
 export type ConversationSide = "a" | "b";
 
 export interface ConversationState {
   phase: ConversationPhase;
   activeSide: ConversationSide | null;
+  handsFree: boolean;
 }
 
 export type ConversationEvent =
   | { type: "START_RECORDING"; side: ConversationSide }
-  | { type: "START_TRANSLATING" }
-  | { type: "START_SPEAKING" }
+  | { type: "START_HANDS_FREE" }
+  | { type: "START_TRANSLATING"; side?: ConversationSide | null }
+  | { type: "MARK_UNSURE" }
+  | { type: "START_SPEAKING"; side?: ConversationSide | null }
   | { type: "FINISH_TURN" }
+  | { type: "STOP_HANDS_FREE" }
   | { type: "CANCEL" };
 
 export interface ConversationTurn {
@@ -30,6 +39,7 @@ export interface ConversationTurn {
 export const INITIAL_CONVERSATION_STATE: ConversationState = {
   phase: "idle",
   activeSide: null,
+  handsFree: false,
 };
 
 export function transitionConversation(
@@ -39,14 +49,41 @@ export function transitionConversation(
   switch (event.type) {
     case "START_RECORDING":
       if (state.phase !== "idle") return state;
-      return { phase: "recording", activeSide: event.side };
+      return { phase: "recording", activeSide: event.side, handsFree: false };
+    case "START_HANDS_FREE":
+      if (state.phase !== "idle") return state;
+      return { phase: "recording", activeSide: null, handsFree: true };
     case "START_TRANSLATING":
-      if (state.phase !== "recording" || !state.activeSide) return state;
-      return { phase: "translating", activeSide: state.activeSide };
-    case "START_SPEAKING":
-      if (state.phase !== "translating" || !state.activeSide) return state;
-      return { phase: "speaking", activeSide: state.activeSide };
+      if (state.phase !== "recording" && state.phase !== "unsure") return state;
+      return {
+        phase: "translating",
+        activeSide:
+          event.side !== undefined ? event.side : state.activeSide,
+        handsFree: state.handsFree,
+      };
+    case "MARK_UNSURE":
+      if (state.phase !== "translating") return state;
+      return {
+        phase: "unsure",
+        activeSide: null,
+        handsFree: state.handsFree,
+      };
+    case "START_SPEAKING": {
+      if (state.phase !== "translating") return state;
+      const side = event.side !== undefined ? event.side : state.activeSide;
+      if (!side) return state;
+      return {
+        phase: "speaking",
+        activeSide: side,
+        handsFree: state.handsFree,
+      };
+    }
     case "FINISH_TURN":
+      if (state.handsFree) {
+        return { phase: "recording", activeSide: null, handsFree: true };
+      }
+      return INITIAL_CONVERSATION_STATE;
+    case "STOP_HANDS_FREE":
     case "CANCEL":
       return INITIAL_CONVERSATION_STATE;
   }
@@ -63,13 +100,20 @@ export function canSendSide(
   state: ConversationState,
   side: ConversationSide
 ): boolean {
-  return state.phase === "recording" && state.activeSide === side;
+  return (
+    state.phase === "recording" &&
+    !state.handsFree &&
+    state.activeSide === side
+  );
 }
 
 /**
- * One side at a time:
+ * One side at a time in push-to-talk, with both buttons always available as a
+ * fallback while Hands-free is listening or when language detection is unsure:
  * - While idle: both sides are enabled.
- * - While recording: only the active speaker's button stays enabled (to tap & send);
+ * - While unsure: both sides are enabled so the speaker taps their side.
+ * - While hands-free listening: both sides remain enabled as manual fallback.
+ * - While manual recording: only the active speaker's button stays enabled (to tap & send);
  *   the other person's button is disabled.
  * - While translating or speaking: both mic buttons are disabled (Cancel is available).
  */
@@ -77,8 +121,9 @@ export function isSideMicDisabled(
   state: ConversationState,
   side: ConversationSide
 ): boolean {
-  if (state.phase === "idle") return false;
+  if (state.phase === "idle" || state.phase === "unsure") return false;
   if (state.phase === "recording") {
+    if (state.handsFree) return false;
     return state.activeSide !== side;
   }
   return true;
@@ -97,6 +142,17 @@ export function getTurnLanguages(
     return { sourceLang: langA, targetLang: langB };
   }
   return { sourceLang: langB, targetLang: langA };
+}
+
+export function resolveSideForDetectedLang(
+  langA: LangCode,
+  langB: LangCode,
+  detectedLang: LangCode | null
+): ConversationSide | null {
+  if (!detectedLang) return null;
+  if (detectedLang === langA) return "a";
+  if (detectedLang === langB) return "b";
+  return null;
 }
 
 /**

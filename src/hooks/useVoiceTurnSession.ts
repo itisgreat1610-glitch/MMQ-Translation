@@ -40,6 +40,36 @@ export interface TranslateAudioRequest {
   voiceName?: string;
 }
 
+export interface TranslateAudioAutoDetectRequest {
+  audio: Float32Array;
+  candidateLanguages: [LangCode, LangCode];
+  glossary?: string;
+  recentContext?: RecentContextItem[];
+  voiceName?: string;
+}
+
+export type TranslateAudioAutoDetectResult =
+  | {
+      status: "ok";
+      hasSpeech: boolean;
+      unsure: boolean;
+      detectedLang: LangCode | null;
+      targetLang: LangCode | null;
+      confidence: "high" | "medium" | "low";
+      sourceTranscript: string;
+      translatedText: string;
+      phoneticGuide: string;
+    }
+  | {
+      status: "aborted";
+    }
+  | {
+      status: "error";
+      httpStatus: number | null;
+      code?: string;
+      error?: string;
+    };
+
 export type TranslateAudioResult =
   | {
       status: "ok";
@@ -497,6 +527,89 @@ export function useVoiceTurnSession(options?: UseVoiceTurnSessionOptions) {
     []
   );
 
+  const translateAudioAutoDetectTurn = useCallback(
+    async (
+      req: TranslateAudioAutoDetectRequest
+    ): Promise<TranslateAudioAutoDetectResult> => {
+      const wavBase64 = encodeFloat32ToWavBase64(req.audio, 16000);
+      const controller = new AbortController();
+      translateAbortRef.current = controller;
+
+      try {
+        const res = await fetch("/api/translate-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            audioBase64: wavBase64,
+            mimeType: "audio/wav",
+            candidateLanguages: req.candidateLanguages,
+            glossary: req.glossary?.trim() ?? "",
+            recentContext: req.recentContext ?? [],
+            speakOutput: false,
+            voiceName: req.voiceName ?? "Kore",
+          }),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as {
+          hasSpeech?: boolean;
+          unsure?: boolean;
+          detectedLang?: LangCode | null;
+          targetLang?: LangCode | null;
+          confidence?: "high" | "medium" | "low";
+          sourceTranscript?: string;
+          translatedText?: string;
+          phoneticGuide?: string;
+          error?: string;
+          code?: string;
+        };
+
+        if (controller.signal.aborted || !isMountedRef.current) {
+          return { status: "aborted" };
+        }
+
+        if (!res.ok) {
+          return {
+            status: "error",
+            httpStatus: res.status,
+            code: data.code,
+            error: data.error,
+          };
+        }
+
+        return {
+          status: "ok",
+          hasSpeech: Boolean(data.hasSpeech),
+          unsure: Boolean(data.unsure),
+          detectedLang: data.detectedLang ?? null,
+          targetLang: data.targetLang ?? null,
+          confidence: data.confidence ?? "low",
+          sourceTranscript: data.sourceTranscript ?? "",
+          translatedText: data.translatedText ?? "",
+          phoneticGuide: data.phoneticGuide ?? "",
+        };
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return { status: "aborted" };
+        }
+        return {
+          status: "error",
+          httpStatus: null,
+          error: err instanceof Error ? err.message : undefined,
+        };
+      } finally {
+        if (translateAbortRef.current === controller) {
+          translateAbortRef.current = null;
+        }
+      }
+    },
+    []
+  );
+
   const synthesizeVoice = useCallback(
     async (req: SynthesizeVoiceRequest): Promise<SynthesizeVoiceResult> => {
       const controller = new AbortController();
@@ -749,6 +862,7 @@ export function useVoiceTurnSession(options?: UseVoiceTurnSessionOptions) {
     setNoiseReduction,
     getAnalyser,
     translateAudioTurn,
+    translateAudioAutoDetectTurn,
     synthesizeVoice,
     playAudioClip,
     stopPlayback,
