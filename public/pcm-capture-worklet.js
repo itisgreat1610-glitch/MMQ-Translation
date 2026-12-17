@@ -19,12 +19,20 @@ class MmqPcmCaptureProcessor extends AudioWorkletProcessor {
     };
   }
 
-  process(inputs) {
+  process(inputs, outputs) {
     if (this._stopped) {
       return false;
     }
 
-    const input = inputs[0];
+    // Keep outputs explicitly silent so downstream destination never echoes raw mic audio
+    const output = outputs && outputs[0];
+    if (output) {
+      for (let ch = 0; ch < output.length; ch += 1) {
+        output[ch].fill(0);
+      }
+    }
+
+    const input = inputs && inputs[0];
     const channel = input && input[0];
     if (!channel || channel.length === 0) {
       return true;
@@ -42,9 +50,18 @@ class MmqPcmCaptureProcessor extends AudioWorkletProcessor {
       readOffset += toCopy;
 
       if (this._offset >= this._frameSize) {
-        const out = this._buffer;
-        this.port.postMessage(out, [out.buffer]);
-        this._buffer = new Float32Array(this._frameSize);
+        // Use structured clone (avoid transferable list quirks on iOS Safari WebKit)
+        const frameCopy = this._buffer.slice();
+        try {
+          this.port.postMessage(frameCopy);
+        } catch {
+          // Fallback to plain ArrayBuffer clone if typed-array posting fails
+          try {
+            this.port.postMessage(frameCopy.buffer);
+          } catch {
+            // Ignore port posting error; main-thread watchdog falls back cleanly
+          }
+        }
         this._offset = 0;
       }
     }

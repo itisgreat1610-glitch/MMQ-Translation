@@ -113,6 +113,7 @@ interface ConversationHalfProps {
   replayingId: string | null;
   onSelectLang: (lang: LangCode) => void;
   onMicTap: (side: ConversationSide) => void;
+  onRetryMic: (side: ConversationSide) => void;
   onCancel: () => void;
   onReplay: (turn: ConversationTurn) => void;
 }
@@ -127,6 +128,7 @@ function ConversationHalf({
   replayingId,
   onSelectLang,
   onMicTap,
+  onRetryMic,
   onCancel,
   onReplay,
 }: ConversationHalfProps) {
@@ -396,13 +398,25 @@ function ConversationHalf({
         <div
           role="alert"
           data-testid={`conv-notice-${side}`}
-          className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs sm:text-sm font-medium leading-[1.45] text-amber-950"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs sm:text-sm font-medium leading-[1.45] text-amber-950"
         >
-          <AlertCircle
-            className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
-            aria-hidden="true"
-          />
-          <span className="break-words">{noticeText}</span>
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertCircle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+              aria-hidden="true"
+            />
+            <span className="break-words">{noticeText}</span>
+          </div>
+          {notice?.kind === "capture_health" && (
+            <button
+              type="button"
+              data-testid={`conv-retry-mic-${side}`}
+              onClick={() => onRetryMic(side)}
+              className="inline-flex min-h-[36px] shrink-0 items-center justify-center rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-950 shadow-2xs transition-colors hover:bg-amber-100"
+            >
+              {tSide("live.btn.retryMic")}
+            </button>
+          )}
         </div>
       )}
 
@@ -937,12 +951,7 @@ export function FaceToFaceConversationView({
     ]
   );
 
-  const handleToggleHandsFree = useCallback(() => {
-    if (convStateRef.current.handsFree) {
-      handleCancel();
-      return;
-    }
-
+  const startHandsFreeCapture = useCallback(() => {
     // Stop any existing manual turn cleanly before opening one shared mic inside this tap
     turnTokenRef.current += 1;
     pendingUnsureAudioRef.current = null;
@@ -1005,12 +1014,31 @@ export function FaceToFaceConversationView({
         }
       });
   }, [
-    handleCancel,
     updateConvState,
     voiceSession.abortAll,
     voiceSession.startCapture,
     voiceSession.stopCapture,
   ]);
+
+  const handleToggleHandsFree = useCallback(() => {
+    if (convStateRef.current.handsFree) {
+      handleCancel();
+      return;
+    }
+    startHandsFreeCapture();
+  }, [handleCancel, startHandsFreeCapture]);
+
+  const handleRetryMic = useCallback(
+    (side: ConversationSide) => {
+      if (convStateRef.current.handsFree) {
+        startHandsFreeCapture();
+        return;
+      }
+      voiceSession.stopCapture();
+      startManualSideRecording(side);
+    },
+    [startHandsFreeCapture, startManualSideRecording, voiceSession.stopCapture]
+  );
 
   const handleMicTap = useCallback(
     (side: ConversationSide) => {
@@ -1177,6 +1205,7 @@ export function FaceToFaceConversationView({
         replayingId={voiceSession.replayingId}
         onSelectLang={(lang) => handleSelectSideLanguage("b", lang)}
         onMicTap={handleMicTap}
+        onRetryMic={handleRetryMic}
         onCancel={handleCancel}
         onReplay={handleReplayTurn}
       />
@@ -1291,6 +1320,7 @@ export function FaceToFaceConversationView({
         replayingId={voiceSession.replayingId}
         onSelectLang={(lang) => handleSelectSideLanguage("a", lang)}
         onMicTap={handleMicTap}
+        onRetryMic={handleRetryMic}
         onCancel={handleCancel}
         onReplay={handleReplayTurn}
       />

@@ -43,6 +43,22 @@ export class CaptureHealthTracker {
       options?.zeroAudioTimeoutMs ?? ZERO_AUDIO_TIMEOUT_MS;
   }
 
+  /**
+   * Resets the frame-arrival watchdog clock (used after async AudioWorklet load
+   * or when hot-swapping from a stalled AudioWorklet to ScriptProcessorNode).
+   */
+  resetClock(nowMs: number): void {
+    this.startedAt = nowMs;
+    this.lastFrameAt = null;
+    this.zeroStreakStartedAt = null;
+    if (
+      this.activeIssueCode === "no_frames" ||
+      this.activeIssueCode === "silent_zeros"
+    ) {
+      this.activeIssueCode = null;
+    }
+  }
+
   onFrame(rawRms: number, nowMs: number): {
     issue: CaptureHealthIssue | null;
     recovered: boolean;

@@ -14,6 +14,7 @@ export type { CaptureHealthIssue, CaptureHealthIssueCode } from "./captureHealth
 
 export const PCM_CAPTURE_WORKLET_URL = "/pcm-capture-worklet.js";
 export const PCM_CAPTURE_WORKLET_NAME = "mmq-pcm-capture-processor";
+export const WORKLET_STARTUP_FALLBACK_MS = 900;
 
 export type CaptureProcessorMode = "worklet" | "script-processor";
 
@@ -141,9 +142,17 @@ export async function startNoiseReducedCapture(options: {
    */
   requireRunningContext?: boolean;
   workletUrl?: string;
+  /**
+   * Milliseconds to wait for the first AudioWorklet frame before hot-swapping
+   * to ScriptProcessorNode (default 900ms). Guards against iOS Safari WebKit
+   * silent AudioWorklet stalls.
+   */
+  workletFallbackTimeoutMs?: number;
 }): Promise<NoiseReducedCapture> {
   const requireRunning = options.requireRunningContext ?? true;
   const workletUrl = options.workletUrl ?? PCM_CAPTURE_WORKLET_URL;
+  const workletFallbackTimeoutMs =
+    options.workletFallbackTimeoutMs ?? WORKLET_STARTUP_FALLBACK_MS;
 
   options.onDiagnostics?.({
     stage: "before-getUserMedia",
@@ -323,8 +332,10 @@ export async function startNoiseReducedCapture(options: {
   const analyser = context.createAnalyser();
   analyser.fftSize = 256;
 
-  const zeroGain = context.createGain();
-  zeroGain.gain.value = 0;
+  // Use an imperceptible non-zero sink (-140 dB) on an already all-zero processor
+  // output so WebKit/iOS Safari does not prune the upstream AudioWorklet graph.
+  const silentSink = context.createGain();
+  silentSink.gain.value = 1e-7;
 
   source.connect(highPass);
   highPass.connect(lowPass);
@@ -332,10 +343,22 @@ export async function startNoiseReducedCapture(options: {
   compressor.connect(analyser);
 
   let stopped = false;
+  let framesReceived = 0;
+  let hasKickedClock = false;
+  let workletFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   const healthTracker = new CaptureHealthTracker(Date.now());
+
+  const clearWorkletFallbackTimer = () => {
+    if (workletFallbackTimer !== null) {
+      clearTimeout(workletFallbackTimer);
+      workletFallbackTimer = null;
+    }
+  };
 
   const processRawChannel = (rawChannel: Float32Array) => {
     if (stopped || rawChannel.length === 0) return;
+    framesReceived += 1;
+    clearWorkletFallbackTimer();
     const samples16k =
       context.sampleRate === 16000
         ? new Float32Array(rawChannel)
@@ -356,7 +379,79 @@ export async function startNoiseReducedCapture(options: {
   let workletNode: AudioWorkletNode | null = null;
   let scriptProcessor: ScriptProcessorNode | null = null;
 
-  // Prefer AudioWorklet; fall back cleanly to ScriptProcessorNode when unavailable or failing.
+  const teardownWorkletNode = () => {
+    clearWorkletFallbackTimer();
+    if (!workletNode) return;
+    const node = workletNode;
+    workletNode = null;
+    node.port.onmessage = null;
+    node.onprocessorerror = null;
+    try {
+      node.port.postMessage({ type: "stop" });
+    } catch {
+      // Ignore port errors on teardown
+    }
+    try {
+      analyser.disconnect(node);
+    } catch {
+      // Ignore partial disconnect errors
+    }
+    try {
+      node.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+  };
+
+  const kickAudioContextIfStalled = (initialTime: number) => {
+    if (stopped || hasKickedClock || context.state === "closed") return;
+    hasKickedClock = true;
+    const isFrozenRunning =
+      context.state === "running" &&
+      typeof context.currentTime === "number" &&
+      context.currentTime <= initialTime;
+    if (isFrozenRunning && typeof context.suspend === "function") {
+      void context
+        .suspend()
+        .then(() => {
+          if (!stopped && context.state !== "closed") {
+            return context.resume();
+          }
+        })
+        .catch(() => {
+          if (!stopped && context.state !== "closed") {
+            void context.resume().catch(() => {});
+          }
+        });
+    } else if (context.state !== "running") {
+      void context.resume().catch(() => {});
+    }
+  };
+
+  const attachScriptProcessor = (resetWatchdog: boolean) => {
+    if (stopped || scriptProcessor) return;
+    teardownWorkletNode();
+    scriptProcessor = context.createScriptProcessor(4096, 1, 1);
+    scriptProcessor.onaudioprocess = (event) => {
+      processRawChannel(event.inputBuffer.getChannelData(0));
+    };
+    analyser.connect(scriptProcessor);
+    scriptProcessor.connect(silentSink);
+    silentSink.connect(context.destination);
+    processorMode = "script-processor";
+    if (resetWatchdog) {
+      healthTracker.resetClock(Date.now());
+      options.onDiagnostics?.({
+        stage: "processor-ready",
+        contextState: context.state,
+        sampleRate: context.sampleRate,
+        processorMode,
+      });
+    }
+  };
+
+  // Prefer AudioWorklet; fall back cleanly to ScriptProcessorNode on setup failure,
+  // processorerror, or iOS Safari silent startup stall (0 frames within 900ms).
   const canUseWorklet =
     typeof AudioWorkletNode !== "undefined" &&
     typeof context.audioWorklet?.addModule === "function";
@@ -364,47 +459,66 @@ export async function startNoiseReducedCapture(options: {
   if (canUseWorklet) {
     try {
       await context.audioWorklet.addModule(workletUrl);
+      if (stopped) {
+        cleanupOnSetupFail(context);
+        throw new Error("Capture stopped during AudioWorklet initialization.");
+      }
       workletNode = new AudioWorkletNode(context, PCM_CAPTURE_WORKLET_NAME, {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         channelCount: 1,
+        channelCountMode: "explicit",
       });
       workletNode.port.onmessage = (event: MessageEvent) => {
         const data = event.data;
         if (data instanceof Float32Array) {
           processRawChannel(data);
+        } else if (data instanceof ArrayBuffer) {
+          processRawChannel(new Float32Array(data));
         } else if (ArrayBuffer.isView(data)) {
           processRawChannel(
             new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4)
           );
         }
       };
+      workletNode.onprocessorerror = () => {
+        if (stopped) return;
+        attachScriptProcessor(true);
+      };
       analyser.connect(workletNode);
-      workletNode.connect(zeroGain);
-      zeroGain.connect(context.destination);
+      workletNode.connect(silentSink);
+      silentSink.connect(context.destination);
       processorMode = "worklet";
     } catch {
-      if (workletNode) {
-        try {
-          workletNode.port.onmessage = null;
-          workletNode.disconnect();
-        } catch {
-          // Ignore partial worklet cleanup errors
-        }
-        workletNode = null;
-      }
+      teardownWorkletNode();
     }
   }
 
   if (!workletNode) {
-    scriptProcessor = context.createScriptProcessor(4096, 1, 1);
-    scriptProcessor.onaudioprocess = (event) => {
-      processRawChannel(event.inputBuffer.getChannelData(0));
-    };
-    analyser.connect(scriptProcessor);
-    scriptProcessor.connect(zeroGain);
-    zeroGain.connect(context.destination);
-    processorMode = "script-processor";
+    attachScriptProcessor(false);
+  }
+
+  // Ensure context is still running after async AudioWorklet module loading (iOS Safari)
+  if (context.state !== "running") {
+    try {
+      await resumeContextWithTimeout(context, 1500);
+    } catch {
+      // Health tracker will report context state if still not running
+    }
+  }
+
+  // Start health watchdog clock AFTER processor & graph are wired (never before addModule)
+  const initialContextTime =
+    typeof context.currentTime === "number" ? context.currentTime : 0;
+  healthTracker.resetClock(Date.now());
+
+  if (processorMode === "worklet" && workletFallbackTimeoutMs > 0) {
+    workletFallbackTimer = setTimeout(() => {
+      workletFallbackTimer = null;
+      if (stopped || framesReceived > 0 || !workletNode) return;
+      kickAudioContextIfStalled(initialContextTime);
+      attachScriptProcessor(true);
+    }, workletFallbackTimeoutMs);
   }
 
   options.onDiagnostics?.({
@@ -467,6 +581,9 @@ export async function startNoiseReducedCapture(options: {
   // Periodic health watchdog: flags 2s no-frames or 3s all-zero frames
   const healthTimer = setInterval(() => {
     if (stopped) return;
+    if (framesReceived === 0 && processorMode === "script-processor") {
+      kickAudioContextIfStalled(initialContextTime);
+    }
     const issue = healthTracker.checkTimers(Date.now());
     if (issue) {
       options.onHealthIssue?.(issue);
@@ -477,7 +594,9 @@ export async function startNoiseReducedCapture(options: {
     context,
     stream,
     analyser,
-    processorMode,
+    get processorMode() {
+      return processorMode;
+    },
     setNoiseReduction(level: NoiseReductionLevel) {
       currentLevel = level;
       applyFilterTuning(level);
@@ -485,26 +604,14 @@ export async function startNoiseReducedCapture(options: {
     stop() {
       if (stopped) return;
       stopped = true;
+      clearWorkletFallbackTimer();
       clearInterval(healthTimer);
       context.removeEventListener?.("statechange", onContextStateChange);
       audioTrack?.removeEventListener?.("mute", onTrackMute);
       audioTrack?.removeEventListener?.("unmute", onTrackUnmute);
       audioTrack?.removeEventListener?.("ended", onTrackEnded);
 
-      if (workletNode) {
-        workletNode.port.onmessage = null;
-        try {
-          workletNode.port.postMessage({ type: "stop" });
-        } catch {
-          // Ignore port errors on teardown
-        }
-        try {
-          workletNode.disconnect();
-        } catch {
-          // Ignore disconnect errors
-        }
-        workletNode = null;
-      }
+      teardownWorkletNode();
 
       if (scriptProcessor) {
         scriptProcessor.onaudioprocess = null;
@@ -517,7 +624,7 @@ export async function startNoiseReducedCapture(options: {
       }
 
       try {
-        zeroGain.disconnect();
+        silentSink.disconnect();
         analyser.disconnect();
         compressor.disconnect();
         lowPass.disconnect();
