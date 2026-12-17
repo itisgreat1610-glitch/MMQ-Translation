@@ -37,6 +37,7 @@ import {
   getTurnLanguages,
   isCancelAvailable,
   isSideMicDisabled,
+  resolveHandsFreeSideTap,
   resolveSideForDetectedLang,
   resolveSideLanguageSelection,
   transitionConversation,
@@ -883,7 +884,7 @@ export function FaceToFaceConversationView({
       pendingUnsureAudioRef.current = null;
       setNoticeA(null);
       setNoticeB(null);
-      voiceSession.stopPlayback();
+      voiceSession.stopVoiceOutput();
       updateConvState(
         transitionConversation(INITIAL_CONVERSATION_STATE, {
           type: "START_RECORDING",
@@ -932,7 +933,7 @@ export function FaceToFaceConversationView({
       updateConvState,
       voiceSession.startCapture,
       voiceSession.stopCapture,
-      voiceSession.stopPlayback,
+      voiceSession.stopVoiceOutput,
     ]
   );
 
@@ -1035,16 +1036,24 @@ export function FaceToFaceConversationView({
 
       // 2. Manual fallback while Hands-free is actively listening
       if (current.handsFree && current.phase === "recording") {
-        const buffered = voiceSession.takeBufferedAudio({
-          manual: true,
-          minSamples: MIN_STOP_DRAIN_SAMPLES,
-          resetBelowMin: true,
+        const action = resolveHandsFreeSideTap({
+          hasSpeechInCurrentTurn: voiceSession.hasSpeechInCurrentTurn,
+          takeBufferedAudio: () =>
+            voiceSession.takeBufferedAudio({
+              manual: true,
+              minSamples: MIN_STOP_DRAIN_SAMPLES,
+              resetBelowMin: true,
+            }),
         });
-        if (buffered) {
+        if (action.kind === "translate_buffered") {
           // Translate what was just buffered explicitly as this person's language
-          void translateExplicitSideAudio(buffered, side, turnTokenRef.current);
+          void translateExplicitSideAudio(
+            action.audio,
+            side,
+            turnTokenRef.current
+          );
         } else {
-          // No speech buffered yet -> switch cleanly to single-side push-to-talk
+          // No speech buffered yet -> discard pre-gate silence and switch cleanly to single-side push-to-talk
           voiceSession.stopCapture();
           startManualSideRecording(side);
         }
@@ -1068,6 +1077,7 @@ export function FaceToFaceConversationView({
       startManualSideRecording,
       translateExplicitSideAudio,
       voiceSession.abortAll,
+      voiceSession.hasSpeechInCurrentTurn,
       voiceSession.stopCapture,
       voiceSession.takeBufferedAudio,
     ]

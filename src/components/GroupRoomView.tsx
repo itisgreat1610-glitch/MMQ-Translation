@@ -424,6 +424,8 @@ export function GroupRoomView({
   const roomRef = useRef<RoomSnapshot | null>(room);
   const isCapturingMicRef = useRef(isCapturingMic);
   const onRoomFieldChangeRef = useRef(onRoomFieldChange);
+  const i18nRef = useRef({ t, tLang, tServerError, tCaptureHealth });
+  i18nRef.current = { t, tLang, tServerError, tCaptureHealth };
   const turnBufferRef = useRef<TurnAudioBuffer>(
     new TurnAudioBuffer({ maxBufferSeconds: ROOM_MAX_BUFFER_SECONDS })
   );
@@ -721,7 +723,7 @@ export function GroupRoomView({
       },
       onError: () => {
         if (isMountedRef.current) {
-          setAudioNotice(t("room.err.audioFailed"));
+          setAudioNotice(i18nRef.current.t("room.err.audioFailed"));
         }
       },
     });
@@ -905,7 +907,7 @@ export function GroupRoomView({
           if (!isMountedRef.current || attemptId !== captureAttemptIdRef.current) {
             return;
           }
-          const localizedIssue = tCaptureHealth(issue.code);
+          const localizedIssue = i18nRef.current.tCaptureHealth(issue.code);
           setCaptureHealthError(localizedIssue);
           if (issue.fatal && isCapturingMicRef.current) {
             stopMicCapture(false);
@@ -1127,10 +1129,11 @@ export function GroupRoomView({
             stopMicCapture(false, { skipFloorRelease: true });
           }
         } else if (msg.type === "room:translating") {
-          const langName = tLang(msg.sourceLang ?? "km");
+          const { t: translate, tLang: translateLang } = i18nRef.current;
+          const langName = translateLang(msg.sourceLang ?? "km");
           setTranslatingNotice(
-            t("room.controls.translating", {
-              name: msg.speakerName ?? t("room.people.speaker"),
+            translate("room.controls.translating", {
+              name: msg.speakerName ?? translate("room.people.speaker"),
               lang: langName,
             })
           );
@@ -1189,7 +1192,11 @@ export function GroupRoomView({
           const rawFallback =
             typeof msg.message === "string" ? msg.message : msg.error;
           setErrorMsg(
-            tServerError(msg.code, rawFallback, "room.err.actionFailed")
+            i18nRef.current.tServerError(
+              msg.code,
+              rawFallback,
+              "room.err.actionFailed"
+            )
           );
           setTranslatingNotice(null);
           if (
@@ -1209,7 +1216,7 @@ export function GroupRoomView({
     ws.onerror = () => {
       if (wsRef.current !== ws || !isMountedRef.current) return;
       setWsConnected(false);
-      setErrorMsg(t("room.err.connectionLost"));
+      setErrorMsg(i18nRef.current.t("room.err.connectionLost"));
     };
 
     ws.onclose = () => {

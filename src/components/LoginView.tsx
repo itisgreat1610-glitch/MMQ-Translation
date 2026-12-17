@@ -30,13 +30,25 @@ interface LoginViewProps {
   }) => void;
 }
 
+type LoginErrorState =
+  | null
+  | { kind: "server"; code?: string; fallback?: string }
+  | { kind: "network" };
+
 export function LoginView({ onLoginSuccess }: LoginViewProps) {
   const { t, tServerError } = useI18n();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<LoginErrorState>(null);
+
+  const errorMessage =
+    error === null
+      ? null
+      : error.kind === "network"
+        ? t("login.networkError")
+        : tServerError(error.code, error.fallback, "login.failedFallback");
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -57,7 +69,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
         code?: string;
       };
       if (!res.ok || !data.user) {
-        setError(tServerError(data.code, data.error, "login.failedFallback"));
+        setError({ kind: "server", code: data.code, fallback: data.error });
         return;
       }
       onLoginSuccess({
@@ -66,7 +78,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
         apiKeyConfigured: data.apiKeyConfigured ?? false,
       });
     } catch {
-      setError(t("login.networkError"));
+      setError({ kind: "network" });
     } finally {
       setSubmitting(false);
     }
@@ -92,12 +104,12 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
         </div>
 
         <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          {error && (
+          {errorMessage && (
             <div
               role="alert"
               className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-relaxed text-red-900"
             >
-              {error}
+              {errorMessage}
             </div>
           )}
 

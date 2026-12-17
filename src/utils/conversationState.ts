@@ -155,6 +155,32 @@ export function resolveSideForDetectedLang(
   return null;
 }
 
+export type HandsFreeSideTapAction =
+  | { kind: "translate_buffered"; audio: Float32Array }
+  | { kind: "switch_to_manual" };
+
+/**
+ * Decides what tapping a side's "Tap to Speak" button does while Hands-free is
+ * actively listening:
+ * - Only if the speech gate actually opened in the current turn (`hasSpeechInCurrentTurn`)
+ *   and buffered audio can be drained, claim and translate that utterance explicitly
+ *   as the tapped side's language.
+ * - Otherwise (pre-gate rolling ambient silence or insufficient samples), discard
+ *   silence and switch cleanly into single-side push-to-talk.
+ */
+export function resolveHandsFreeSideTap(params: {
+  hasSpeechInCurrentTurn: () => boolean;
+  takeBufferedAudio: () => Float32Array | null;
+}): HandsFreeSideTapAction {
+  if (params.hasSpeechInCurrentTurn()) {
+    const buffered = params.takeBufferedAudio();
+    if (buffered) {
+      return { kind: "translate_buffered", audio: buffered };
+    }
+  }
+  return { kind: "switch_to_manual" };
+}
+
 /**
  * Ensures the two halves always use two different languages.
  * Picking the other person's language swaps the two sides cleanly.

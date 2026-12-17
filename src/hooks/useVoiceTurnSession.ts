@@ -438,6 +438,11 @@ export function useVoiceTurnSession(options?: UseVoiceTurnSessionOptions) {
     [resetBufferUiFlags]
   );
 
+  const hasSpeechInCurrentTurn = useCallback(
+    () => turnBufferRef.current.hasSpeechInCurrentTurn(),
+    []
+  );
+
   const clearCurrentTurn = useCallback(() => {
     turnBufferRef.current.clearCurrentTurn();
     lastCanManualSendRef.current = false;
@@ -858,6 +863,7 @@ export function useVoiceTurnSession(options?: UseVoiceTurnSessionOptions) {
     stopCapture,
     takeBufferedAudio,
     takeBufferedAudioForStop,
+    hasSpeechInCurrentTurn,
     clearCurrentTurn,
     setNoiseReduction,
     getAnalyser,

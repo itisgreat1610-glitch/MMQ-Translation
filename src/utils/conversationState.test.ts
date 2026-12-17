@@ -9,11 +9,18 @@ import {
   getTurnLanguages,
   isCancelAvailable,
   isSideMicDisabled,
+  resolveHandsFreeSideTap,
   resolveSideForDetectedLang,
   resolveSideLanguageSelection,
   transitionConversation,
   type ConversationTurn,
 } from "./conversationState";
+import {
+  LIVE_MAX_BUFFER_SECONDS,
+  MIN_STOP_DRAIN_SAMPLES,
+  SAMPLE_RATE_16K,
+  TurnAudioBuffer,
+} from "./turnBuffer";
 import { ScreenWakeLockController } from "./wakeLock";
 
 test("conversation state follows idle -> recording -> translating -> speaking -> idle", () => {
@@ -275,6 +282,77 @@ test("hands-free mode loops back to listening after each turn, handles unsure si
   assert.equal(resolveSideForDetectedLang("km", "zh", "zh"), "b");
   assert.equal(resolveSideForDetectedLang("km", "zh", "en"), null);
   assert.equal(resolveSideForDetectedLang("km", "zh", null), null);
+});
+
+test("hands-free side-button fallback switches to push-to-talk on pre-gate silence and translates buffered speech when gate opened", () => {
+  const buf = new TurnAudioBuffer({ maxBufferSeconds: LIVE_MAX_BUFFER_SECONDS });
+
+  // 1. Pre-gate rolling ambient silence (> 0.15s, even > 1s):
+  // totalSamples >= MIN_STOP_DRAIN_SAMPLES is true, yet gate never opened -> must NOT upload silence!
+  buf.pushFrame(new Float32Array(SAMPLE_RATE_16K).fill(0.001), false, 1000);
+  buf.pushFrame(new Float32Array(SAMPLE_RATE_16K).fill(0.001), false, 2000);
+  assert.ok(buf.getTotalSamples() >= MIN_STOP_DRAIN_SAMPLES);
+  assert.equal(buf.hasSpeechInCurrentTurn(), false);
+
+  let takeCalls = 0;
+  const silentTap = resolveHandsFreeSideTap({
+    hasSpeechInCurrentTurn: () => buf.hasSpeechInCurrentTurn(),
+    takeBufferedAudio: () => {
+      takeCalls += 1;
+      return buf.takeAudio({
+        minSamples: MIN_STOP_DRAIN_SAMPLES,
+        resetBelowMin: true,
+      });
+    },
+  });
+  assert.deepEqual(silentTap, { kind: "switch_to_manual" });
+  assert.equal(takeCalls, 0);
+
+  // 2. Speech actually opens the gate -> tapping a side button claims & translates buffered speech
+  buf.pushFrame(new Float32Array(Math.round(SAMPLE_RATE_16K * 0.5)).fill(0.08), true, 2500);
+  assert.equal(buf.hasSpeechInCurrentTurn(), true);
+
+  const speechTap = resolveHandsFreeSideTap({
+    hasSpeechInCurrentTurn: () => buf.hasSpeechInCurrentTurn(),
+    takeBufferedAudio: () =>
+      buf.takeAudio({
+        minSamples: MIN_STOP_DRAIN_SAMPLES,
+        resetBelowMin: true,
+      }),
+  });
+  assert.equal(speechTap.kind, "translate_buffered");
+  if (speechTap.kind === "translate_buffered") {
+    assert.ok(speechTap.audio.length >= MIN_STOP_DRAIN_SAMPLES);
+  }
+  assert.equal(buf.hasSpeechInCurrentTurn(), false);
+
+  // 3. After a speech turn was drained, subsequent trailing silence (> 0.15s) still switches to push-to-talk
+  buf.pushFrame(new Float32Array(SAMPLE_RATE_16K).fill(0.001), false, 4000);
+  assert.equal(buf.hasGateOpenedInSession(), true);
+  assert.equal(buf.hasSpeechInCurrentTurn(), false);
+  const trailingSilenceTap = resolveHandsFreeSideTap({
+    hasSpeechInCurrentTurn: () => buf.hasSpeechInCurrentTurn(),
+    takeBufferedAudio: () =>
+      buf.takeAudio({
+        minSamples: MIN_STOP_DRAIN_SAMPLES,
+        resetBelowMin: true,
+      }),
+  });
+  assert.deepEqual(trailingSilenceTap, { kind: "switch_to_manual" });
+
+  // 4. Tiny sub-threshold gate blip (< MIN_STOP_DRAIN_SAMPLES) falls back to manual push-to-talk
+  buf.resetSession();
+  buf.pushFrame(new Float32Array(MIN_STOP_DRAIN_SAMPLES - 100).fill(0.08), true, 5000);
+  assert.equal(buf.hasSpeechInCurrentTurn(), true);
+  const shortBlipTap = resolveHandsFreeSideTap({
+    hasSpeechInCurrentTurn: () => buf.hasSpeechInCurrentTurn(),
+    takeBufferedAudio: () =>
+      buf.takeAudio({
+        minSamples: MIN_STOP_DRAIN_SAMPLES,
+        resetBelowMin: true,
+      }),
+  });
+  assert.deepEqual(shortBlipTap, { kind: "switch_to_manual" });
 });
 
 test("ScreenWakeLockController silently no-ops when navigator.wakeLock is unavailable", async () => {
